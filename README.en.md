@@ -20,7 +20,7 @@ Write clean, declarative Rust once to deliver 60–120fps native experiences acr
 
 <p>
   <a href="#why-teams-choose-velox">Why Velox</a> &nbsp;·&nbsp;
-  <a href="#velox-vs-alternatives">Comparison</a> &nbsp;·&nbsp;
+  <a href="#velox-vs-leading-gui-frameworks">Comparison</a> &nbsp;·&nbsp;
   <a href="#whats-new-in-v050">v0.5.0 Highlights</a> &nbsp;·&nbsp;
   <a href="#30-second-quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#live-gallery-showcase">Live Showcase</a> &nbsp;·&nbsp;
@@ -52,17 +52,24 @@ Building a polished cross-platform app usually forces a painful trade-off betwee
 
 ---
 
-## Velox vs. Alternatives
+## Velox vs. Leading GUI Frameworks
 
-| Capability | **Velox (`v0.5`)** | Electron / WebView | Qt (C++) | Immediate-Mode Rust GUI |
-| --- | :---: | :---: | :---: | :---: |
-| **Binary & Memory Footprint** | **Tiny native binary, zero browser engine** | Heavy WebView / Chromium overhead | Large runtime DLLs | Lightweight |
-| **Idle CPU Usage** | **0% CPU (event-driven Wait sleep)** | Multi-process background overhead | Low | Often requires manual repaint gating |
-| **75+ Modern Styled Widgets** | **Built-in Shadcn theme + symmetric motion** | Assembled from heavy JS ecosystem | Classic desktop look; costly to modernize | Tool/debug aesthetic by default |
-| **GPU Partial Repaint & Curve Text** | **Persistent partial repaint + Slug 2.0** | Relies on browser compositor | Requires QML / QtQuick | Usually full-frame bitmap redraw |
-| **High-Density 2D Canvas & Grids** | **Built-in `velox-canvas` GPU Instanced SDF** | Canvas2D / WebGL bridge overhead | Custom QSG / GraphicsView | Manual custom paint & spatial indexing |
-| **Gradual Adoption in Legacy Apps** | **Zero-copy HUD via DX12 / DMA-BUF / IOSurface** | Hard to embed as lightweight HUD | Monolithic host lock-in | High integration effort |
-| **Commercial Licensing Cost** | **MPL-2.0 (free static linking in closed-source apps)** | MIT / Apache | Expensive commercial seats | MIT / Apache |
+When choosing a Rust or cross-platform UI stack, teams typically compare **GPUI, Slint, Iced, egui, Tauri / Electron, Flutter, and Qt**. Here is how **Velox (`v0.5`)** stacks up across shipping velocity, runtime footprint, rendering pipeline, pro-app capabilities, and commercial licensing:
+
+| Dimension | **Velox (`v0.5`)** | **GPUI** | **Slint** | **Iced** | **egui** | **Tauri / Electron** | **Flutter / Qt** |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Language & Authoring** | **Pure Rust Tailwind-style API** (zero external DSL) | Pure Rust (Tailwind-style) | Custom `.slint` DSL + Rust/C++/JS | Pure Rust (Elm architecture) | Pure Rust (immediate mode) | HTML/CSS/JS + Rust/Node | Dart / C++ & QML |
+| **Built-In Production Widgets** | **75+ Shadcn-style themed widgets** (CodeEditor, Charts, Calendar, OTP, AI Chat) | Core primitives (full suite via 3rd-party crates) | Standard desktop controls; SaaS styling takes work | Basic widgets; small styled suite | Tool/debug look; heavy styling effort | Large JS ecosystem to wire up | Rich suites, non-Rust stack |
+| **Renderer & Partial Repaint** | **wgpu persistent partial repaint (-41%–77%) + auto CPU fallback** | Custom GPU shaders (no built-in CPU fallback) | Skia / FemtoVG / software (buffer-reuse repaint) | wgpu / tiny-skia | Triangle mesh + atlas (typically full redraw) | OS WebView / Chromium compositor | Impeller / Skia / Qt Quick |
+| **Vector Curve Text & Shaping** | **Hybrid Slug 2.0 GPU curves + `swash` OpenType/var-fonts + native IME** | OS native text rasterization | Via Skia / platform text | cosmic-text bitmap atlas | Basic bitmap glyph atlas | Browser text stack | Skia / HarfBuzz |
+| **Footprint & Idle Power** | **Native binary · 4.19 MiB offscreen pool · 0% CPU idle** | Low memory, event-driven idle | Lightweight, event-driven | Lightweight, event-driven | Lightweight; needs explicit repaint gating | Higher WebView / Chromium RAM | Larger runtime (Dart VM / Qt libs) |
+| **Declarative Physics Motion** | **Built-in Motion 2.0** (Q4 subpixel springs, `.auto_animate()`, ghost exits, FLIP) | Mostly manual animation state | Declarative property animations | Lightweight animation primitives | Manual interpolation | CSS / JS animations | Mature animation framework |
+| **High-Density 2D Canvas & Data** | **Built-in `velox-canvas`** (GPU-instanced rotated OBBs, Hilbert R-Tree, 1M grid, 100k plots, WGSL) | Custom canvas required | Custom canvas required | Basic canvas; manual spatial indexing | Basic plots; custom work at scale | Canvas2D / WebGL bridge overhead | CustomPainter / QGraphicsView |
+| **Platform Coverage** | **Win / macOS / Linux (Pure Wayland) / Android / iOS / HarmonyOS / WASM** | Desktop-focused (macOS / Linux / Win) | Desktop / Mobile / Web | Desktop / Web | Desktop / Web / Mobile | Desktop / Mobile | Mobile / Desktop / Web |
+| **Zero-Copy Host Embedding** | **Built-in `gpu-interop` C ABI (DX12 / DMA-BUF / IOSurface into Qt / WPF / WinUI 3 / GTK4)** | Standalone window focus | Standalone / integrated | Standalone window focus | Can hook into host render loops | Hard to embed as zero-copy HUD | Tight host framework coupling |
+| **Commercial Closed-Source Use** | **`MPL-2.0` (free static linking, $0 royalties)** | Apache-2.0 (ecosystem apps often GPL) | GPLv3 / Attribution or Paid Commercial | MIT | MIT / Apache-2.0 | MIT / Apache-2.0 | BSD (Flutter) / Paid Commercial (Qt) |
+
+> **The Bottom Line**: If you want **GPUI-caliber pure-Rust ergonomics and speed**, **Slint-grade partial-repaint efficiency**, and **75+ Shadcn-ready commercial widgets out of the box** — backed by **Desktop/Mobile/Web reach, million-row canvas capabilities, zero-copy host interop, and royalty-free `MPL-2.0` licensing** — **Velox is built for you.**
 
 ---
 

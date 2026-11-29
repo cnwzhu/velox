@@ -21,7 +21,7 @@
 
 <p>
   <a href="#核心价值为什么选择-velox">核心价值</a> &nbsp;·&nbsp;
-  <a href="#velox-vs-主流-gui-方案">方案对比</a> &nbsp;·&nbsp;
+  <a href="#velox-vs-主流-gui-框架">框架对比</a> &nbsp;·&nbsp;
   <a href="#v050-核心引擎突破">v0.5.0 亮点</a> &nbsp;·&nbsp;
   <a href="#30-秒极速上手">30 秒上手</a> &nbsp;·&nbsp;
   <a href="#实机效果预览">实机画廊</a> &nbsp;·&nbsp;
@@ -53,17 +53,24 @@
 
 ---
 
-## Velox vs 主流 GUI 方案
+## Velox vs 主流 GUI 框架
 
-| 维度 | **Velox (`v0.5`)** | Electron / WebView 方案 | Qt (C++) | 即时模式 Rust GUI |
-| --- | :---: | :---: | :---: | :---: |
-| **分发体积与内存开销** | **极轻（纯原生二进制，无浏览器内核）** | 打包自带 WebView / Chromium，常驻内存偏高 | 需分发较大运行时动态库 | 轻 |
-| **静止画面 CPU 占用** | **0% CPU（事件驱动自动休眠）** | 多进程常驻开销 | 低 | 部分场景需主动控制重绘 |
-| **75+ 现代设计系统组件** | **内置 Shadcn 主题 + 对称开关动效** | 依赖海量前端生态拼装 | 传统桌面风格，现代美化成本高 | 偏工具/调试风，商业级美化成本高 |
-| **GPU 局刷 & 矢量曲线文字** | **窗口级持久局刷 + Slug 2.0 解析曲线** | 依赖浏览器合成器 | 需 QML / QtQuick | 多数以整帧位图重绘为主 |
-| **高密度 2D 画布 / 数据大屏** | **内置 `velox-canvas` GPU Instanced SDF** | Canvas2D / WebGL 桥接开销大 | 需自研 QSG / GraphicsView | 需手写自定义绘制与空间索引 |
-| **渐进式嵌入既有桌面框架** | **支持（DX12 / DMA-BUF / IOSurface 零拷贝）** | 难以无痛内嵌为轻量 HUD | 主体架构绑定强 | 集成成本高 |
-| **商业软件授权成本** | **MPL-2.0（免费静态链接商用）** | MIT / Apache | 闭源商用需高昂商业 License | MIT / Apache |
+在 Rust 与跨平台 GUI 选型中，开发者最常在 **GPUI、Slint、Iced、egui、Tauri / Electron、Flutter 与 Qt** 之间反复权衡。下表从**工程交付速度、运行时资源、渲染管线、专业场景能力与商业许可**等核心维度给出直观对比：
+
+| 对比维度 | **Velox (`v0.5`)** | **GPUI** | **Slint** | **Iced** | **egui** | **Tauri / Electron** | **Flutter / Qt** |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **开发语言与语法** | **纯 Rust Tailwind 链式 API**（零外部 DSL） | 纯 Rust（Tailwind 风格） | 专有 `.slint` DSL + Rust/C++/JS | 纯 Rust（Elm 架构） | 纯 Rust（即时模式） | HTML/CSS/JS + Rust/Node | Dart / C++ & QML |
+| **开箱即用商业级组件** | **内置 75+ Shadcn 主题组件**（含代码编辑器/图表/日历/OTP/AI 对话） | 核心原语为主（完整组件需三方生态） | 标准桌面控件，现代 SaaS 风格需定制 | 基础控件为主，商业套件较少 | 偏工具/调试风，深度美化成本高 | 依赖庞大前端组件库生态 | 组件丰富，但非 Rust 原生 |
+| **渲染引擎与局部重绘** | **wgpu 窗口级持久局刷（-41%–77%）+ 自动软件回退** | 自研 GPU 管线（无内置软光栅回退） | Skia / FemtoVG / 软件（支持缓冲复用局刷） | wgpu / tiny-skia | 三角网格 + 位图图集（多为整帧重绘） | 系统 WebView / Chromium 合成器 | Impeller / Skia / Qt Quick |
+| **矢量曲线文字与排版** | **混合 Slug 2.0 GPU 曲线 + `swash` 连字/可变字体 + 原生 IME** | 平台原生字形光栅化 | 依赖 Skia / 平台字形 | cosmic-text 位图图集 | 基础位图字形图集 | 浏览器文本栈 | Skia / HarfBuzz |
+| **内存体积与静止功耗** | **纯原生二进制 · 4.19 MiB 离屏池 · 0% CPU 休眠** | 低内存、事件驱动低功耗 | 轻量、事件驱动 | 轻量、事件驱动 | 轻量，但常需手动控制按需重绘 | WebView / Chromium 常驻内存较高 | 运行时体积偏大（Dart VM / Qt 库） |
+| **声明式物理动效** | **内置动效 2.0**（Q4 亚像素二阶弹簧、`.auto_animate()`、幽灵退场、FLIP） | 动画需偏手工状态驱动 | 声明式属性过渡动画 | 动效生态较轻 | 需手写插值 | CSS / JS 动效 | 动效体系完善 |
+| **高密度 2D 画布 & 大数据** | **内置 `velox-canvas`**（GPU 实例化旋转 OBB、Hilbert R-Tree、百万行表、10 万点波形、自定义 WGSL） | 需自行封装 Canvas | 需自行封装 | Canvas 原语需自建空间索引 | Plot 偏基础，超大场景需自研 | Canvas2D / WebGL 跨语言桥接开销大 | CustomPainter / QGraphicsView |
+| **跨平台覆盖** | **Win / macOS / Linux (Pure Wayland) / Android / iOS / HarmonyOS / WASM** | 聚焦桌面端（macOS / Linux / Win） | 桌面 / 移动 / Web | 桌面 / Web | 桌面 / Web / 移动 | 桌面 / 移动 | 移动 / 桌面 / Web |
+| **零拷贝嵌入既有应用** | **内置 `gpu-interop` C ABI（DX12 / DMA-BUF / IOSurface 嵌入 Qt / WPF / WinUI 3 / GTK4）** | 独立应用窗口为主 | 独立窗口 / 集成 | 独立窗口为主 | 可接入现有渲染循环 | 难以作为轻量 HUD 零拷贝内嵌 | 主体框架绑定强 |
+| **商业闭源授权** | **`MPL-2.0`（闭源免费静态链接，零授权费）** | Apache-2.0（上层应用生态含 GPL） | GPLv3 / 署名免版税或付费商业许可 | MIT | MIT / Apache-2.0 | MIT / Apache-2.0 | BSD（Flutter） / 付费商业许可（Qt） |
+
+> **一句话选型建议**：如果你想要 **GPUI 般的现代 Rust 审美与极致性能**、**Slint 级的低功耗局刷纪律**、**Shadcn 级的 75+ 开箱即用商业组件**，同时需要 **桌面/移动/Web 全平台覆盖、百万行级专业画布能力与零授权费的 `MPL-2.0` 闭源商用保障** —— **Velox 就是为你准备的。**
 
 ---
 
