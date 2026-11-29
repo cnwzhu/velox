@@ -2,9 +2,9 @@
 
 # Velox
 
-**A modern, fast, battery-friendly native Rust GUI framework.**
+**Ship Native, Gorgeous, Ultra-Fast Rust Apps — Without WebView Bloat or Months of Rebuilding Widgets.**
 
-Write expressive, declarative Rust once to ship native apps across Desktop, Mobile & Web — with **75+ themed widgets**, **spring physics motion**, **real-time frosted glass effects**, and **0% CPU idle sleep**.
+Write clean, declarative Rust once to deliver 60–120fps native experiences across **Desktop, Mobile & Web** — featuring **75+ modern themed widgets**, **Slug 2.0 GPU vector typography**, **window-level GPU partial repaint (-41% to -77% frame time)**, **physics Motion 2.0**, and **0% CPU idle sleep**.
 
 <p>
   <a href="README.md">简体中文</a> &nbsp;|&nbsp; <strong>English</strong>
@@ -13,8 +13,19 @@ Write expressive, declarative Rust once to ship native apps across Desktop, Mobi
 <p>
   <a href="https://crates.io/crates/velox-kit"><img src="https://img.shields.io/crates/v/velox-kit.svg?style=flat-square&color=3B82F6" alt="crates.io" /></a>
   <a href="https://docs.rs/velox-kit"><img src="https://img.shields.io/docsrs/velox-kit?style=flat-square" alt="docs.rs" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-22C55E?style=flat-square" alt="License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-22C55E?style=flat-square" alt="License MPL-2.0" /></a>
   <img src="https://img.shields.io/badge/platforms-Win%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20iOS%20%7C%20HarmonyOS%20%7C%20Web-18181B?style=flat-square" alt="Platforms" />
+  <a href="https://github.com/cnwzhu/velox/stargazers"><img src="https://img.shields.io/github/stars/cnwzhu/velox?style=flat-square&color=F59E0B" alt="GitHub Stars" /></a>
+</p>
+
+<p>
+  <a href="#why-teams-choose-velox">Why Velox</a> &nbsp;·&nbsp;
+  <a href="#velox-vs-alternatives">Comparison</a> &nbsp;·&nbsp;
+  <a href="#whats-new-in-v050">v0.5.0 Highlights</a> &nbsp;·&nbsp;
+  <a href="#30-second-quick-start">Quick Start</a> &nbsp;·&nbsp;
+  <a href="#live-gallery-showcase">Live Showcase</a> &nbsp;·&nbsp;
+  <a href="#built-for-high-impact-apps">Use Cases</a> &nbsp;·&nbsp;
+  <a href="#license--commercial-use">Commercial License</a>
 </p>
 
 <img src="https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-overview-dark.png" alt="Velox Component Gallery" width="920" />
@@ -23,14 +34,47 @@ Write expressive, declarative Rust once to ship native apps across Desktop, Mobi
 
 ---
 
-## Why Velox?
+## Why Teams Choose Velox
 
-- **🎨 75+ Production-Ready Themed Widgets**: Built-in Shadcn / Tailwind-inspired design system with instant Light/Dark themes and i18n — buttons, forms, password visibility toggle, borderless grouped OTP inputs, calendar, code editor (with pixel-accurate native IME caret tracking), sortable tables, interactive charts, drawers, dialogs, and AI chat streams.
-- **✨ Declarative Motion 2.0 & 0% CPU Idle**: Velocity-inheriting second-order springs, container-level `.auto_animate()` + `.stagger()`, zero-config ghost exits (symmetric open/close animations across dialogs, sheets, dropdowns, popovers, and accordions), compositor `.flip_layout()` with inverse corner-radius scaling, hyperbolic rubberband overscroll, and native shared-element `Tabs` spring underlines — automatically settling to **0% CPU** when idle.
-- **🗺️ High-Density 2D Interactive Canvas (`velox-canvas`)**: GPU-instanced SDF rendering (32B static geometry + 4B dynamic state) for thousands of arbitrarily rotated OBBs, Hilbert R-Tree picking & marquee selection, semantic LOD, `Minimap`, AI DAG node graphs, 1M-row virtual `SheetGrid`, 100k-point LTTB plots, and optional custom WGSL shaders.
-- **🪟 GPU-Accelerated Effects & Memory Discipline**: Lightweight 2D GPU renderer (with automatic software fallback) featuring multi-stop OKLab gradients, two-circle focal radial gradients, real-time Acrylic frosted glass, 27 blend modes, SVG path clipping, 64×64 spatial-binned occlusion culling, and byte-budgeted image/offscreen texture pools.
-- **⚡ Fluent Tailwind-Style Rust API**: No WebView bloat, no HTML/CSS bridge, no heavy macro DSLs. Compose responsive Flexbox & Grid interfaces directly in idiomatic Rust.
-- **📱 Cross-Platform & Zero-Copy Host Interop**: Native support for **Windows, macOS, Linux (Wayland / X11), Android, iOS, HarmonyOS NEXT**, and **WebAssembly**; zero-copy external 3D/map/video texture import and transparent GPU HUD embedding inside Qt, WPF, WinUI 3, and GTK4.
+Building a polished cross-platform app usually forces a painful trade-off between **heavy Electron/WebView memory & battery drain** and **bare-bones native toolkits that take months to style or charge steep commercial licensing fees**.
+
+**Velox eliminates that trade-off:**
+
+| Engineering & Product Impact | How Velox Delivers |
+| --- | --- |
+| **🚀 Faster Frames, Tiny VRAM, Zero Idle Drain** | **Window-level GPU partial repaint** cuts 1080p/4K local update frame time by **41%–77%**. Dual Kawase ping-pong pooling drops peak 16-page offscreen VRAM from `30.19 MiB` to `4.19 MiB` (**-86% VRAM**). When animations settle, the event loop sleeps at **0% CPU**. |
+| **🎨 Ship SaaS-Grade Design on Day One** | **75+ Shadcn / Tailwind-inspired themed widgets** with smooth Dark/Light transitions and zero-restart i18n — password eye toggles, borderless grouped OTP cells, calendars, syntax code editor (with native IME caret tracking), animated charts, and AI chat streams out of the box. |
+| **🔤 Print-Sharp, Resolution-Independent Text** | Hybrid **Slug 2.0 GPU curve rendering** (16B `f16` quadratic Beziers evaluated analytically on the GPU for `>= 28px` UI headings & canvas labels) plus optional **`swash`** OpenType GSUB/GPOS ligatures & variable fonts (`wght/wdth/slnt/opsz`). Multi-strip HiDPI software text precomputation also speeds up CPU fallback by **63%–65%**. |
+| **✨ Fluid, Interruptible Physics Motion 2.0** | **1/16 px (Q4) subpixel second-order springs** inherit instantaneous velocity on mid-flight interruptions with zero stair-stepping; `.auto_animate()` + `.stagger()`, zero-config ghost exits, compositor `.flip_layout()` inverse corner radii, and hyperbolic rubberband overscroll come built in. |
+| **🗺️ High-Density 2D Interactive Canvas** | `velox-canvas` separates 32B static geometry from 4B dynamic state for GPU-instanced SDF rendering — powering thousands of arbitrarily rotated OBBs, millisecond Hilbert R-Tree picking, semantic LOD, `Minimap`, 1M-row virtual `SheetGrid`, 100k-point LTTB plots, and custom WGSL shaders. |
+| **🔌 One Codebase, 7 Platforms & Zero-Copy Host Interop** | Native support for **Windows, macOS, Linux (Wayland / X11), Android, iOS, HarmonyOS NEXT**, and **WebAssembly** — plus `gpu-interop` (DX12 / Vulkan DMA-BUF / Metal IOSurface) to embed Velox zero-copy inside existing **Qt6, WPF, WinUI 3, or GTK4** apps without a rewrite. |
+| **🤖 Built for AI-Assisted Engineering** | Expressive Tailwind-style fluent Rust with **no macro DSLs and no external template toolchain**, paired with progressive-disclosure agent skills so AI coding assistants generate idiomatic, production-ready UIs immediately. |
+
+---
+
+## Velox vs. Alternatives
+
+| Capability | **Velox (`v0.5`)** | Electron / WebView | Qt (C++) | Immediate-Mode Rust GUI |
+| --- | :---: | :---: | :---: | :---: |
+| **Binary & Memory Footprint** | **Tiny native binary, zero browser engine** | Heavy WebView / Chromium overhead | Large runtime DLLs | Lightweight |
+| **Idle CPU Usage** | **0% CPU (event-driven Wait sleep)** | Multi-process background overhead | Low | Often requires manual repaint gating |
+| **75+ Modern Styled Widgets** | **Built-in Shadcn theme + symmetric motion** | Assembled from heavy JS ecosystem | Classic desktop look; costly to modernize | Tool/debug aesthetic by default |
+| **GPU Partial Repaint & Curve Text** | **Persistent partial repaint + Slug 2.0** | Relies on browser compositor | Requires QML / QtQuick | Usually full-frame bitmap redraw |
+| **High-Density 2D Canvas & Grids** | **Built-in `velox-canvas` GPU Instanced SDF** | Canvas2D / WebGL bridge overhead | Custom QSG / GraphicsView | Manual custom paint & spatial indexing |
+| **Gradual Adoption in Legacy Apps** | **Zero-copy HUD via DX12 / DMA-BUF / IOSurface** | Hard to embed as lightweight HUD | Monolithic host lock-in | High integration effort |
+| **Commercial Licensing Cost** | **MPL-2.0 (free static linking in closed-source apps)** | MIT / Apache | Expensive commercial seats | MIT / Apache |
+
+---
+
+## What's New in v0.5.0
+
+> **`velox-kit = "0.5"` is live on crates.io!** This release targets real-world **frame latency, GPU memory efficiency, HiDPI clarity, and subpixel motion fidelity**:
+
+- **🪟 Window GPU Partial Repaint**: Persistent offscreen render target following strict `NewBuffer` / `ReusedBuffer` invalidation rules cuts 1080p & 4K local update frame times by **41%–77%**, hardened for HiDPI subpixel hairlines, rounded-parent-clipped text, and retryable swapchain backoff with pending damage accumulation.
+- **🔤 Hybrid Global Slug 2.0 + `swash` Shaping**: Shared 16B `f16` Bezier curve cache across `>= 28px` UI headings and `velox-canvas` labels; optional `features = ["swash"]` enables OpenType GSUB/GPOS ligatures, variable font axes, and multi-script itemization (mixed Latin + CJK with zero missing glyphs).
+- **🪶 -86% LayerPool VRAM**: Ping-pong Dual Kawase intermediate target recycling slashes 16-story gallery peak offscreen VRAM from **30.19 MiB down to 4.19 MiB**.
+- **🌀 Q4 Subpixel Physics Springs (0B Struct Bloat)**: 1/16 px subpixel motion precision packed into existing alignment padding, with clamped linear glyph filtering during flight and crisp pixel snapping at rest.
+- **⚡ HiDPI Multi-Strip Software Text Precomputation**: Eliminates redundant per-strip layout passes, cutting 1.5× / 2.0× software text cost by **63%–65%**.
 
 ---
 
@@ -40,10 +84,10 @@ Add `velox-kit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-velox-kit = "0.4"
+velox-kit = "0.5"
 ```
 
-Build your first native Velox desktop app:
+Launch your first GPU-accelerated native Rust app in under 40 lines:
 
 ```rust
 use velox_kit::prelude::*;
@@ -95,17 +139,18 @@ fn main() {
 }
 ```
 
-### Explore the 16-Story Interactive Gallery
+### Run the 16-Story Interactive Gallery in One Command
 
 ```bash
-# Launch the native GPU-accelerated component gallery (1280×820)
+# Clone and launch the native GPU-accelerated component gallery (1280×820)
+git clone https://github.com/cnwzhu/velox.git && cd velox
 cargo run -p desktop_app
 
-# Jump straight to highlight stories (with optional Light mode & live i18n)
-cargo run -p desktop_app -- --story canvas
-cargo run -p desktop_app -- --story motion
-cargo run -p desktop_app -- --story effects
-cargo run -p desktop_app -- --story chat
+# Jump straight to highlight demos (with optional Light mode & live i18n)
+cargo run -p desktop_app -- --story canvas                 # 2,300+ rotated OBB canvas & Minimap
+cargo run -p desktop_app -- --story motion                 # Motion 2.0 (AutoAnimate / FLIP / Springs)
+cargo run -p desktop_app -- --story effects                # Live frosted glass, OKLab & 27 blend modes
+cargo run -p desktop_app -- --story chat                   # Animated AI chat & token streaming
 cargo run -p desktop_app -- --story inputs --light --lang zh
 ```
 
@@ -113,14 +158,14 @@ cargo run -p desktop_app -- --story inputs --light --lang zh
 
 ## Live Gallery Showcase
 
-Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)** — zero WebView, zero HTML/CSS:
+Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)** — **zero WebView, zero HTML/CSS, 100% pure Rust**:
 
 ### Instant Dark / Light Themes & Live Localization
 
 | Dark Theme (English) | Light Theme (Live Chinese Switch) |
 | :---: | :---: |
 | ![Overview Dark](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-overview-dark.png) | ![Overview Light ZH](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-overview-light-zh.png) |
-| Full app shell, live interactive gauges, Tokio async workflow demo, and semantic color tokens. | Zero-restart switching between Light/Dark themes and static localization catalogs. |
+| Full app shell, fine-grained reactive gauges, Tokio async workflow demo, and semantic tokens. | Zero-restart switching between Light/Dark themes and static localization catalogs. |
 
 ### High-Density 2D Interactive Canvas & Declarative Motion 2.0
 
@@ -131,7 +176,7 @@ Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)*
 
 ### GPU Effects Lab & Navigation Tabs / Accordion
 
-| Real-Time Frosted Glass, OKLab Gradients & Blend Modes | Elevated Segmented, Shared-Element Spring Underline & Accordion |
+| Real-Time Frosted Glass, OKLab Gradients & 27 Blend Modes | Elevated Segmented, Shared-Element Spring Underline & Accordion |
 | :---: | :---: |
 | ![Effects & Shaders](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-effects.png) | ![Tabs & Navigation](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-navigation.png) |
 | Perceptually uniform OKLab gradients, focal radial orb, live Acrylic backdrop blur, 27 blend modes & SVG clipping. | Crisp dark-mode `Segmented`, native single-line spring `Underline`, symmetric `Accordion` & `Pagination`. |
@@ -159,7 +204,16 @@ Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)*
 
 ---
 
-## Built-In Component Ecosystem
+## Built for High-Impact Apps
+
+- **🤖 AI-Native Desktop Clients & Agent Workspaces**: Ship streaming token bubbles, thinking wave indicators, syntax-highlighted code blocks, and DAG node graphs with **0% CPU** background idle — no bloated Chromium process eating user RAM.
+- **📊 Financial Terminals, Trading & Scientific Instruments**: Combine 1M-row virtual `SheetGrid`, 100k-point LTTB real-time plots, animated candlestick/area/pie charts, and L2 in-place partial relayout for rock-solid high-frequency feeds.
+- **🗺️ Interactive 2D Editors, Seat Maps & Control Dashboards**: Leverage `velox-canvas` GPU-instanced SDFs, Hilbert R-Tree spatial indexing, semantic LOD, `Minimap`, and custom WGSL shaders for silky pan/zoom at scale.
+- **🧩 Risk-Free Modernization for Qt / WPF / WinUI 3 / GTK4 Apps**: Enable `gpu-interop` to embed transparent, GPU-accelerated Velox surfaces directly inside legacy hosts with zero-copy texture sharing — modernize screen by screen without a rewrite.
+
+---
+
+## 75+ Built-In Components
 
 | Category | Widgets Included |
 | --- | --- |
@@ -171,33 +225,35 @@ Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)*
 
 ---
 
-## Platforms & Optional Features
+## Platforms & Feature Flags
 
 | Target | Support | Examples |
 | --- | --- | --- |
-| **Windows / macOS / Linux** | Native window (`wgpu` GPU acceleration / software fallback / Pure Wayland) | `examples/desktop_app`, `examples/hello_world` |
+| **Windows / macOS / Linux** | Native window (`wgpu` GPU partial repaint / software fallback / Pure Wayland) | `examples/desktop_app`, `examples/hello_world` |
 | **Android / iOS / HarmonyOS** | Native Surface / Metal / XComponent host integration | `examples/android_app`, `examples/ios_app`, `examples/harmony_app` |
 | **Web (WASM)** | WebAssembly Canvas / WebGPU runtime | `examples/web_app` |
-| **Zero-Copy Host Interop** | Unified C ABI + DX12 / Vulkan DMA-BUF / IOSurface (Qt6 / WPF / WinUI 3 / GTK4) | `features = ["gpu-interop"]` |
+| **Zero-Copy Host Interop** | Unified C ABI + DX12 / Vulkan DMA-BUF / Metal IOSurface (Qt6 / WPF / WinUI 3 / GTK4) | `features = ["gpu-interop"]` |
 
-Enable only what you need:
+Pay only for what you use:
 
 ```toml
 [dependencies]
-# Batteries included: native desktop window + GPU renderer + 75+ themed widgets + 2D canvas
-velox-kit = "0.4"
+# Batteries included: native window + GPU partial repaint + Slug 2.0 + 75+ themed widgets + 2D canvas
+velox-kit = "0.5"
+
+# Add OpenType shaping / variable fonts, Tokio scheduler & custom WGSL shaders
+# velox-kit = { version = "0.5", features = ["swash", "tokio", "custom-shader"] }
 
 # Zero-copy cross-framework GPU interop (embed inside Qt, WPF, WinUI 3, GTK4, etc.)
-# velox-kit = { version = "0.4", features = ["gpu-interop"] }
+# velox-kit = { version = "0.5", features = ["gpu-interop"] }
 
-# Pair with Tokio async runtime / custom WGSL shaders, or switch to lightweight software rendering
-# velox-kit = { version = "0.4", features = ["tokio", "custom-shader"] }
-# velox-kit = { version = "0.4", default-features = false, features = ["winit", "component"] }
+# Ultra-lightweight pure software renderer (headless / remote desktop / minimal footprint)
+# velox-kit = { version = "0.5", default-features = false, features = ["winit", "component"] }
 ```
 
 ---
 
-## Workspace Overview
+## Modular Workspace Architecture
 
 | Crate | Purpose |
 | --- | --- |
@@ -205,10 +261,10 @@ velox-kit = "0.4"
 | **`velox-component`** | 75+ Shadcn-inspired themed widgets & `motion` spring animation suite |
 | **`velox-canvas`** | High-density 2D interactive canvas (Hilbert R-Tree, semantic LOD, viewport & `Minimap`) |
 | **`velox-base`** | Headless composable primitives, code editor, virtual lists & router |
-| **`velox-engine`** | Core layout, rendering, Motion 2.0, effects, RichText, image pipeline & platform runtime |
+| **`velox-engine`** | Core layout, GPU partial repaint, Slug 2.0 typography, Motion 2.0, effects, RichText, image pipeline & platform runtime |
 | **`velox-async`** | Optional `tokio` / `smol` async scheduler adapters |
 
-> **AI-Ready**: Ships with progressive-disclosure agent skills ([skills/velox-kit](skills/velox-kit/SKILL.md) and [skills/velox-design-guides](skills/velox-design-guides/SKILL.md)) so AI coding assistants write idiomatic Velox UI out of the box.
+> **AI-Ready Out of the Box**: Ships with progressive-disclosure agent skills ([skills/velox-kit](skills/velox-kit/SKILL.md) and [skills/velox-design-guides](skills/velox-design-guides/SKILL.md)) so AI coding assistants write idiomatic, high-craft Velox interfaces immediately.
 
 ---
 
@@ -230,9 +286,15 @@ Available `--story` pages: `overview` · `buttons` · `selection` · `sliders` �
 
 ---
 
-## License
+## License & Commercial Use
 
 Licensed under the **Mozilla Public License 2.0 (`MPL-2.0`)**. See [LICENSE](LICENSE) for full terms.
 
-- You may freely link unmodified Velox crates into open-source or proprietary commercial applications;
-- Modifications to Velox framework files themselves must be shared under `MPL-2.0`.
+- ✅ **Commercial-Friendly & Free**: Statically link unmodified Velox crates into open-source or closed-source proprietary commercial software with **zero per-seat royalties**;
+- ✅ **Fair File-Level Copyleft**: Only modifications to Velox framework source files themselves need to be shared under `MPL-2.0`.
+
+<div align="center">
+
+**If Velox saves you weeks of UI engineering or upgrades your Rust app's polish — please ⭐ Star the repo to support ongoing development!**
+
+</div>
