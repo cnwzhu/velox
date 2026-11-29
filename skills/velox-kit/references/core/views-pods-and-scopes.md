@@ -18,7 +18,7 @@ pub trait Widget<'a>: Sized {
 }
 ```
 
-- **`Widget<'a>`（无状态轻量展开）**：不占用 `PodPool` 槽位，只在渲染期按值展开为 `Element<'a>`。所有内置 70+ 基础组件（`Button`、`Switch`、`Slider`、`Table`、`Form`、`Card` 等）以及应用内轻量封装结构均实现 `Widget<'a>`。
+- **`Widget<'a>`（无状态轻量展开）**：不占用 `PodPool` 槽位，只在渲染期按值展开为 `Element<'a>`。所有内置 75+ 基础组件（`Button`、`Switch`、`Slider`、`Table`、`Form`、`Card`、`InteractiveCanvas` 等）以及应用内轻量封装结构均实现 `Widget<'a>`。
 - **`View`（有状态局部更新边界）**：通过 `engine.mount_root(view)` 或 `engine.insert_view(view)` 存入 `PodPool`（按需动态扩展支持任意数量子视图）。每个 `View` 拥有独立脏标记、`render_count`、`Element` 缓存与局部重排边界。
 
 ---

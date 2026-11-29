@@ -144,17 +144,18 @@ Velox 借鉴 Shadcn UI 的“语义化令牌 + 可组合原语 + 低视觉噪音
 
 ## 动效设计与空闲节能
 
-- **时长准则**：微交互色变（`Button`、`Switch`、`Tabs`）使用 `120–160ms`；抽屉/弹窗进退场（`Dialog`、`BottomSheet`、`Presence`）使用 `180–240ms`；
-- **曲线准则**：通用平滑移动与透明度用 `Easing::EaseOut`；弹出卡片入场可用 `Easing::EaseOutBack` 或 `Easing::Spring`；
-- **生命周期节流**：使用 `Presence` 管理弹窗/浮层退场动画时，务必在 `render` 中以 `cx.keep_animating(self.popup.is_animating(now));` 驱动，动画完成后 `VeloxEngine::needs_redraw()` 自动降回 `false`，回到 0% CPU 休眠。
+- **时长与曲线准则**：微交互色变（`Button`、`Switch`、`Tabs`）使用 `120–160ms`；抽屉/弹窗/页签切换（`Dialog`、`Sheet`、`BottomSheet`、故事页）使用 `150–240ms`；通用位移/淡入淡出用 `Easing::EaseOut`，需要自然弹性与可打断手感时使用 `.spring_bounds(dur)` / `.ease_spring()`（Q4 亚像素二阶物理弹簧）；
+- **动效 2.0 优先声明式对称开关**：优先在弹窗/抽屉/弹层外层使用 `.fade_in(150ms).fade_out(150ms)` 或 `.slide_in(...).slide_out(...)` 零配置幽灵退场，动态增删列表使用容器级 `.auto_animate()` + `.stagger(25–40ms)`，大卡片展开/收起使用 `.flip_layout(dur)` 保持圆角比例；
+- **毛玻璃与特效克制原则**：`.backdrop_blur()` / `.backdrop_acrylic()` 仅用于悬浮工具条、LiquidGlass 胶囊或浮层卡片，且必须保证前景文字在 `Dark` / `Light` 双主题下都满足可读对比度；重叠半透明元素必须在外层使用 `.isolate()` 避免双倍 Alpha 渗色；
+- **生命周期节流**：使用 `Presence` 或 `SpringAnimator` 驱动命令式动效时，务必以 `cx.keep_animating(...)` 条件驱动，动画收敛后 `VeloxEngine::needs_redraw()` 自动降回 `false`，回归 0% CPU 休眠。
 
 ---
 
 ## 数据密集型界面设计
 
 - **固定对齐列宽的数据表格**：为每列合理分配明确逻辑宽度 `TableColumn::new(title, width)`，开启斑马纹区分行边界，点击行后在下方详情卡联动显示该项详述；
-- **代码编辑器 (`CodeEditor`)**：保持 2 空格或 4 空格 `TabSize` 提示、开启行号与缩进参考线、为语法令牌赋予明确对比度色值，并在工具栏明确提供 `Undo` / `Redo` 操作按钮；
-- **万级滚动数据**：严格用 `VirtualList` / `UniformList` 分页窗口渲染，避免整棵树撑爆 `ScratchArena`。
+- **代码编辑器 (`CodeEditor` / `SyntaxEditor`)**：保持 2 空格或 4 空格 `TabSize` 提示、开启行号与缩进参考线、为语法令牌赋予明确对比度色值、确保光标节点标记 `.ime_caret()` 以支持原生输入法候选窗精准跟随，并在工具栏明确提供 `Undo` / `Redo` 操作按钮；
+- **万级滚动与万级 2D 空间场景**：一维长列表严格使用 `VirtualList` / `UniformList` 避免撑爆 `ScratchArena`；二维万级旋转图元、选座图、节点编排与地图工作区直接使用 `velox_kit::canvas::{InteractiveCanvas, Minimap}`（32B+4B GPU Instanced SDF + Hilbert R-Tree + 语义 LOD）。
 
 ---
 

@@ -43,9 +43,9 @@ description: >-
 - **平台形态各司其职**：
   - 桌面端追求高信息密度、稳定持久化导航（可折叠 `Sidebar`、`Toolbar`、`StatusBar`）、响应式 `flex_grow(1)` 主区与 `2× HiDPI` 锐利边框；
   - 移动端优先单手拇指可达区（`NavBar` + `TabBar` + `BottomSheet`）与 `.safe_area(cx)` / `keyboard_inset` 自动避让，保证至少 `38px+` 触控高度。
-- **`Button` 用于应用内命令，`Link` 仅用于外部资源/跳转**：应用内所有操作与表单提交统一使用 `Button`（靠 `.primary()` / `.secondary()` / `.outline()` / `.ghost()` / `.warning()` 区分权重）。
-- **状态变化必须肉眼可辨**：所有可交互控件必须提供明确的 `hover_bg`、`active_bg`、`focus_border`（用于键盘导航）与 `disabled` 降透明度反馈。
-- **模态浮层必须视觉与命中双重隔离**：模态弹窗必须拥有明确遮罩、关闭入口，并挂载 `.overlay().occlude_hit()` 彻底阻断对底层列表或导航栏的误触；非阻塞状态反馈优先用右上角 `Notification` 或内联 `Alert`。
-- **动效克制且绝不阻止空闲休眠**：常规状态切换控制在 `120–220ms`，且过渡结束后不得再触发 `cx.request_frame()`，保证界面静止时回归 `PlatformControlFlow::Wait`（0% CPU）。
+- **`Button` 用于应用内命令，`Link` 仅用于外部资源/跳转**：应用内所有操作与表单提交统一使用 `Button`（靠 `.primary()` / `.secondary()` / `.outline()` / `.ghost()` / `.success()` / `.warning()` / `.danger()` / `.info()` 共 8 档语义变体区分权重）。
+- **状态变化必须肉眼可辨**：所有可交互控件必须提供明确的 `hover_bg`、`active_bg`、`focus_border`（用于键盘导航）与 `disabled` 降透明度反馈；自定义文本输入控件的光标节点必须标记 `.ime_caret()` 以保障原生输入法候选窗精准跟随。
+- **模态浮层必须视觉与命中双重隔离**：模态弹窗必须拥有明确遮罩、关闭入口，并挂载 `.overlay().occlude_hit()` 彻底阻断对底层列表或导航栏的误触；优先为弹窗、抽屉与弹层配齐对称的 `.fade_in`/`.fade_out` 或 `.slide_in`/`.slide_out` 幽灵退场；非阻塞状态反馈优先用右上角 `Notification` 或内联 `Alert`。
+- **动效 2.0 与特种材质克制且绝不阻止空闲休眠**：常规微交互控制在 `120–220ms`，动态列表采用 `.auto_animate()` + `.stagger(25–40ms)`，毛玻璃（`.backdrop_acrylic()`）仅用于浮层工具条/卡片且必须叠加半透明底色保证文字可读性；高密度万级 2D 场景使用 `velox-canvas`（`InteractiveCanvas` + `Minimap`）；所有过渡结束后必须回归 `PlatformControlFlow::Wait`（0% CPU）。
 
 完成界面修改后，请对照 [references/design-guides.md](references/design-guides.md) 末尾的“设计走查清单”逐项验证。

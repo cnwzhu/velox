@@ -1,32 +1,38 @@
 ---
 name: velox-kit
 description: >-
-  How to build cross-platform GUI applications with Velox (`velox-kit`, re-exporting
-  `velox_kit::core`, `velox_kit::base`, `velox_kit::component`, `velox_kit::platform`,
-  `velox_kit::app`, `velox_kit::async_rt`, and `velox_kit::scheduler`).
+  How to build cross-platform GUI applications with Velox v0.5 (`velox-kit`, re-exporting
+  `velox_kit::core`, `velox_kit::base`, `velox_kit::component`, `velox_kit::canvas`,
+  `velox_kit::platform`, `velox_kit::app`, `velox_kit::async_rt`, and `velox_kit::scheduler`).
   Use when setting up a Velox desktop (`application()` / `open_window()` on Windows/macOS/Pure Wayland),
   mobile (Android/iOS/HarmonyOS), or WebAssembly (`<canvas>`) app; choosing or composing
-  the 70+ components (`Button`, `TextInput`, `CodeEditor`, `Select`, `Dialog`, `BottomSheet`, `Sidebar`,
-  `Tabs`, `Table`, `DataTable`, `VirtualList`, `Tree`, `Chart`, `ArcGauge`, etc.); writing GPUI-style
-  dual-executor async tasks (`acx.spawn`, `cx.background_spawn`, RAII `Task<T>`, `ManualScheduler`,
-  optional `velox-async` features `tokio`/`smol`, and `AsyncDriver`); managing `View` /
-  `Handle<T>` / `Signal<T>` (including `.bind()`), `ScratchArena` lifetimes, `PointerKind`, theming
-  (`CoreTheme` / `ThemeMode`), overlays, motion, custom SDF sprites, or deterministic headless UI tests.
+  the 75+ components (`Button`, `TextInput`, `CodeEditor`, `Select`, `Dialog`, `BottomSheet`, `Sidebar`,
+  `Tabs`, `Table`, `DataTable`, `VirtualList`, `Tree`, `Chart`, `ArcGauge`, `InteractiveCanvas`, etc.);
+  using Motion 2.0 (`.spring_bounds()`, `.auto_animate()`, `.stagger()`, `.flip_layout()`, ghost exits),
+  Paint Effects (OKLab gradients, `backdrop_acrylic`, 27 blend modes, SVG clip paths, `gpu-interop`),
+  Slug 2.0 / `swash` typography, or `velox-canvas` (GPU-instanced OBB SDF, Hilbert R-Tree, `Minimap`,
+  custom WGSL shaders); writing GPUI-style dual-executor async tasks (`acx.spawn`, `cx.background_spawn`,
+  RAII `Task<T>`, `ManualScheduler`, optional `velox-async` features `tokio`/`smol`, and `AsyncDriver`);
+  managing `View` / `Handle<T>` / `Signal<T>` (including `.bind()`), `ScratchArena` lifetimes,
+  `PointerKind`, theming (`CoreTheme` / `ThemeMode`), overlays, or deterministic headless UI tests.
   Holds the normative Coding Guides; pairs with `velox-design-guides` for visual and interaction design
   decisions.
-  用于使用 Velox（`velox-kit`）构建跨平台 Rust GUI 应用、极简桌面启动、GPUI 风格异步任务与可插拔调度器
-  （NativeStd/Tokio/smol/Manual）、选择与组合组件、状态与信号绑定、布局主题配色、动画手势与无头集成测试。
+  用于使用 Velox v0.5（`velox-kit`）构建跨平台 Rust GUI 应用、极简桌面启动、75+ 组件组合、
+  动效 2.0（Q4 弹簧/AutoAnimate/FLIP/幽灵退场）、毛玻璃/渐变/混合模式、高密度 2D 画布（`velox-canvas`）、
+  Slug 2.0 / `swash` 排版、GPUI 风格异步任务与可插拔调度器（NativeStd/Tokio/smol/Manual）、
+  状态与信号绑定、零拷贝 `gpu-interop` 及无头集成测试。
 ---
 
-# Velox Kit (`velox-kit`)
+# Velox Kit (`velox-kit` v0.5)
 
-应用程序只需依赖唯一入口 Crate：`velox-kit`。常用类型与构建器通过 `use velox_kit::prelude::*;` 一次性导入，同时各分层命名空间也可按需显式访问：
+应用程序只需依赖唯一入口 Crate：`velox-kit = "0.5"`。常用类型与构建器通过 `use velox_kit::prelude::*;` 一次性导入，同时各分层命名空间也可按需显式访问：
 
-- `velox_kit::core`（`velox-engine`）：帧级零堆 UI 引擎内核（`ScratchArena`、`PodPool`、`Signal<T>`、24B `Style` / `Styled`、四步一维弹性布局求解器、`MotionCache`、`DamageTracker`、`i18n`、`a11y`），默认开启 `gpu`（自研轻量级 `wgpu` 2D SDF 渲染器）
+- `velox_kit::core`（`velox-engine`）：帧级零堆 UI 引擎内核（`ScratchArena`、`PodPool`、`Signal<T>`、24B `Style` / `Styled`、四步一维弹性布局求解器、动效 2.0 `MotionCache`、`DamageTracker`、Paint 特效管线、`RichText`、`VectorCanvas`、`i18n`、`a11y`），默认开启 `gpu`（自研 `wgpu` 2D SDF 窗口级持久局刷 + 混合 Slug 2.0 曲线字形渲染器，可选 `swash` / `gpu-interop` / `custom-shader`）
 - `velox_kit::app`（由 `velox_kit::*` 与 `prelude` 重导出）：极简桌面启动层（`application()`、`init(cx)`、`open_window(...)`、`WindowOptions`、`Application::build_headless`）
 - `velox_kit::async_rt` / `velox_kit::scheduler`：跨平台分层异步运行时（通用 `SchedulerClock` / `AsyncDriver` / `run_async_event_loop`；双执行器 `ForegroundExecutor` / `AsyncApp` / `BackgroundExecutor` / RAII `Task<T>` / `NativeStdScheduler` / `ManualScheduler`；按可选 feature `tokio` / `smol` 接入独立 `velox-async` 适配层 `TokioScheduler` / `SmolScheduler`）
-- `velox_kit::base`（`velox-base`，通过 `base` feature 启用，默认随 `component` 开启，亦有不随 feature 变更类型的 `Base*` 别名）：70+ 无样式交互行为组件、`EditableText`、`TextBuffer`、`CodeEditor`、`Navigator`、`UniformList` / `VirtualList`、`Sizable` / `Variants` / `Disableable`
-- `velox_kit::component`（`velox-component`，通过 `component` feature 启用，**默认开启**，亦有 `Themed*` 别名）：Shadcn Zinc + Blue Tailwind 风格主题化包装组件与 `TailwindStyled`
+- `velox_kit::base`（`velox-base`，通过 `base` feature 启用，默认随 `component` 开启，亦有不随 feature 变更类型的 `Base*` 别名）：75+ 无样式交互行为组件、`EditableText`、`TextBuffer`、`CodeEditor`、`SyntaxEditor`、`Navigator`、`UniformList` / `VirtualList`、`Sizable` / `Variants` / `Disableable`
+- `velox_kit::component`（`velox-component`，通过 `component` feature 启用，**默认开启**，亦有 `Themed*` 别名）：Shadcn Zinc + Blue Tailwind 风格主题化包装组件、`TailwindStyled` 与 `SpringAnimator` / `SpringCard` / `SpringProgress` / `SpringReveal`
+- `velox_kit::canvas`（`velox-canvas`，通过 `canvas` feature 启用，**默认开启**）：高密度 2D 交互画布生态（`InteractiveCanvas`、`SceneStore`、`FlatRTree`、`ViewportController`、`LodPolicy`、`Minimap` 与可选 `custom-shader` WGSL 逃生舱）
 - `velox_kit::platform`：跨平台窗口与事件适配器（`WinitPlatform`、`WaylandPlatform`、`mobile`、`android`、`ios`、`harmony`、`web`、`TestingPlatform`、`Platform` / `AsyncPlatform`）
 
 先阅读 [组件家族约定](references/conventions.md) 了解各类组件的构造器签名、状态归属与回调契约；完整可编译应用写法见 [经过测试的应用完整配方](references/recipes.md)。
@@ -258,12 +264,17 @@ fn main() {
 | `Attachment`     | `components::attachment`       | 文件/媒体附件卡片（`AttachmentKind`）                              |
 | `MessageScroller`| `components::message_scroller` | 自动吸底滚动消息列表（`MessageScrollerState`）                     |
 
-### 图表与遥测（Charts & Telemetry）
+### 图表、2D 交互画布与动效图形（Charts, Canvas & Motion）
 
 | 组件       | 源码模块                 | 说明                                                               |
 | ---------- | ------------------------ | ------------------------------------------------------------------ |
-| `Chart`    | `components::chart`      | 纯整数 SDF 抗锯齿图表（`ChartKind`: Line/Bar/Area/Pie/Candlestick，`CandlestickBar`） |
+| `Chart`    | `components::chart`      | 纯整数 SDF 抗锯齿图表（`ChartKind`: Line/Bar/Area/Pie/Candlestick，支持悬停追踪与 Morphing 动效） |
 | `ArcGauge` | `components::arc_gauge`  | 圆弧百分比仪表盘（`.thickness(...)`、`.label(...)`）               |
+| `InteractiveCanvas` / `Minimap` | `velox_kit::canvas` | 高密度 2D 空间画布（32B+4B GPU Instanced 旋转 OBB SDF、Hilbert `FlatRTree`、语义 LOD、`ViewportController` 与可选 WGSL `custom-shader`） |
+| `Carousel` | `components::carousel` | 物理弹簧轮播容器 |
+| `Breadcrumb` | `components::breadcrumb` | 层级面包屑导航 |
+| `SpringAnimator` / `SpringCard` / `SpringProgress` / `SpringReveal` | `velox_kit::component` | 多通道物理弹簧动效容器与控件（`MotionPreset`） |
+| `VectorCanvas` / `RichText` / `Svg` / `SurfaceCanvas` | `velox_kit::core` / `component` | 抗锯齿 2D 矢量画布、多字族/BiDi/Emoji 富文本、多色 SVG 渲染与 `gpu-interop` 零拷贝外部纹理画布 |
 
 ---
 
@@ -272,6 +283,8 @@ fn main() {
 Velox 原生支持无显示服务器、确定性时钟与像素级断言的无头集成测试，直接在标准 `#[test]` 中运行：
 
 - 使用 `VeloxEngine::new(w, h)` 或 `velox_kit::application().build_headless(|cx| ...)` 挂载真实生产视图 `View`，依次驱动 `step_frame()` / `step_frame_dt(dt)`、`dispatch_click(x, y)`、`dispatch_mouse_down` / `dispatch_touch_down`、`dispatch_pointer_down/move/up`、`dispatch_key(KeyCode)`、`resize(w, h)` 并断言视图字段、`Pod` 局部重绘计数与脏矩形列表 `engine.last_damage()`；
+- 对含 `.slide_in(...)` / `.fade_in(...)` 入场动效的页面/浮层，测试中需先执行 `step_frame_dt(16)` + `engine.finish_animations()` + `step_frame_dt(0)` 收敛首帧入场动画后再断言 `cached_draw_ops()` 与命中框；
+- 校验 GPU 与软件后端逐像素位图对齐时，在 `>= 28px` 物理字号场景应通过 `offscreen.set_slug_text_threshold_px(f32::INFINITY)` 切换位图对照模式（默认 `28.0px` 阈值会将大字自动路由至 Slug 2.0 解析曲线）；
 - 使用 `ManualScheduler::new()` 配合 `sched.advance(Duration)` 与 `sched.drive_engine(&mut engine)` 零真睡确定性测试异步任务、定时阶段与 RAII 取消；
 - 使用 `TestingPlatform<W, H, P>` / `WinitPlatform` / `WaylandPlatform` / `MobilePlatform` 验证 `PlatformControlFlow::Wait`（0% 空闲 CPU 休眠）与像素缓冲区输出。
 
@@ -291,6 +304,7 @@ Velox 原生支持无显示服务器、确定性时钟与像素级断言的无�
 | 异步运行时与可插拔调度器   | [async.md](references/core/async.md)                             | `acx.spawn`、`background_spawn`、`Task<T>`、`velox-async` (`tokio`/`smol`)、`ManualScheduler`、`AsyncDriver` |
 | 布局求解与紧凑样式         | [layout-and-style.md](references/core/layout-and-style.md)       | 24B `Style`、`Styled`、`TailwindStyled`、四步求解器、`Grid`、`SafeArea` |
 | 输入事件、焦点与文本引擎   | [events-focus-and-input.md](references/core/events-focus-and-input.md) | `InputEvent`、`PointerKind`、手势、焦点链、`EditableText`、`TextBuffer`、`Navigator` |
-| 动画过渡与过程化 SDF 绘制  | [motion-and-custom-paint.md](references/core/motion-and-custom-paint.md) | 声明式动画、`Tween`、`Presence`、`cx.request_frame`、`img_shader`、`SurfacePainter` |
-| 跨平台后端与多渲染器       | [platforms-and-renderers.md](references/core/platforms-and-renderers.md) | `application()`、`Winit`、`Wayland`、`Android`/`iOS`/`Harmony`/`Web`、`Wgpu`/`Software`、`AsyncPlatform` |
-| 确定性无头 UI 集成测试     | [testing.md](references/core/testing.md)                         | `build_headless`、`VeloxEngine`、`ManualScheduler`、`TestingPlatform`、空闲休眠与 PNG 快照 |
+| 动效 2.0 与过程化绘制      | [motion-and-custom-paint.md](references/core/motion-and-custom-paint.md) | 动效 2.0（Q4 弹簧/AutoAnimate/幽灵退场/FLIP）、`SpringAnimator`、`Tween`、`Presence`、`img_shader` |
+| 2D 交互画布与 Paint 特效   | [canvas-and-effects.md](references/core/canvas-and-effects.md)   | `velox-canvas`（`InteractiveCanvas`/`FlatRTree`/`Minimap`/WGSL）、OKLab 渐变、`backdrop_acrylic`、27 种混合模式、`gpu-interop`、`.ime_caret()` |
+| 跨平台后端与多渲染器       | [platforms-and-renderers.md](references/core/platforms-and-renderers.md) | `application()`、`Winit`、`Wayland`、`Android`/`iOS`/`Harmony`/`Web`、窗口 GPU 局刷、Slug 2.0、`swash`、`AsyncPlatform` |
+| 确定性无头 UI 集成测试     | [testing.md](references/core/testing.md)                         | `build_headless`、`VeloxEngine`、`finish_animations()`、Slug 像素对齐、`ManualScheduler`、`TestingPlatform` |

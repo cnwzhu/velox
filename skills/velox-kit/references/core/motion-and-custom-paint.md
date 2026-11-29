@@ -1,41 +1,51 @@
-# 动画过渡与过程化 SDF 绘制（Transitions / Tween / Presence / img_shader）
+# 动效 2.0、物理弹簧与过程化 SDF 绘制（Motion 2.0 / Spring / Presence / img_shader）
 
-**Contents:** [声明式 Div 过渡动画](#声明式-div-过渡动画) · [命令式补间器 Tween 与退场状态机 Presence](#命令式补间器-tween-与退场状态机-presence) · [缓动曲线与循环模式](#缓动曲线与循环模式) · [零堆位图贴图与过程化 SurfacePainter](#零堆位图贴图与过程化-surfacepainter)
+**Contents:** [声明式动效 2.0（Q4 弹簧 / AutoAnimate / 幽灵退场 / FLIP）](#声明式动效-20q4-弹簧--autoanimate--幽灵退场--flip) · [命令式补间器 Tween、SpringAnimator 与 Presence](#命令式补间器-tween-springanimator-与-presence) · [缓动曲线、循环模式与无障碍减弱动效](#缓动曲线循环模式与无障碍减弱动效) · [零堆位图贴图与过程化 SurfacePainter](#零堆位图贴图与过程化-surfacepainter)
 
 ---
 
-## 声明式 Div 过渡动画
+## 声明式动效 2.0（Q4 弹簧 / AutoAnimate / 幽灵退场 / FLIP）
 
-当元素拥有稳定 `u32` ID（`.id(u32)` 或 `.key(...)`）时，`VeloxEngine` 会在 `MotionCache` 中跟踪上一帧状态并自动插值（纯整数定点数运算，完成后自动静止进入 0% CPU `Wait`）：
+当元素拥有稳定 `u32` ID（`.id(u32)` 或 `.key(...)`）时，`VeloxEngine` 会在 `MotionCache` 中跟踪上一帧状态并自动插值。v0.5.0 全面升级为 **Q4（1/16 px）亚像素二阶物理弹簧**（零结构体膨胀，中途打断自动继承瞬时速度，完成后严格收敛至 `0% CPU Wait`）：
 
 ```rust
+// 1. 容器级零配置列表增删重排 + 交错延迟 + 幽灵快照退场
 div()
-    .id(200)
-    .w(240)
-    .h(44)
-    .bg(if self.active { theme.primary } else { theme.secondary })
-    .animate_color(Duration::from_millis(160))
-    .animate_bounds(Duration::from_millis(200))
-    .ease(Easing::EaseOut)
+    .id(500)
+    .flex_col()
+    .gap(8)
+    .auto_animate()
+    .stagger(Duration::from_millis(30))
+    .children(cx, self.items.iter().map(|item| {
+        div()
+            .key(&item.id.to_le_bytes())
+            .slide_in(0, 10, Duration::from_millis(200))
+            .ease_spring()
+            .slide_out(0, -10, Duration::from_millis(160))
+            .child(cx, text(item.title))
+    }))
 ```
 
 | 方法 | 作用 |
 | --- | --- |
 | `.animate_color(dur)` / `.animate_bg(dur)` | 平滑插值背景色与边框色变更 |
-| `.animate_bounds(dur)` | 平滑插值元素屏幕坐标与尺寸变更 |
-| `.animate_opacity(dur)` | 平滑插值整体不透明度 `.opacity(0..=255)` |
-| `.animate_all(dur)` | 同时开启颜色、边界与不透明度过渡 |
-| `.enter_from(opacity, dx, dy, dur)` | 首次挂载时从起始透明度与偏移滑入 |
-| `.fade_in(dur)` / `.slide_in(dx, dy, dur)` | 入场淡入与滑入快捷方式 |
-| `.ping_pong_bg(from_bg, dur)` | 在 `from_bg` 与当前 `.bg(...)` 之间无限往复呼吸闪烁 |
-| `.ease(Easing)` / `.duration(dur)` / `.delay(dur)` | 指定缓动曲线、覆盖时长或启动延迟（支持列表交错 stagger） |
-| `.repeat_infinite()` / `.repeat_ping_pong()` | 设循环模式为 `LoopMode::Infinite` 或 `LoopMode::PingPong` |
+| `.animate_bounds(dur)` / `.spring_bounds(dur)` | 几何坐标与尺寸过渡；`.spring_bounds(dur)` 启用 Q4 亚像素二阶速度继承物理弹簧 |
+| `.animate_opacity(dur)` / `.animate_all(dur)` | 不透明度 `.opacity(0..=255)` 或全属性联动过渡 |
+| `.enter_from(opacity, dx, dy, dur)` / `.fade_in(dur)` / `.slide_in(dx, dy, dur)` | 首次挂载入场动画（**注意**：首帧 `t=0` 时 `opacity = 0`，单测中如需立刻读取终态布局/命中框，需先调用 `engine.finish_animations()` + `engine.step_frame_dt(0)`） |
+| `.fade_out(dur)` / `.slide_out(dx, dy, dur)` | **零配置幽灵快照退场**：节点从视图树卸载时由 `MotionCache` 自动接管快照播完退场动画，无需手写 `Presence` 状态机 |
+| `.auto_animate()` / `.auto_animate_with(dur)` / `.stagger(step)` | 容器级自动布局重排（子节点增删/排序自动平滑滑移）与级联交错入场延迟 |
+| `.flip_layout(dur)` | 合成层 FLIP 变换（含圆角逆缩放，避免大卡片缩放时圆角变形） |
+| `.ease(Easing)` / `.ease_spring()` / `.duration(dur)` / `.delay(dur)` | 缓动曲线（`Easing::Spring` + `LoopMode::Once` 自动激活二阶物理弹簧）、时长与延迟 |
+| `.ping_pong_bg(from_bg, dur)` / `.repeat_infinite()` / `.repeat_ping_pong()` | 往复呼吸脉冲或循环模式 |
 
 ---
 
-## 命令式补间器 Tween 与退场状态机 Presence
+## 命令式补间器 Tween、SpringAnimator 与 Presence
 
-当元素需要在隐藏后“延迟卸载直到退场动画播完”，或需要动画化非布局属性（仪表盘角度、进度值、旋转角度）时，把 `Copy` 的 `Tween` / `Presence` 存在 `View` 字段中：
+当需要驱动非布局数值（仪表盘角度、波形偏移、多通道联动弹簧）或精细控制延迟卸载时，可使用：
+
+- **组件层多通道弹簧**：`velox_kit::component::{SpringAnimator, MotionPreset, SpringCard, SpringProgress, SpringReveal}`（内置 `Snappy` / `Gentle` / `Bouncy` 等预设，`animate_to` / `impulse` / `jump_to` / `is_active()`），以及 `velox_engine::motion::rubberband(...)` 双曲橡皮筋阻尼映射；
+- **零堆 `Copy` 状态机**：`Tween` 与 `Presence`（直接嵌入 `View` 字段）：
 
 ```rust
 struct PopupView {
@@ -67,16 +77,16 @@ cx.keep_animating(self.popup.is_animating(now));
 
 ---
 
-## 缓动曲线与循环模式
+## 缓动曲线、循环模式与无障碍减弱动效
 
 `Easing` 内置 8 种纯粹基于整数定点数求值的曲线（无硬件浮点依赖）：
 
 - `Linear`、`EaseIn`、`EaseOut`（默认）、`EaseInOut`
-- `Spring`（二阶欠阻尼弹簧，带 ~8–10% 物理回弹）
+- `Spring`（二阶欠阻尼速度继承物理弹簧，在 `LoopMode::Once` 下启用 Q4 亚像素积分；注意 `260ms` 弹簧收敛至 `0.25px` 静止阈值通常约需 `26–45` 帧 @ 16ms）
 - `EaseOutBack`（过冲回落，适合卡片与弹出面板入场）
 - `Bounce`（落地多次弹跳）、`Elastic`（指数衰减弹性振荡）
 
-在无障碍“减少动态效果”或单元测试需要快进到底时，可调用 `engine.finish_animations()` 立即结束所有单次过渡。
+- **快进与无障碍**：调用 `engine.finish_animations()` 立即结束所有单次过渡并停留在目标状态；调用 `engine.set_reduced_motion(true)` 开启系统级“减弱动态效果”无障碍模式。
 
 ---
 

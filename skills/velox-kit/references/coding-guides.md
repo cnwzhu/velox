@@ -15,12 +15,13 @@ Velox 采用严格单向依赖的分层 Workspace 架构（以 `MPL-2.0` 协议�
    - 视图与状态池（`View`、`Widget<'a>`、`PodPool`、`Handle<V>`、`FrameScope`、`Scope<V>`、`ActionScope`）
    - 响应式信号图（`Signal<T>`、`Computed<T>`、`Effect`、`batch`）
    - 极简桌面启动层与异步运行时（`app`：`application` / `open_window`；`async_rt`：`AsyncDriver` / `run_async_event_loop` / `SchedulerBackend` / `ForegroundExecutor` / `BackgroundExecutor` / `Task<T>` / `NativeStdScheduler` / `ManualScheduler`）
-   - 紧凑样式与四步布局引擎（`Style`、`Styled`、`Two-Pass Axis Solver`、`Region`、`DamageTracker`、`MotionCache`）
-   - 跨平台与双渲染后端（`platform::{winit, wayland, mobile, android, ios, harmony, web, testing}`、`renderers::{software, wgpu}`）
-2. **`crates/velox-base`**：构建在 `velox-engine` 之上的无样式行为原语层：70+ 基础组件交互逻辑、文本/代码编辑状态机（`EditableText`、`TextBuffer`、`CodeEditor`）、页面路由栈（`Navigator`）、等高虚拟列表（`UniformList` / `VirtualList`）与统一修饰 Trait（`Sizable`、`Variants`、`Disableable`）。
-3. **`crates/velox-component`**：构建在 `velox-base` 之上的 Shadcn Zinc + Blue Tailwind 风格主题化包装层（`define_themed_component!`、`TailwindStyled`、`Theme` / `ThemeMode`）。
-4. **`crates/velox-async`**：独立可插拔第三方异步调度器适配 Crate，通过 Cargo feature 按需开启（`tokio` -> `TokioScheduler`；`smol` -> `SmolScheduler`），严禁被 `velox-engine` / `velox-base` 反向依赖。
-5. **`crates/velox-kit`**：**应用唯一依赖 Crate**，统一重导出上述层级并提供稳定无歧义的 `Base*` / `Themed*` 别名、可选 `tokio`/`smol` feature 透传与 `prelude`。
+   - 紧凑样式、布局、动效 2.0 与特效管线（`Style`、`Styled`、`Two-Pass Axis Solver`、`Region`、`DamageTracker`、`MotionCache`、OKLab 渐变 / 毛玻璃 / 混合模式、`RichText`、`VectorCanvas`）
+   - 跨平台与双渲染后端（`platform::{winit, wayland, mobile, android, ios, harmony, web, testing}`、`renderers::{software, wgpu}`，含窗口 GPU 局刷、混合 Slug 2.0 字形、可选 `swash` / `gpu-interop`）
+2. **`crates/velox-base`**：构建在 `velox-engine` 之上的无样式行为原语层：75+ 基础组件交互逻辑、文本/代码编辑状态机（`EditableText`、`TextBuffer`、`CodeEditor`、`SyntaxEditor`）、页面路由栈（`Navigator`）、等高虚拟列表（`UniformList` / `VirtualList`）与统一修饰 Trait（`Sizable`、`Variants`、`Disableable`）。
+3. **`crates/velox-component`**：构建在 `velox-base` 之上的 Shadcn Zinc + Blue Tailwind 风格主题化包装层（`define_themed_component!`、`TailwindStyled`、`Theme` / `ThemeMode` 与 `SpringAnimator` / `SpringCard` / `SpringProgress` / `SpringReveal`）。
+4. **`crates/velox-canvas`**：构建在 `velox-engine` 之上的高密度 2D 交互画布层（`InteractiveCanvas`、`SceneStore`、`FlatRTree`、`ViewportController`、`LodPolicy`、`Minimap` 与可选 `custom-shader` WGSL 逃生舱）。
+5. **`crates/velox-async`**：独立可插拔第三方异步调度器适配 Crate，通过 Cargo feature 按需开启（`tokio` -> `TokioScheduler`；`smol` -> `SmolScheduler`），严禁被 `velox-engine` / `velox-base` 反向依赖。
+6. **`crates/velox-kit`**：**应用唯一依赖 Crate**，统一重导出上述层级并提供稳定无歧义的 `Base*` / `Themed*` 别名、可选 `tokio`/`smol`/`swash`/`custom-shader`/`gpu-interop` feature 透传与 `prelude`。
 
 ---
 

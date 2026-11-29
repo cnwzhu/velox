@@ -37,7 +37,17 @@ fn test_real_view_interaction_and_occlusion() {
 
 ### 常用驱动 API
 
-- 帧步进：`engine.step_frame()`（默认 16ms）、`engine.step_frame_dt(dt_ms)`、`engine.finish_animations()`（快进所有过渡到终点）；
+- 帧步进：`engine.step_frame()`（默认 16ms）、`engine.step_frame_dt(dt_ms)`、`engine.finish_animations()`（快进所有单次过渡到终点）、`engine.set_reduced_motion(bool)`；
+- **入场动效收敛辅助（v0.5.0 必知）**：当页面或浮层挂载了 `.slide_in(...)` / `.fade_in(...)` 时，首帧 `t = 0` 处 `opacity = 0`，不会发射不透明 `Quad`。单测切页后若需立即检查 `cached_draw_ops()` 或命中框且保留光标首帧闪烁相位，应封装：
+  ```rust
+  fn settle_entrance(engine: &mut VeloxEngine) {
+      let _ = engine.step_frame_dt(16);
+      engine.finish_animations();
+      let _ = engine.step_frame_dt(0);
+  }
+  ```
+- **二阶物理弹簧收敛帧预算**：使用 `Easing::Spring`（如 260ms `ProgressBar`）的 Q4 亚像素二阶弹簧收敛至 `0.25px` 静止阈值通常需要约 `26–45` 帧（`@ 16ms`），测试收敛循环上限建议设 `40–60` 帧而非按线性时长硬卡 `20` 帧。
+- **GPU vs Software 逐像素对齐测试**：`WgpuOffscreenRenderer` 默认在物理字号 `>= 28.0px` 时自动路由至 **Slug 2.0** 解析曲线（与 `fontdue` 位图覆盖率存在自然边缘差）。做逐像素 `diff == 0` 位图回归断言前，先调用 `offscreen.set_slug_text_threshold_px(f32::INFINITY)`，再切回默认 `28.0px` 校验混合 Slug 2.0 的整屏平均通道误差。
 - 事件注入：`engine.dispatch_click(x, y)`、`dispatch_mouse_down(x, y)` / `dispatch_touch_down(x, y)` / `dispatch_pointer_down_with_kind(x, y, kind)`、`dispatch_pointer_down/move/up`、`dispatch_key(KeyCode)`、`dispatch_swipe(x, y, dir)`、`dispatch_navigate_back()`、`engine.scroll(list_id, delta_y)`；
 - 异步观测与驱动：`engine.poll_async_tasks()`、`engine.has_pending_async_tasks()`、`engine.active_async_task_count()`；
 - 视口与安全区：`engine.resize(w, h)`、`engine.set_safe_area(SafeAreaInsets)`、`engine.set_keyboard_inset(h)`；

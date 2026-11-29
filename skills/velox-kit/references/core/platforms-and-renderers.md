@@ -46,8 +46,12 @@ Velox 将**窗口事件收集与像素/交换链呈现（`velox_kit::platform`�
 
 `DesktopRenderBackend::default_desktop()` 在编译期按启用的 Feature 自动选取最优后端（运行时也可 `.with_backend(...)` 切换）：
 
-1. **`Wgpu`**（`gpu`，**默认启用**）：基于纯 `wgpu`（Win32 D3D12 / macOS Metal / Linux & Android Vulkan / WebGPU）的自研轻量级 2D SDF 单 Pass Instanced 硬件渲染器（含动态字形图集与精灵图集，零重型矢量计算池，直出 Swapchain）；
-2. **`Software`**（始终内置，无需单独 Feature）：纯粹基于整型定点 SDF 扫描线的多线程条带软光栅渲染器，带前向遮挡裁剪剔除（Front-to-Back Culling）。
+1. **`Wgpu`**（`gpu`，**默认启用**）：基于纯 `wgpu`（Win32 D3D12 / macOS Metal / Linux & Android Vulkan / WebGPU）的自研轻量级 2D SDF 硬件渲染器：
+   - **窗口级持久化局部重绘**：自动维护持久化渲染目标（遵循 `NewBuffer` / `ReusedBuffer` 失效语义、动态 HiDPI/Q4 scissor 余量与交换链退避重试），1080p/4K 局部交互帧耗时降低 **41%–77%**；
+   - **混合全局 Slug 2.0 矢量曲线字形**：默认将 `>= 28px` 物理字号的 UI 标题与 `velox-canvas` 标签路由至共享 16B `f16` 二次贝塞尔曲线池，小字号在弹簧飞行中自动切换线性采样、静止切回最近邻；可通过 `set_slug_text_threshold_px(...)` 调整阈值（`0.0` 全 Slug、`f32::INFINITY` 纯位图对照）；
+   - **低显存离屏池与高级特效**：Dual Kawase 乒乓离屏池（16 页画廊峰值离屏显存约 `4.19 MiB`，`-86%`）、27 种混合模式、OKLab 渐变、SVG 路径裁剪、可选 `swash` OpenType/可变字体与 `custom-shader` WGSL 逃生舱；
+   - **零拷贝跨框架互操作（`gpu-interop`）**：通过统一 C ABI + DX12 NT Handle / Vulkan DMA-BUF / Metal IOSurface 零拷贝嵌入 Qt6 / WPF / WinUI 3 / GTK4。
+2. **`Software`**（始终内置，无需单独 Feature）：纯粹基于整型定点 SDF 扫描线的多线程条带软光栅渲染器，带 64×64 空间分桶前向遮挡剔除（Front-to-Back Culling）与 HiDPI 多条带文本度量预计算（1.5×/2.0× 提速 **63%–65%**）。
 
 ---
 

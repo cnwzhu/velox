@@ -7,28 +7,32 @@
 ### `Cargo.toml`
 
 ```toml
-# 桌面应用（零配置开箱即用：默认启用 gpu + winit + component，使用内置零依赖 NativeStdScheduler）
+# 桌面应用（零配置开箱即用：默认启用 gpu + winit + component + canvas，使用内置零依赖 NativeStdScheduler）
 [dependencies]
-velox-kit = { path = "../../crates/velox-kit" }
+velox-kit = "0.5"
 
-# 需要复用 Tokio 生态（reqwest / sqlx / tokio::net）或轻量级 smol 时按需启用对应 feature：
-# velox-kit = { path = "../../crates/velox-kit", features = ["tokio"] }
-# velox-kit = { path = "../../crates/velox-kit", features = ["smol"] }
+# 按需启用 Tokio / smol 异步调度、swash OpenType 塑形/可变字体、自定义 WGSL 着色器或跨框架零拷贝 GPU 互操作：
+# velox-kit = { version = "0.5", features = ["tokio", "swash", "custom-shader"] }
+# velox-kit = { version = "0.5", features = ["gpu-interop"] }
 
 # 移动端 / WebAssembly 极简软光栅包体（关闭 default-features，按需加 "gpu" 或 "winit"）
-# velox-kit = { path = "../../crates/velox-kit", default-features = false, features = ["component"] }
+# velox-kit = { version = "0.5", default-features = false, features = ["component"] }
 ```
 
 ### 常用 Feature 一览
 
 | Feature | 含义 |
 | --- | --- |
-| `default` | `gpu` + `winit` + `component`（桌面应用开箱即用 GPU 窗口与全套组件；默认 0 外部异步运行时依赖） |
+| `default` | `gpu` + `winit` + `component` + `canvas`（桌面应用开箱即用 GPU 窗口局刷、75+ 组件与 2D 交互画布；默认 0 外部异步运行时依赖） |
 | `std` | 标准库运行时、极简 `app` 启动层、内置双执行器异步与全部纯 Rust 跨平台桥接（Wayland / Android / iOS / HarmonyOS / Web） |
 | `winit` | 跨平台桌面窗口（Windows Win32 / macOS AppKit / Linux Wayland）+ `softbuffer`（隐含 `std`） |
-| `base` | 开启 `velox-base` 无样式基础组件库与 `Base*` 类型别名 |
-| `component` | 开启 `velox-component` Shadcn Zinc + Blue 主题化包装组件与 `Themed*` 类型别名（隐含 `base`） |
-| `gpu` | 开启自研轻量级 `wgpu` 2D SDF 硬件渲染后端（隐含 `std`；单 Pass Instanced 合批直出 Swapchain；内置 `software` 软光栅始终可用） |
+| `base` | 开启 `velox-base` 75+ 无样式基础组件库与 `Base*` 类型别名 |
+| `component` | 开启 `velox-component` Shadcn Zinc + Blue 主题化包装组件、`SpringAnimator` 与 `Themed*` 类型别名（隐含 `base`） |
+| `canvas` | 开启 `velox-canvas` 高密度 2D 交互画布（`InteractiveCanvas`、`SceneStore`、`FlatRTree`、`Minimap`） |
+| `gpu` | 开启自研轻量级 `wgpu` 2D SDF 硬件渲染后端（隐含 `std`；支持窗口级持久局部重绘、混合 Slug 2.0 矢量曲线字形与 Dual Kawase 毛玻璃；内置 `software` 软光栅始终可用） |
+| `swash` | 可选零拷贝 OpenType GSUB/GPOS 塑形、多脚本混排与可变字体轴（`wght`/`wdth`/`slnt`/`opsz`）引擎 |
+| `custom-shader` | 可选自定义 WGSL 着色器逃生舱（依赖 `gpu`，按 Z 序嵌入 `velox-canvas` / UI 管线） |
+| `gpu-interop` | 跨框架零拷贝 GPU 显存句柄互操作（Windows DX12 NT Handle / Linux Vulkan DMA-BUF / Metal IOSurface，用于嵌入 Qt / WPF / WinUI 3 / GTK4） |
 | `tokio` | 按需启用 `velox-async/tokio` 适配层，导出 `TokioScheduler`、`.with_tokio()` / `.use_tokio()`（默认关闭） |
 | `smol` | 按需启用 `velox-async/smol` 适配层，导出 `SmolScheduler`、`.with_smol()` / `.use_smol()`（默认关闭） |
 
