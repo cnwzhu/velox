@@ -136,6 +136,8 @@ impl<'a> IntoElement<'a> for Div<'a> {
                     on_key_nav: self.on_key_nav,
                     on_navigate_back: self.on_navigate_back,
                     on_secondary_click: self.on_secondary_click,
+                    on_file_hover: self.on_file_hover,
+                    on_file_drop: self.on_file_drop,
                 }))
             } else {
                 None
@@ -259,6 +261,10 @@ pub struct Div<'a> {
     pub on_navigate_back: Option<&'a dyn Fn(&mut ActionScope)>,
     /// 鼠标右键（次键）点击回调闭包（分配于 `ScratchArena`）。
     pub on_secondary_click: Option<&'a dyn Fn(&mut ActionScope)>,
+    /// 外部 OS 文件拖拽悬停进入/移动/离开回调闭包（分配于 `ScratchArena`）。
+    pub on_file_hover: Option<&'a dyn Fn(crate::pod::FileHoverEvent, &mut ActionScope)>,
+    /// 外部 OS 文件拖放到当前容器回调闭包（支持多文件，分配于 `ScratchArena`）。
+    pub on_file_drop: Option<&'a dyn Fn(crate::pod::FileDropEvent, &mut ActionScope)>,
     /// 显式層级排序优先级（默认 `0`；用于控制同层或浮层间的绘制先后顺序）。
     pub z_index: i8,
     /// 解析式 SDF 软阴影 `(blur_radius, offset_x, offset_y, color)`（无需离屏模糊缓冲区）。
@@ -332,6 +338,8 @@ pub fn div<'a>() -> Div<'a> {
         on_key_nav: None,
         on_navigate_back: None,
         on_secondary_click: None,
+        on_file_hover: None,
+        on_file_drop: None,
         z_index: 0,
         shadow: None,
         grid_cols: 0,
@@ -413,6 +421,12 @@ impl<'a> Div<'a> {
             || self.on_key_nav.is_some()
             || self.on_navigate_back.is_some()
             || self.on_secondary_click.is_some()
+            || self.on_file_hover.is_some()
+            || {
+                {
+                    self.on_file_drop.is_some()
+                }
+            }
     }
 
     /// 设置元素的跨帧唯一标识符（用于过渡动画与滚动位置记忆）。
@@ -1322,6 +1336,29 @@ impl<'a> Div<'a> {
         handler: &'a dyn Fn(crate::pod::SwipeDir, &mut ActionScope),
     ) -> Self {
         self.on_swipe = Some(handler);
+        self
+    }
+
+    /// 绑定外部 OS 文件拖拽悬停进入/移动/离开回调（直接配合 `cx.listener(|this, ev: FileHoverEvent, acx| ...)` 使用）。
+    #[inline(always)]
+    pub fn on_file_hover(
+        mut self,
+        handler: &'a dyn Fn(crate::pod::FileHoverEvent, &mut ActionScope),
+    ) -> Self {
+        self.on_file_hover = Some(handler);
+        self
+    }
+
+    /// 绑定外部 OS 文件拖放到当前容器的回调（直接配合 `cx.listener(|this, ev: FileDropEvent, acx| ...)` 使用）。
+    ///
+    /// 支持一次拖入多个本地文件，按命中区从前到后派发并自动遵守模态遮罩 `.occlude_hit()` 拦截规则；
+    /// 回调内可调用 `acx.stop_propagation()` 阻止继续向父容器冒泡。
+    #[inline(always)]
+    pub fn on_file_drop(
+        mut self,
+        handler: &'a dyn Fn(crate::pod::FileDropEvent, &mut ActionScope),
+    ) -> Self {
+        self.on_file_drop = Some(handler);
         self
     }
 

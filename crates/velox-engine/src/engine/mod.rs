@@ -131,7 +131,10 @@ pub struct VeloxEngine {
     last_pinch_delta_x1000: i16,
     last_rotate_deg10: i16,
     file_drop_hover: Option<(i16, i16)>,
+    hovered_file_drop_id: Option<u32>,
     dropped_files: std::vec::Vec<std::path::PathBuf>,
+    window_id: crate::app::AppWindowId,
+    window_cmds: Option<crate::app::WindowCommandQueue>,
     keymap: crate::keymap::Keymap<ENGINE_KEYMAP_CAP>,
 }
 
@@ -193,7 +196,10 @@ impl VeloxEngine {
             last_pinch_delta_x1000: 0,
             last_rotate_deg10: 0,
             file_drop_hover: None,
+            hovered_file_drop_id: None,
             dropped_files: std::vec::Vec::new(),
+            window_id: crate::app::AppWindowId(1),
+            window_cmds: None,
             keymap: crate::keymap::Keymap::new(),
         }
     }
@@ -260,10 +266,32 @@ impl VeloxEngine {
         self.file_drop_hover
     }
 
-    /// 记录外部 OS 拖入的文件路径并派发 `FileDropped` 事件。
+    /// 绑定当前引擎所属的应用级窗口 ID 与跨窗口指令队列（由 `AppContext` / 多窗口运行器调用）。
+    #[inline]
+    pub(crate) fn attach_window_context(
+        &mut self,
+        window_id: crate::app::AppWindowId,
+        window_cmds: crate::app::WindowCommandQueue,
+    ) {
+        self.window_id = window_id;
+        self.window_cmds = Some(window_cmds);
+    }
+
+    /// 获取当前引擎绑定的应用级窗口唯一标识符 [`crate::app::AppWindowId`]。
+    #[inline(always)]
+    pub const fn window_id(&self) -> crate::app::AppWindowId {
+        self.window_id
+    }
+
+    /// 将当前引擎所属 `PodPool` 的待处理响应式信号脏标刷入脏队列（供多窗口宿主精确判断各窗是否需重绘）。
+    #[inline]
+    pub fn flush_signal_dirty_pods(&mut self) {
+        self.pool.flush_signal_dirty_pods();
+    }
+
+    /// 记录外部 OS 拖入的文件路径（随后派发 `InputEvent::FileDropped` 或调用 `dispatch_file_drop` 触发容器回调）。
     pub fn push_dropped_file(&mut self, path: std::path::PathBuf, x: i16, y: i16) {
         self.dropped_files.push(path);
-        self.file_drop_hover = None;
         self.interaction_dirty = true;
         let _ = (x, y);
     }
@@ -346,7 +374,9 @@ impl VeloxEngine {
             drag_ev,
             self.frame_scope.now_ms,
         );
-        let acx = acx.with_async_app(self.async_rt.async_app());
+        let acx = acx
+            .with_async_app(self.async_rt.async_app())
+            .with_window_context(self.window_id, self.window_cmds.clone());
         acx
     }
 

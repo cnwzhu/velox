@@ -60,7 +60,8 @@ let snapshot = this.read(&cx, |view| view.loaded);
    - `cx.arena()`：获取瞬态 `ScratchArena`；
    - `cx.theme()` / `cx.override_theme(theme)`：读取或帧内临时覆盖 `CoreTheme`（分配于 `ScratchArena`）；
    - `cx.safe_area()` / `cx.keyboard_inset()`：读取安全区与软键盘遮挡高度；
-   - `cx.now_ms()` / `cx.request_frame()` / `cx.keep_animating(running)`：访问引擎单调时钟并调度连续动画帧。
+   - `cx.now_ms()` / `cx.request_frame()` / `cx.keep_animating(running)`：访问引擎单调时钟并调度连续动画帧；
+   - `cx.is_file_hovering()` / `cx.file_drop_hover_pos()`：查询当前窗口是否正有操作系统文件拖放悬停及逻辑坐标。
 2. **`Scope<V>`**：传入 `View::render<'a>(&mut self, cx: &'a mut Scope<Self>)`：
    - 内存布局 `#[repr(transparent)]` 且实现 `Deref<Target = FrameScope>`；
    - `cx.listener(|this, event: E, acx| { ... })`：生成 `&'a dyn Fn(E, &mut ActionScope)`；
@@ -69,7 +70,8 @@ let snapshot = this.read(&cx, |view| view.loaded);
    - 标脏与事件控制：`acx.notify()`、`acx.skip_notify()`（`listener` / `action` 默认自动标脏）、`acx.stop_propagation()`；
    - 输入快照：`acx.click_position()`、`acx.drag_event()`、`acx.now_ms()`；
    - 跨视图访问：`acx.read(other_handle)`、`acx.update(other_handle, |v, acx| ...)`、`acx.notify_handle(handle)`；
-   - 异步与延迟调度（`std`）：`acx.handle::<Self>()`、`acx.spawn(async move |this: Handle<Self>, mut cx: AsyncApp| ...)`、`acx.spawn_app(...)`、`acx.background_executor()`、`acx.background_spawn(...)`、`acx.timer(dur)`、`acx.defer(...)`、`acx.defer_self::<Self, _>(...)`。
+   - 运行期多窗口控制：`acx.window_id()`、`acx.open_window(opts, |wcx| ...)`（返回 `Option<WindowHandle<V>>`，通过 `.id()` 获取 `AppWindowId`，与主窗口共享 `wgpu::Device`）、`acx.close_window()`、`acx.close_window_by_id(id)`、`acx.set_window_title(title)`、`acx.set_window_title_by_id(id, title)`；
+   - 异步与延迟调度：`acx.handle::<Self>()`、`acx.spawn(async move |this: Handle<Self>, mut cx: AsyncApp| ...)`、`acx.spawn_app(...)`、`acx.background_executor()`、`acx.background_spawn(...)`、`acx.timer(dur)`、`acx.defer(...)`、`acx.defer_self::<Self, _>(...)`。
 4. **`AsyncApp`**（`std`）：跨 `.await` 存活于 UI 主线程的前景异步上下文（`!Send`），支持 `cx.background_spawn`、`cx.background_executor`、`cx.timer`、`cx.spawn`、`cx.spawn_for`、`cx.defer`、`cx.update`、`cx.read` 与 `cx.now_ms()`（完整用法见 [async.md](async.md)）。
 
 ---

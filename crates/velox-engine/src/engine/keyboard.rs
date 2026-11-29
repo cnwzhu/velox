@@ -90,21 +90,15 @@ impl VeloxEngine {
                 }
                 handled
             }
-            InputEvent::FileHovered { x, y } => {
-                self.file_drop_hover = Some((x, y));
-                self.interaction_dirty = true;
-                true
+            InputEvent::FileHovered { x, y } => self.dispatch_file_hover(x, y),
+            InputEvent::FileDropped { x, y } => {
+                {
+                    let paths = core::mem::take(&mut self.dropped_files);
+                    let _ = self.dispatch_file_drop(paths, x, y);
+                    true
+                }
             }
-            InputEvent::FileDropped { .. } => {
-                self.file_drop_hover = None;
-                self.interaction_dirty = true;
-                true
-            }
-            InputEvent::FileHoverCancelled => {
-                self.file_drop_hover = None;
-                self.interaction_dirty = true;
-                true
-            }
+            InputEvent::FileHoverCancelled => self.dispatch_file_hover_cancelled(),
             InputEvent::SystemThemeChanged { dark } => {
                 if self.system_theme_dark != dark {
                     self.system_theme_dark = dark;

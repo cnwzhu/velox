@@ -97,16 +97,66 @@ impl WinitPlatform {
         &self.driver
     }
 
-    /// 启动基于 `winit::event_loop::EventLoop` + `softbuffer` 的原生跨平台窗口事件循环。
+    /// 启动基于 `winit::event_loop::EventLoop` + `softbuffer` / `wgpu` 的原生跨平台单窗口事件循环
+    /// （同时支持运行期通过 `ActionScope::open_window` 动态打开额外原生窗口）。
     pub fn run(self, mut core: VeloxEngine, scroll_list_id: Option<u32>) {
+        let defaults = crate::app::AppWindowDefaults {
+            theme: core.theme(),
+            locale: Some(core.locale()),
+            backend: self.driver.backend(),
+            dpi_scale: if self.dpi_scale_explicit {
+                Some(self.dpi_scale)
+            } else {
+                None
+            },
+            ..crate::app::AppWindowDefaults::default()
+        };
+        let window_cmds = crate::app::WindowCommandQueue::new(defaults);
+        let id = window_cmds.alloc_id();
+        core.attach_window_context(id, window_cmds.clone());
+
+        let mut options = crate::app::WindowOptions::new(self.title)
+            .size(
+                self.width.clamp(1, i16::MAX as usize) as i16,
+                self.height.clamp(1, i16::MAX as usize) as i16,
+            )
+            .backend(self.driver.backend());
+        if self.dpi_scale_explicit {
+            options = options.dpi_scale(self.dpi_scale);
+        }
+        if let Some(scroll_id) = scroll_list_id {
+            options = options.scroll_list_id(scroll_id);
+        }
+
+        Self::run_windows(
+            std::vec![crate::app::BuiltWindow {
+                id,
+                options,
+                engine: core,
+            }],
+            window_cmds,
+        );
+    }
+
+    /// 启动原生跨平台多窗口事件循环（共享单一 `wgpu::Device` / `Queue` / 磁盘 PSO 缓存与跨窗 `Signal` 同步，
+    /// 并支持运行期通过 `ActionScope::open_window` / `close_window` / `set_window_title` 动态管理窗口）。
+    pub(crate) fn run_windows(
+        mut windows: std::vec::Vec<crate::app::BuiltWindow>,
+        window_cmds: crate::app::WindowCommandQueue,
+    ) {
+        if windows.is_empty() {
+            return;
+        }
         #[cfg(feature = "winit")]
         {
-            // 启动阶段后台线程并行预热系统主字体（CJK 语言下同步预热回退字库），与 EventLoop 及 GPU 管线初始化并发重叠
+            // 启动阶段后台线程并行预热系统主字体（CJK 语言下同步预热回退字库）
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let loc = core.locale();
-                let lang = loc.language();
-                let preload_cjk = lang == "zh" || lang == "ja" || lang == "ko";
+                let preload_cjk = windows.iter().any(|w| {
+                    let loc = w.engine.locale();
+                    let lang = loc.language();
+                    lang == "zh" || lang == "ja" || lang == "ko"
+                });
                 crate::display::ttf_atlas::spawn_font_preload(preload_cjk);
             }
 
@@ -114,102 +164,83 @@ impl WinitPlatform {
                 Ok(el) => el,
                 Err(e) => {
                     eprintln!("[velox::platform::winit] 无法初始化显示服务器 EventLoop ({e})，回退至无头验证模式。");
-                    self.run_headless(&mut core, 10);
+                    for w in &mut windows {
+                        let plat = WinitPlatform::new(
+                            w.options.title.clone(),
+                            w.options.width.max(1) as usize,
+                            w.options.height.max(1) as usize,
+                        )
+                        .with_backend(
+                            w.options
+                                .backend
+                                .unwrap_or_else(super::DesktopRenderBackend::default_desktop),
+                        );
+                        plat.run_headless(&mut w.engine, 10);
+                    }
                     return;
                 }
             };
             event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
 
-            let Self {
-                title,
-                width,
-                height,
-                dpi_scale,
-                dpi_scale_explicit,
-                mut driver,
-                wl_surface,
-                ..
-            } = self;
+            let proxy = event_loop.create_proxy();
+            {
+                let wake_proxy = proxy.clone();
+                window_cmds.set_waker(std::sync::Arc::new(move || {
+                    let _ = wake_proxy.send_event(WinitUserEvent::WakeAsync);
+                }));
+            }
 
-            let scale_factor = (dpi_scale.max(1)) as f32;
-            core.set_scale_factor(scale_factor);
-            core.set_pointer_kind(PointerKind::Mouse);
-            let async_proxy = event_loop.create_proxy();
-            core.set_async_waker(move || {
-                let _ = async_proxy.send_event(WinitUserEvent::WakeAsync);
-            });
-            let phys_w = ((width as f32) * scale_factor).round().max(1.0) as usize;
-            let phys_h = ((height as f32) * scale_factor).round().max(1.0) as usize;
-
-            // Instant First-Paint + Async GPU Promotion：
-            // 当选用 GPU 后端时，立刻在独立后台线程并发初始化 wgpu 驱动/适配器/设备/着色器管线，
-            // 主线程零阻塞以内置软件光栅器 ~60ms 秒开首屏，后台 GPU 就绪后自动热升舱接管并释放软件双缓冲。
+            // 只要任一初始窗口或默认配置启用 GPU 后端，即在后台线程并发初始化共享的 PreparedWgpuContext，
+            // 供主窗口与后续所有动态打开的子窗口零重复设备初始化复用。
             #[cfg(feature = "gpu")]
-            let gpu_warmup_in_flight = if driver.backend().is_gpu() {
-                let proxy = event_loop.create_proxy();
+            let wants_gpu = windows.iter().any(|w| {
+                w.options
+                    .backend
+                    .unwrap_or_else(super::DesktopRenderBackend::default_desktop)
+                    .is_gpu()
+            }) || window_cmds.defaults().backend.is_gpu();
+            #[cfg(feature = "gpu")]
+            let gpu_warmup_in_flight = if wants_gpu {
+                let gpu_proxy = proxy.clone();
                 std::thread::Builder::new()
                     .name(String::from("velox-gpu-warmup"))
                     .stack_size(512 * 1024)
                     .spawn(move || {
                         let prepared = crate::renderers::wgpu::PreparedWgpuContext::init_headless();
-                        let _ = proxy.send_event(WinitUserEvent::GpuReady(prepared));
+                        let _ = gpu_proxy.send_event(WinitUserEvent::GpuReady(prepared));
                     })
                     .is_ok()
             } else {
                 false
             };
 
-            // 首帧立即由软件渲染器承接，按真实物理尺寸在 `resumed()` 中分配；GPU 热升舱完成后立即收缩回 1x1 释放内存
-            driver.resize(1, 1);
-
-            let app = std::boxed::Box::new(WinitAppHandler {
-                title,
-                logical_w: width,
-                logical_h: height,
-                phys_w,
-                phys_h,
-                scale_factor,
-                dpi_scale_explicit,
-                core,
-                scroll_list_id,
-                driver,
-                wl_surface,
-                #[cfg(feature = "gpu")]
-                gpu_surface: None,
-                #[cfg(feature = "gpu")]
-                pending_gpu: None,
+            let app = std::boxed::Box::new(WinitAppHandler::new(
+                windows,
+                window_cmds,
+                proxy,
                 #[cfg(feature = "gpu")]
                 gpu_warmup_in_flight,
-                #[cfg(feature = "gpu")]
-                pending_gpu_damage: std::vec::Vec::new(),
-                #[cfg(feature = "gpu")]
-                pending_gpu_full_repaint: false,
-                #[cfg(feature = "gpu")]
-                gpu_present_retry_streak: 0,
-                #[cfg(feature = "gpu")]
-                gpu_retry_not_before: None,
-                #[cfg(feature = "gpu")]
-                window_occluded: false,
-                surface: None,
-                window: None,
-                window_shown: false,
-                force_present_once: false,
-                last_window_theme_dark: None,
-                cursor_pos: (0, 0),
-                mouse_down: false,
-                last_tick: Instant::now() - Duration::from_secs(1),
-                last_ime_area: None,
-                last_cursor: CursorShape::Default,
-            });
+            ));
 
             run_winit_event_loop(event_loop, app);
         }
         #[cfg(not(feature = "winit"))]
         {
-            let _ = scroll_list_id;
-            let _ = &self.title;
+            let _ = window_cmds;
             eprintln!("[velox::platform::winit] 未启用 winit 特性，以无头模式步进 10 帧。");
-            self.run_headless(&mut core, 10);
+            for w in &mut windows {
+                let plat = WinitPlatform::new(
+                    w.options.title.clone(),
+                    w.options.width.max(1) as usize,
+                    w.options.height.max(1) as usize,
+                )
+                .with_backend(
+                    w.options
+                        .backend
+                        .unwrap_or_else(super::DesktopRenderBackend::default_desktop),
+                );
+                plat.run_headless(&mut w.engine, 10);
+            }
         }
     }
 

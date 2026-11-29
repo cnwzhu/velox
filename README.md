@@ -2,13 +2,12 @@
 
 # Velox
 
-**告别 WebView 内存黑洞，告别手搓组件泥潭 —— 专为商业级产品打造的极速纯 Rust 原生 GUI 框架**
+**Ship Native, Gorgeous, Ultra-Fast Rust Apps — Without WebView Bloat or Months of Rebuilding Widgets.**
 
-一套简洁的纯 Rust 声明式代码，直出覆盖 **桌面 · 移动 · Web** 的 60–120fps 原生应用。<br />
-内置 **75+ 现代主题组件**、**Slug 2.0 GPU 矢量字形**、**窗口级 GPU 局部重绘（帧耗直降 41%–77%）**、**物理弹簧动效 2.0** 与 **0% CPU 静止休眠**。
+Write clean, declarative Rust once to deliver 60–120fps native experiences across **Desktop, Mobile & Web** — featuring **75+ modern themed widgets**, **native OS multi-window & file drag-and-drop**, **Slug 2.0 GPU vector typography**, **window-level GPU partial repaint (-41% to -77% frame time)**, **physics Motion 2.0**, and **0% CPU idle sleep**.
 
 <p>
-  <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.en.md">English</a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p>
@@ -20,13 +19,13 @@
 </p>
 
 <p>
-  <a href="#核心价值为什么选择-velox">核心价值</a> &nbsp;·&nbsp;
-  <a href="#velox-vs-主流-gui-框架">框架对比</a> &nbsp;·&nbsp;
-  <a href="#v050-核心引擎突破">v0.5.0 亮点</a> &nbsp;·&nbsp;
-  <a href="#30-秒极速上手">30 秒上手</a> &nbsp;·&nbsp;
-  <a href="#实机效果预览">实机画廊</a> &nbsp;·&nbsp;
-  <a href="#高价值商业落地场景">落地场景</a> &nbsp;·&nbsp;
-  <a href="#开源协议与商业友好承诺">商业许可</a>
+  <a href="#why-teams-choose-velox">Why Velox</a> &nbsp;·&nbsp;
+  <a href="#velox-vs-leading-gui-frameworks">Comparison</a> &nbsp;·&nbsp;
+  <a href="#whats-new-in-v05">v0.5 Highlights</a> &nbsp;·&nbsp;
+  <a href="#30-second-quick-start">Quick Start</a> &nbsp;·&nbsp;
+  <a href="#live-gallery-showcase">Live Showcase</a> &nbsp;·&nbsp;
+  <a href="#built-for-high-impact-apps">Use Cases</a> &nbsp;·&nbsp;
+  <a href="#license--commercial-use">Commercial License</a>
 </p>
 
 <img src="https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-overview-dark.png" alt="Velox Component Gallery" width="920" />
@@ -35,67 +34,70 @@
 
 ---
 
-## 核心价值：为什么选择 Velox？
+## Why Teams Choose Velox
 
-打造一款体验媲美原生、颜值媲美现代 SaaS 的跨平台客户端，通常意味着在 **“Electron 动辄几百 MB 内存与高耗电”** 和 **“原生 GUI 缺组件、开发慢、商业授权昂贵”** 之间痛苦妥协。
+Building a polished cross-platform app usually forces a painful trade-off between **heavy Electron/WebView memory & battery drain** and **bare-bones native toolkits that take months to style or charge steep commercial licensing fees**.
 
-**Velox 让你不再做选择题：**
+**Velox eliminates that trade-off:**
 
-| 业务与工程收益 | Velox 实测能力与架构支撑 |
+| Engineering & Product Impact | How Velox Delivers |
 | --- | --- |
-| **🚀 更快的交互，更低的显存与耗电** | **窗口级 GPU 持久化局部重绘**让 1080p/4K 局部交互帧耗时直降 **41%–77%**；Dual Kawase 乒乓池将 16 页画廊峰值离屏显存从 `30.19 MiB` 压至 `4.19 MiB`（**-86% VRAM**）；画面静止即刻进入 **0% CPU 休眠**，后台常驻零负担。 |
-| **🎨 第一天就交付商业级高颜值 UI** | 内置 **75+ Shadcn / Tailwind 风格主题组件**，暗色/亮色主题平滑过渡与多语言零重启热切换开箱即用。从密码小眼睛、分格 OTP、日历、代码编辑器（原生 IME 光标精准跟随）到交互图表与 AI 对话流，省去数月重复造轮子成本。 |
-| **🔤 印刷级无限缩放文字渲染** | 独创 **Slug 2.0 混合解析曲线管线**（16B `f16` 二次贝塞尔曲线 GPU 直接求交，`>= 28px` 标题与画布标签自动启用），配合可选 **`swash`** OpenType 编程连字与可变字体支持，任意 DPI 缩放锐利如刀；软件高 DPI 多条带文本预计算同步提速 **63%–65%**。 |
-| **✨ 媲美 iOS / 现代旗舰应用的丝滑手感** | **声明式动效 2.0**：1/16 px（Q4）亚像素二阶物理弹簧（随时打断继承瞬时速度，0 阶梯抖动）、容器 `.auto_animate()` + `.stagger()`、零配置幽灵退场、合成层 `.flip_layout()` 圆角逆缩放与双曲橡皮筋回弹。 |
-| **🗺️ 专业级高密度 2D 画布引擎** | `velox-canvas` 采用 32B 静态几何 + 4B 动态状态分离的 GPU Instanced SDF 架构，轻松驾驭**万级任意角旋转图元**、Hilbert R-Tree 毫秒拾取、语义 LOD、全景 `Minimap`、百万行虚拟电子表格、10 万点 LTTB 实时波形与自定义 WGSL 着色器。 |
-| **🔌 一次编写跑 7 端，还能零拷贝嵌入旧系统** | 原生覆盖 **Windows / macOS / Linux（含 Pure Wayland）/ Android / iOS / HarmonyOS NEXT / WebAssembly**；通过 `gpu-interop`（DX12 / Vulkan DMA-BUF / Metal IOSurface）零拷贝嵌入 **Qt6 / WPF / WinUI 3 / GTK4**，平滑升级存量产品。 |
-| **🤖 天生适配 AI 辅助编程** | 直观的 Tailwind 风格纯 Rust 链式 API，**零外部模板语言、零黑盒宏魔法**；仓库内置渐进式披露 Agent Skills，让 AI 编程助手开箱即写出可直接编译交付的高审美界面，大幅缩短迭代周期。 |
+| **🚀 Faster Frames, Tiny VRAM, Zero Idle Drain** | **Window-level GPU partial repaint** cuts 1080p/4K local update frame time by **41%–77%**. Dual Kawase ping-pong pooling drops peak gallery offscreen VRAM from `30.19 MiB` to `4.19 MiB` (**-86% VRAM**). When animations settle, the event loop sleeps at **0% CPU**. |
+| **🪟 Native Multi-Window & Declarative File Drop** | Launch multiple OS windows at startup or spawn/close/rename windows dynamically from any callback (`acx.open_window`, `acx.close_window_by_id`, `acx.set_window_title`) sharing a single `wgpu::Device` with automatic cross-window `Signal<T>` wakeups. Attach `div().on_file_hover(...)` & `div().on_file_drop(...)` for atomic multi-file OS drag-and-drop with modal occlusion and `stop_propagation()`. |
+| **🎨 Ship SaaS-Grade Design on Day One** | **75+ Shadcn / Tailwind-inspired themed widgets** with smooth Dark/Light transitions and zero-restart i18n — password eye toggles, borderless grouped OTP cells, calendars, syntax code editor (with native IME caret tracking), animated charts, and AI chat streams out of the box. |
+| **🔤 Print-Sharp, Resolution-Independent Text** | Hybrid **Slug 2.0 GPU curve rendering** (16B `f16` quadratic Beziers evaluated analytically on the GPU for `>= 28px` UI headings & canvas labels) plus optional **`swash`** OpenType GSUB/GPOS ligatures & variable fonts (`wght/wdth/slnt/opsz`). Multi-strip HiDPI software text precomputation also speeds up CPU fallback by **63%–65%**. |
+| **✨ Fluid, Interruptible Physics Motion 2.0** | **1/16 px (Q4) subpixel second-order springs** inherit instantaneous velocity on mid-flight interruptions with zero stair-stepping; `.auto_animate()` + `.stagger()`, zero-config ghost exits, compositor `.flip_layout()` inverse corner radii, and hyperbolic rubberband overscroll come built in. |
+| **🗺️ High-Density 2D Interactive Canvas** | `velox-canvas` separates 32B static geometry from 4B dynamic state for GPU-instanced SDF rendering — powering thousands of arbitrarily rotated OBBs, millisecond Hilbert R-Tree picking, semantic LOD, `Minimap`, 1M-row virtual `SheetGrid`, 100k-point LTTB plots, and custom WGSL shaders. |
+| **🔌 One Codebase, 7 Platforms & Zero-Copy Host Interop** | Native support for **Windows, macOS, Linux (Wayland / X11), Android, iOS, HarmonyOS NEXT**, and **WebAssembly** — plus `gpu-interop` (DX12 / Vulkan DMA-BUF / Metal IOSurface) to embed Velox zero-copy inside existing **Qt6, WPF, WinUI 3, or GTK4** apps without a rewrite. |
+| **🤖 Built for AI-Assisted Engineering** | Expressive Tailwind-style fluent Rust with **no macro DSLs and no external template toolchain**, paired with progressive-disclosure agent skills so AI coding assistants generate idiomatic, production-ready UIs immediately. |
 
 ---
 
-## Velox vs 主流 GUI 框架
+## Velox vs. Leading GUI Frameworks
 
-在 Rust 与跨平台 GUI 选型中，开发者最常在 **GPUI、Slint、Iced、egui、Tauri / Electron、Flutter 与 Qt** 之间反复权衡。下表从**工程交付速度、运行时资源、渲染管线、专业场景能力与商业许可**等核心维度给出直观对比：
+When choosing a Rust or cross-platform UI stack, teams typically compare **GPUI, Slint, Iced, egui, Tauri / Electron, Flutter, and Qt**. Here is how **Velox (`v0.5`)** stacks up across shipping velocity, runtime footprint, rendering pipeline, pro-app capabilities, and commercial licensing:
 
-| 对比维度 | **Velox (`v0.5`)** | **GPUI** | **Slint** | **Iced** | **egui** | **Tauri / Electron** | **Flutter / Qt** |
+| Dimension | **Velox (`v0.5`)** | **GPUI** | **Slint** | **Iced** | **egui** | **Tauri / Electron** | **Flutter / Qt** |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **开发语言与语法** | **纯 Rust Tailwind 链式 API**（零外部 DSL） | 纯 Rust（Tailwind 风格） | 专有 `.slint` DSL + Rust/C++/JS | 纯 Rust（Elm 架构） | 纯 Rust（即时模式） | HTML/CSS/JS + Rust/Node | Dart / C++ & QML |
-| **开箱即用商业级组件** | **内置 75+ Shadcn 主题组件**（含代码编辑器/图表/日历/OTP/AI 对话） | 核心原语为主（完整组件需三方生态） | 标准桌面控件，现代 SaaS 风格需定制 | 基础控件为主，商业套件较少 | 偏工具/调试风，深度美化成本高 | 依赖庞大前端组件库生态 | 组件丰富，但非 Rust 原生 |
-| **渲染引擎与局部重绘** | **wgpu 窗口级持久局刷（-41%–77%）+ 自动软件回退** | 自研 GPU 管线（无内置软光栅回退） | Skia / FemtoVG / 软件（支持缓冲复用局刷） | wgpu / tiny-skia | 三角网格 + 位图图集（多为整帧重绘） | 系统 WebView / Chromium 合成器 | Impeller / Skia / Qt Quick |
-| **矢量曲线文字与排版** | **混合 Slug 2.0 GPU 曲线 + `swash` 连字/可变字体 + 原生 IME** | 平台原生字形光栅化 | 依赖 Skia / 平台字形 | cosmic-text 位图图集 | 基础位图字形图集 | 浏览器文本栈 | Skia / HarfBuzz |
-| **内存体积与静止功耗** | **纯原生二进制 · 4.19 MiB 离屏池 · 0% CPU 休眠** | 低内存、事件驱动低功耗 | 轻量、事件驱动 | 轻量、事件驱动 | 轻量，但常需手动控制按需重绘 | WebView / Chromium 常驻内存较高 | 运行时体积偏大（Dart VM / Qt 库） |
-| **声明式物理动效** | **内置动效 2.0**（Q4 亚像素二阶弹簧、`.auto_animate()`、幽灵退场、FLIP） | 动画需偏手工状态驱动 | 声明式属性过渡动画 | 动效生态较轻 | 需手写插值 | CSS / JS 动效 | 动效体系完善 |
-| **高密度 2D 画布 & 大数据** | **内置 `velox-canvas`**（GPU 实例化旋转 OBB、Hilbert R-Tree、百万行表、10 万点波形、自定义 WGSL） | 需自行封装 Canvas | 需自行封装 | Canvas 原语需自建空间索引 | Plot 偏基础，超大场景需自研 | Canvas2D / WebGL 跨语言桥接开销大 | CustomPainter / QGraphicsView |
-| **跨平台覆盖** | **Win / macOS / Linux (Pure Wayland) / Android / iOS / HarmonyOS / WASM** | 聚焦桌面端（macOS / Linux / Win） | 桌面 / 移动 / Web | 桌面 / Web | 桌面 / Web / 移动 | 桌面 / 移动 | 移动 / 桌面 / Web |
-| **零拷贝嵌入既有应用** | **内置 `gpu-interop` C ABI（DX12 / DMA-BUF / IOSurface 嵌入 Qt / WPF / WinUI 3 / GTK4）** | 独立应用窗口为主 | 独立窗口 / 集成 | 独立窗口为主 | 可接入现有渲染循环 | 难以作为轻量 HUD 零拷贝内嵌 | 主体框架绑定强 |
-| **商业闭源授权** | **`MPL-2.0`（闭源免费静态链接，零授权费）** | Apache-2.0（上层应用生态含 GPL） | GPLv3 / 署名免版税或付费商业许可 | MIT | MIT / Apache-2.0 | MIT / Apache-2.0 | BSD（Flutter） / 付费商业许可（Qt） |
+| **Language & Authoring** | **Pure Rust Tailwind-style API** (zero external DSL) | Pure Rust (Tailwind-style) | Custom `.slint` DSL + Rust/C++/JS | Pure Rust (Elm architecture) | Pure Rust (immediate mode) | HTML/CSS/JS + Rust/Node | Dart / C++ & QML |
+| **Built-In Production Widgets** | **75+ Shadcn-style themed widgets** (CodeEditor, Charts, Calendar, OTP, AI Chat) | Core primitives (full suite via 3rd-party crates) | Standard desktop controls; SaaS styling takes work | Basic widgets; small styled suite | Tool/debug look; heavy styling effort | Large JS ecosystem to wire up | Rich suites, non-Rust stack |
+| **Multi-Window & OS File Drop** | **Shared-GPU native multi-window + cross-window `Signal` + declarative `on_file_hover`/`on_file_drop`** | Native multi-window + file drop | Multi-window support | Multi-window daemon + file events | Multi-viewport + dropped files | OS multi-window + DOM drag/drop | Multi-window + OS drag/drop |
+| **Renderer & Partial Repaint** | **wgpu persistent partial repaint (-41%–77%) + auto CPU fallback** | Custom GPU shaders (no built-in CPU fallback) | Skia / FemtoVG / software (buffer-reuse repaint) | wgpu / tiny-skia | Triangle mesh + atlas (typically full redraw) | OS WebView / Chromium compositor | Impeller / Skia / Qt Quick |
+| **Vector Curve Text & Shaping** | **Hybrid Slug 2.0 GPU curves + `swash` OpenType/var-fonts + native IME** | OS native text rasterization | Via Skia / platform text | cosmic-text bitmap atlas | Basic bitmap glyph atlas | Browser text stack | Skia / HarfBuzz |
+| **Footprint & Idle Power** | **Native binary · 4.19 MiB offscreen pool · 0% CPU idle** | Low memory, event-driven idle | Lightweight, event-driven | Lightweight, event-driven | Lightweight; needs explicit repaint gating | Higher WebView / Chromium RAM | Larger runtime (Dart VM / Qt libs) |
+| **Declarative Physics Motion** | **Built-in Motion 2.0** (Q4 subpixel springs, `.auto_animate()`, ghost exits, FLIP) | Mostly manual animation state | Declarative property animations | Lightweight animation primitives | Manual interpolation | CSS / JS animations | Mature animation framework |
+| **High-Density 2D Canvas & Data** | **Built-in `velox-canvas`** (GPU-instanced rotated OBBs, Hilbert R-Tree, 1M grid, 100k plots, WGSL) | Custom canvas required | Custom canvas required | Basic canvas; manual spatial indexing | Basic plots; custom work at scale | Canvas2D / WebGL bridge overhead | CustomPainter / QGraphicsView |
+| **Platform Coverage** | **Win / macOS / Linux (Pure Wayland) / Android / iOS / HarmonyOS / WASM** | Desktop-focused (macOS / Linux / Win) | Desktop / Mobile / Web | Desktop / Web | Desktop / Web / Mobile | Desktop / Mobile | Mobile / Desktop / Web |
+| **Zero-Copy Host Embedding** | **Built-in `gpu-interop` C ABI (DX12 / DMA-BUF / IOSurface into Qt / WPF / WinUI 3 / GTK4)** | Standalone window focus | Standalone / integrated | Standalone window focus | Can hook into host render loops | Hard to embed as zero-copy HUD | Tight host framework coupling |
+| **Commercial Closed-Source Use** | **`MPL-2.0` (free static linking, $0 royalties)** | Apache-2.0 (ecosystem apps often GPL) | GPLv3 / Attribution or Paid Commercial | MIT | MIT / Apache-2.0 | MIT / Apache-2.0 | BSD (Flutter) / Paid Commercial (Qt) |
 
-> **一句话选型建议**：如果你想要 **GPUI 般的现代 Rust 审美与极致性能**、**Slint 级的低功耗局刷纪律**、**Shadcn 级的 75+ 开箱即用商业组件**，同时需要 **桌面/移动/Web 全平台覆盖、百万行级专业画布能力与零授权费的 `MPL-2.0` 闭源商用保障** —— **Velox 就是为你准备的。**
-
----
-
-## v0.5.0 核心引擎突破
-
-> **`velox-kit = "0.5"` 已正式发布至 crates.io！** 本次版本聚焦真实生产环境的**帧耗、显存、高 DPI 清晰度与物理动效精度**：
-
-- **🪟 窗口级 GPU 局部重绘（Partial Repaint）**：引入持久化渲染目标，自动区分全帧与复用缓冲状态，仅对脏区裁剪编码并回拷显示；1080p / 4K 局部交互实测帧耗降低 **41%–77%**，并针对高倍 DPI 细线亚像素偏移、圆角裁剪溢出长文本与交换链退避重试完成像素级加固。
-- **🔤 混合全局 Slug 2.0 矢量字形 + `swash` 塑形**：`>= 28px` UI 标题与 `velox-canvas` 共享同一套 16B `f16` 曲线缓冲，大幅降低显存重复占用；可选开启 `features = ["swash"]` 获得完整 OpenType GSUB/GPOS 连字、可变字体轴（`wght/wdth/slnt/opsz`）与多脚本自动分项（中英混排零缺失）。
-- **🪶 LayerPool 离屏显存直降 86%**：重构 Dual Kawase 模糊与离屏图层池释放策略，16 页画廊峰值离屏显存从 **30.19 MiB 降至 4.19 MiB**。
-- **🌀 Q4 亚像素（1/16 px）二阶物理弹簧**：利用现有对齐空洞实现 **0 字节结构体膨胀** 的 1/16 像素级平滑飞行，小字号动效飞行中自动线性采样、静止后切回最近邻保持像素级锐利。
-- **⚡ HiDPI 多条带软件文本度量预计算**：1.5× / 2.0× 高分屏多条带软件光栅路径耗时直降 **63%–65%**，无硬件 GPU 环境下依然轻快流畅。
+> **The Bottom Line**: If you want **GPUI-caliber pure-Rust ergonomics and speed**, **Slint-grade partial-repaint efficiency**, **native multi-window + file drag-and-drop**, and **75+ Shadcn-ready commercial widgets out of the box** — backed by **Desktop/Mobile/Web reach, million-row canvas capabilities, zero-copy host interop, and royalty-free `MPL-2.0` licensing** — **Velox is built for you.**
 
 ---
 
-## 30 秒极速上手
+## What's New in v0.5
 
-在 `Cargo.toml` 中引入唯一推荐入口 `velox-kit`：
+> **`velox-kit = "0.5"` is live on crates.io!** This release targets real-world **frame latency, GPU memory efficiency, native desktop ergonomics, HiDPI clarity, and subpixel motion fidelity**:
+
+- **🖥️ Native Multi-Window & Declarative File Drag-and-Drop**: Open multiple native OS windows at startup or dynamically via `acx.open_window(...)`, `acx.close_window()` / `acx.close_window_by_id(id)`, and `acx.set_window_title(...)` sharing one `wgpu::Device` with automatic cross-window `Signal<T>` wakeups and `application().build_headless_multi(...)` testing. Bind `div().on_file_hover(...)` & `div().on_file_drop(...)` + `cx.is_file_hovering()` for atomic multi-file drops with `.occlude_hit()` modal blocking and `acx.stop_propagation()`.
+- **🪟 Window GPU Partial Repaint**: Persistent offscreen render target following strict `NewBuffer` / `ReusedBuffer` invalidation rules cuts 1080p & 4K local update frame times by **41%–77%**, hardened for HiDPI subpixel hairlines, rounded-parent-clipped text, and retryable swapchain backoff with pending damage accumulation.
+- **🔤 Hybrid Global Slug 2.0 + `swash` Shaping**: Shared 16B `f16` Bezier curve cache across `>= 28px` UI headings and `velox-canvas` labels; optional `features = ["swash"]` enables OpenType GSUB/GPOS ligatures, variable font axes, and multi-script itemization (mixed Latin + CJK with zero missing glyphs).
+- **🪶 -86% LayerPool VRAM**: Ping-pong Dual Kawase intermediate target recycling slashes gallery peak offscreen VRAM from **30.19 MiB down to 4.19 MiB**.
+- **🌀 Q4 Subpixel Physics Springs (0B Struct Bloat)**: 1/16 px subpixel motion precision packed into existing alignment padding, with clamped linear glyph filtering during flight and crisp pixel snapping at rest.
+- **⚡ HiDPI Multi-Strip Software Text Precomputation**: Eliminates redundant per-strip layout passes, cutting 1.5× / 2.0× software text cost by **63%–65%**.
+
+---
+
+## 30-Second Quick Start
+
+Add `velox-kit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
 velox-kit = "0.5"
 ```
 
-不到 40 行纯 Rust，启动你的第一个 GPU 硬件加速原生应用：
+Launch your first GPU-accelerated native Rust app in under 40 lines:
 
 ```rust
 use velox_kit::prelude::*;
@@ -147,162 +149,170 @@ fn main() {
 }
 ```
 
-### 一条命令亲身体验 16 页实机组件画廊
+### Run the 17-Story Interactive Gallery in One Command
 
 ```bash
-# 克隆仓库并立即运行原生 GPU 硬件加速桌面画廊（1280×820）
+# Clone and launch the native GPU-accelerated component gallery (1280×820)
 git clone https://github.com/cnwzhu/velox.git && cd velox
 cargo run -p desktop_app
 
-# 直达高光演示页（支持亮色主题与中/英/日三语实时热切换）
-cargo run -p desktop_app -- --story canvas                 # 2,300+ 旋转 OBB 画布 & 全景鹰眼
-cargo run -p desktop_app -- --story motion                 # 动效 2.0（AutoAnimate / FLIP / 二阶弹簧）
-cargo run -p desktop_app -- --story effects                # 实时毛玻璃、OKLab 渐变、27 种混合模式
-cargo run -p desktop_app -- --story chat                   # AI 流式对话 & 思维链波浪
+# Jump straight to highlight demos (with optional Light mode & live i18n)
+cargo run -p desktop_app -- --story window                 # Native multi-window & OS file drag-and-drop
+cargo run -p desktop_app -- --story canvas                 # 2,300+ rotated OBB canvas & Minimap
+cargo run -p desktop_app -- --story motion                 # Motion 2.0 (AutoAnimate / FLIP / Springs)
+cargo run -p desktop_app -- --story effects                # Live frosted glass, OKLab & 27 blend modes
+cargo run -p desktop_app -- --story chat                   # Animated AI chat & token streaming
 cargo run -p desktop_app -- --story inputs --light --lang zh
 ```
 
 ---
 
-## 实机效果预览
+## Live Gallery Showcase
 
-以下全部截图均由 Velox 原生引擎在 **1280×820（2× HiDPI）** 下实机渲染导出 —— **0 WebView、0 HTML/CSS、100% 纯 Rust**：
+Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)** — **zero WebView, zero HTML/CSS, 100% pure Rust**:
 
-### 亮色 / 暗色主题与多语言实时热切换
+### Instant Dark / Light Themes & Live Localization
 
-| 暗色主题（英文） | 亮色主题（中文零重启切换） |
+| Dark Theme (English) | Light Theme (Live Chinese Switch) |
 | :---: | :---: |
 | ![Overview Dark](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-overview-dark.png) | ![Overview Light ZH](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-overview-light-zh.png) |
-| 完整应用壳层、细粒度响应式仪表盘、Tokio 异步任务演示与现代语义色板。 | 顶栏一键即时切换亮/暗主题与静态多语言目录，全部组件同步平滑过渡。 |
+| Full app shell, fine-grained reactive gauges, Tokio async workflow demo, and semantic tokens. | Zero-restart switching between Light/Dark themes and static localization catalogs. |
 
-### 高密度 2D 交互画布 & 声明式物理动效 2.0
+### Native OS Multi-Window, File Drag-and-Drop & Overlays
 
-| 2D 旋转 OBB 画布、全景 Minimap 与 LiquidGlass | 动效 2.0（AutoAnimate / FLIP / 橡皮筋 / 二阶弹簧） |
+| Native Multi-Window (Shared GPU) & Declarative File Drop | Modals, Dialogs, Sheets & Occlusion Barriers |
+| :---: | :---: |
+| ![Window & Drop](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-window-drop.png) | ![Overlays](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-overlays.png) |
+| Runtime `acx.open_window`, cross-window `Signal<T>` sync, dynamic window titles & nested `on_file_drop` zones. | Spring-animated `Dialog`, `AlertDialog`, `Modal`, 4-sided `Sheet`, and `.occlude_hit()` hit barriers. |
+
+### High-Density 2D Interactive Canvas & Declarative Motion 2.0
+
+| 2D Rotated OBB Canvas, Minimap & LiquidGlass | Motion 2.0 (AutoAnimate / FLIP / Rubberband / Springs) |
 | :---: | :---: |
 | ![Interactive Canvas](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-canvas.png) | ![Motion & Physics](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-motion.png) |
-| 多槽 GPU 实例化 2,300+ 旋转 OBB 座位、全景鹰眼、AI 节点图、百万行表格与 10 万点波形。 | 容器零配置增删重排与幽灵退场、合成层 FLIP 圆角逆缩放、橡皮筋阻尼与 0% CPU 收敛。 |
+| Multi-slot GPU-instanced 2,300+ rotated OBB seats, Minimap, AI NodeGraph, 1M SheetGrid & 100k LTTB plots. | Zero-config list reflow & ghost exits, compositor FLIP inverse radii, rubberband damping & 0% CPU idle. |
 
-### GPU 特效实验室 & 导航选项卡 / 手风琴
+### GPU Effects Lab & Navigation Tabs / Accordion
 
-| 实时毛玻璃、OKLab 渐变与 27 种混合模式 | 悬浮分段页签、共享元素弹簧下划线与手风琴 |
+| Real-Time Frosted Glass, OKLab Gradients & 27 Blend Modes | Elevated Segmented, Shared-Element Spring Underline & Accordion |
 | :---: | :---: |
 | ![Effects & Shaders](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-effects.png) | ![Tabs & Navigation](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-navigation.png) |
-| 感知均匀 OKLab 渐变、双圆焦点径向光球、实时 Acrylic 毛玻璃、27 种混合模式与 SVG 裁剪。 | 立体深槽 `Segmented`、`Underline` 共享元素单线弹簧滑块、对称开关 `Accordion` 与分页器。 |
+| Perceptually uniform OKLab gradients, focal radial orb, live Acrylic backdrop blur, 27 blend modes & SVG clipping. | Crisp dark-mode `Segmented`, native single-line spring `Underline`, symmetric `Accordion` & `Pagination`. |
 
-### AI 流式对话 & 富文本 / 矢量画布
+### AI Streaming Chat & RichText / Vector Canvas
 
-| AI 对话流与流式打字机 | 富文本 BiDi / Emoji、图片管线与矢量雷达 |
+| Animated AI Chat & Token Streaming | RichText BiDi / Emoji, Image Pipeline & VectorCanvas |
 | :---: | :---: |
 | ![AI Chat](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-chat.png) | ![Engine Lab](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-engine.png) |
-| 弹簧弹入消息气泡、3 点思考波浪、流式光标、互动表情与回底悬浮按钮。 | 多字族/编程连字/双向文本排版、严格预算 PNG 图片缓存、九宫格拉伸与抗锯齿矢量画布。 |
+| Spring message bubbles, 3-dot wave typing indicator, live token cursor, reactions & jump-to-latest pill. | Multi-family typography, ligatures, BiDi reordering, strict-budget PNG image cache, NineSlice & antialiased 2D radar. |
 
-### 现代输入表单 & 原生代码编辑器
+### Modern Forms & Native Code Editor
 
-| 密码小眼睛、分格 OTP、选择器与日历 | 多行 Rust 语法高亮代码编辑器（原生 IME 光标跟随） |
+| Password Eye Toggle, Clean Grouped OTP & Slot Calendar | Multi-Line Rust Code Editor (Native IME Caret Tracking) |
 | :---: | :---: |
 | ![Inputs & Select](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-inputs.png) | ![Code Editor](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-editor.png) |
-| 一键清空输入、带小眼睛切换的密码框、无外框分组 OTP 验证码、取色器与对称开关弹层。 | 增量语法高亮、软折行、亚像素鼠标拖选、双/三击选词选行、系统剪贴板与像素级输入法跟随。 |
+| Clearable inputs, password eye visibility toggle, crisp grouped OTP cells, color picker & symmetric animated popovers. | Incremental Rust highlighting, soft wrap, subpixel drag selection, OS clipboard & pixel-accurate IME candidate tracking. |
 
-### 语义按钮体系 & 数据表与交互图表
+### Semantic Buttons & Interactive Data Views
 
-| 8 档语义按钮与切换组 | 可排序数据表、指标列表与交互式动画图表 |
+| 8 Semantic Variants & Toggle Groups | Sortable Tables, Lists & Animated Interactive Charts |
 | :---: | :---: |
 | ![Buttons & Toggle](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-buttons.png) | ![Data & Charts](https://raw.githubusercontent.com/cnwzhu/velox/main/docs/screenshots/gallery-data.png) |
-| 8 种语义变体、无闪烁平滑悬停过渡、Loading 加载态、圆角胶囊与 `ToggleGroup`。 | 支持排序与选中的 `DataTable`、树形目录、Diff 对比及带悬停追踪与扇区弹出动画的 `Chart`。 |
+| 8 semantic styles, flicker-free hover transitions, loading spinners, pills & `ToggleGroup`. | Sortable `DataTable`, expandable `Tree`, `Diff` viewer, and animated `Chart` with hover tracking & slice explosion. |
 
 ---
 
-## 高价值商业落地场景
+## Built for High-Impact Apps
 
-- **🤖 AI 原生客户端与多 Agent 工作台**：开箱拥有流式对话气泡、思考波浪指示器、代码高亮块、AI DAG 节点编排图与极速搜索弹层，告别 Electron 吃满用户内存的痛点，后台常驻 **0% CPU**。
-- **📊 金融终端、量化看盘与科学仪器软件**：内置百万行虚拟电子表格、10 万点 LTTB 降采样实时波形、K 线/折线/面积/柱状/环形图表与 L2 原地局部重排，高频行情推送稳如磐石。
-- **🗺️ 交互式 2D 编辑器、票务选座与工业监控大屏**：依托 `velox-canvas` 的 GPU 实例化 SDF 与 Hilbert R-Tree，海量旋转节点丝滑平移缩放，还可注入自定义 WGSL 着色器。
-- **🧩 存量桌面软件（Qt / WPF / WinUI 3 / GTK4）平滑焕新**：无需推倒重来，启用 `gpu-interop` 即可将 Velox 作为零拷贝透明 GPU 面板嵌入现有业务主窗体，快速上线现代 UI 模块。
+- **🤖 AI-Native Desktop Clients & Agent Workspaces**: Ship streaming token bubbles, thinking wave indicators, syntax-highlighted code blocks, multi-window inspectors, file drop attachments, and DAG node graphs with **0% CPU** background idle — no bloated Chromium process eating user RAM.
+- **📊 Financial Terminals, Trading & Scientific Instruments**: Combine multi-monitor native windows sharing one GPU device, 1M-row virtual `SheetGrid`, 100k-point LTTB real-time plots, animated candlestick/area/pie charts, and L2 in-place partial relayout for rock-solid high-frequency feeds.
+- **🗺️ Interactive 2D Editors, Seat Maps & Control Dashboards**: Leverage `velox-canvas` GPU-instanced SDFs, Hilbert R-Tree spatial indexing, semantic LOD, `Minimap`, and custom WGSL shaders for silky pan/zoom at scale.
+- **🧩 Risk-Free Modernization for Qt / WPF / WinUI 3 / GTK4 Apps**: Enable `gpu-interop` to embed transparent, GPU-accelerated Velox surfaces directly inside legacy hosts with zero-copy texture sharing — modernize screen by screen without a rewrite.
 
 ---
 
-## 75+ 开箱即用组件生态
+## 75+ Built-In Components
 
-| 类别 | 内置组件 |
+| Category | Widgets Included |
 | --- | --- |
-| **基础与表单** | `Button`、`Toggle`、`ToggleGroup`、`Checkbox`（三态）、`RadioGroup`、`Switch`、`Slider`、`TextInput`（清空 / 密码小眼睛 / 拖选 / 右键剪贴板）、`NumberInput`、`OtpInput`、`Textarea`、`Select`、`Dropdown`、`ColorPicker`、`Calendar` |
-| **导航与布局** | `Sidebar`、`Tabs`（分段 / 下划线 / 胶囊）、`Accordion`、`Breadcrumb`、`Stepper`、`Pagination`、`StatusBar`、`ResizableSplit`、`VirtualList`、`Navigator` |
-| **反馈与浮层** | `Dialog`、`AlertDialog`、`Modal`、`Sheet`（四向抽屉）、`Notification`、`Toast`、`Alert`、`Badge`、`Tag`、`Tooltip`、`Popover`、`ContextMenu`、`ProgressBar`、`ArcGauge`、`Spinner`、`Skeleton`、`Rating`、`Avatar`、`Kbd` |
-| **数据与专业场景** | `DataTable`、`List`、`Tree`、`Chart`（折线 / 面积 / 柱状 / 环形饼图 / K 线，含悬停追踪与 Morphing 动效）、`Diff`、`DescriptionList`、`CodeEditor`、`SyntaxEditor`、`Message` / `Bubble` / `MessageScroller`（AI 对话流）、`Settings` |
-| **特效、动效与图形** | `SpringAnimator`、`SpringProgress`、`SpringCard`、`SpringReveal`、`Carousel`、`Roller`、`VectorCanvas`、`RichText`、`Image`（内置 PNG/BMP 解码与 `NineSlice`）、`Svg`、`Icon`（21 个内置 Lucide 矢量图标）、`SurfaceCanvas`（外部零拷贝纹理） |
+| **Inputs & Forms** | `Button`, `Toggle`, `ToggleGroup`, `Checkbox` (tri-state), `RadioGroup`, `Switch`, `Slider`, `TextInput` (clearable / password eye toggle / drag select / OS clipboard), `NumberInput`, `OtpInput`, `Textarea`, `Select`, `Dropdown`, `ColorPicker`, `Calendar` |
+| **Navigation & Layout** | `Sidebar`, `Tabs` (Segmented / Underline / Pill), `Accordion`, `Breadcrumb`, `Stepper`, `Pagination`, `StatusBar`, `ResizableSplit`, `VirtualList`, `Navigator` |
+| **Overlays & Feedback** | `Dialog`, `AlertDialog`, `Modal`, `Sheet` (4-sided drawer), `Notification`, `Toast`, `Alert`, `Badge`, `Tag`, `Tooltip`, `Popover`, `ContextMenu`, `ProgressBar`, `ArcGauge`, `Spinner`, `Skeleton`, `Rating`, `Avatar`, `Kbd` |
+| **Data & Pro Apps** | `DataTable`, `List`, `Tree`, `Chart` (Line / Area / Bar / Donut Pie / Candlestick with hover tracking & morphing), `Diff`, `DescriptionList`, `CodeEditor`, `SyntaxEditor`, `Message` / `Bubble` / `MessageScroller` (AI Chat), `Settings` |
+| **Effects, Motion & Graphics** | `SpringAnimator`, `SpringProgress`, `SpringCard`, `SpringReveal`, `Carousel`, `Roller`, `VectorCanvas`, `RichText`, `Image` (built-in PNG/BMP & `NineSlice`), `Svg`, `Icon` (21 built-in Lucide vector icons), `SurfaceCanvas` (zero-copy external textures) |
 
 ---
 
-## 全平台矩阵与按需特性
+## Platforms & Feature Flags
 
-| 目标平台 | 支持形态 | 示例入口 |
+| Target | Support | Examples |
 | --- | --- | --- |
-| **Windows / macOS / Linux** | 原生窗口（`wgpu` GPU 局刷加速 / 自动软件回退 / Pure Wayland） | `examples/desktop_app`、`examples/hello_world` |
-| **Android / iOS / HarmonyOS** | 原生 Surface / Metal / XComponent 宿主桥接 | `examples/android_app`、`examples/ios_app`、`examples/harmony_app` |
-| **Web (WASM)** | WebAssembly Canvas / WebGPU 运行时 | `examples/web_app` |
-| **既有桌面框架零拷贝嵌入** | 统一 C ABI + DX12 / Vulkan DMA-BUF / Metal IOSurface（Qt6 / WPF / WinUI 3 / GTK4） | `features = ["gpu-interop"]` |
+| **Windows / macOS / Linux** | Native multi-window (`wgpu` shared GPU partial repaint / software fallback / Pure Wayland) + OS file drag-and-drop | `examples/desktop_app`, `examples/hello_world` |
+| **Android / iOS / HarmonyOS** | Native Surface / Metal / XComponent host integration | `examples/android_app`, `examples/ios_app`, `examples/harmony_app` |
+| **Web (WASM)** | WebAssembly Canvas / WebGPU runtime | `examples/web_app` |
+| **Zero-Copy Host Interop** | Unified C ABI + DX12 / Vulkan DMA-BUF / Metal IOSurface (Qt6 / WPF / WinUI 3 / GTK4) | `features = ["gpu-interop"]` |
 
-按项目需要自由裁剪特性，**用不到的依赖零引入**：
+Pay only for what you use:
 
 ```toml
 [dependencies]
-# 默认开箱即用：原生窗口 + GPU 硬件局刷 + Slug 2.0 + 75+ 主题组件 + 2D 交互画布
+# Batteries included: native multi-window + file drop + GPU partial repaint + Slug 2.0 + 75+ themed widgets + 2D canvas
 velox-kit = "0.5"
 
-# 启用 OpenType 高级塑形/可变字体、Tokio 异步调度与自定义 WGSL 着色器
+# Add OpenType shaping / variable fonts, Tokio scheduler & custom WGSL shaders
 # velox-kit = { version = "0.5", features = ["swash", "tokio", "custom-shader"] }
 
-# 启用跨框架零拷贝 GPU 互操作（嵌入 Qt / WPF / WinUI 3 / GTK4 等存量应用）
+# Zero-copy cross-framework GPU interop (embed inside Qt, WPF, WinUI 3, GTK4, etc.)
 # velox-kit = { version = "0.5", features = ["gpu-interop"] }
 
-# 极简轻量纯软件渲染模式（无 GPU 环境 / 远程桌面 / 极限小体积）
+# Ultra-lightweight pure software renderer (headless / remote desktop / minimal footprint)
 # velox-kit = { version = "0.5", default-features = false, features = ["winit", "component"] }
 ```
 
 ---
 
-## 模块化工作区架构
+## Modular Workspace Architecture
 
-| Crate | 职责定位 |
+| Crate | Purpose |
 | --- | --- |
-| **`velox-kit`** | 推荐应用层一站式入口，统一整合引擎、组件、交互画布与异步适配 |
-| **`velox-component`** | 75+ Shadcn 风格主题组件库与 `motion` 物理弹簧动效体系 |
-| **`velox-canvas`** | 高密度 2D 交互画布（Hilbert R-Tree、语义 LOD、视口控制器与 `Minimap`） |
-| **`velox-base`** | 无头可组合组件原语、代码编辑器、虚拟列表与路由栈 |
-| **`velox-engine`** | 核心布局、窗口 GPU 局刷、Slug 2.0 字形、动效 2.0、富文本、图片解码与跨平台内核 |
-| **`velox-async`** | 可选 `tokio` / `smol` 异步调度器集成 |
+| **`velox-kit`** | Recommended all-in-one entry crate for building applications |
+| **`velox-component`** | 75+ Shadcn-inspired themed widgets & `motion` spring animation suite |
+| **`velox-canvas`** | High-density 2D interactive canvas (Hilbert R-Tree, semantic LOD, viewport & `Minimap`) |
+| **`velox-base`** | Headless composable primitives, code editor, virtual lists & router |
+| **`velox-engine`** | Core layout, multi-window & file drop runtime, GPU partial repaint, Slug 2.0 typography, Motion 2.0, effects, RichText & image pipeline |
+| **`velox-async`** | Optional `tokio` / `smol` async scheduler adapters |
 
-> **AI 辅助开发开箱增强**：仓库内置遵循渐进式披露规范的编码与界面设计技能（[skills/velox-kit](skills/velox-kit/SKILL.md)、[skills/velox-design-guides](skills/velox-design-guides/SKILL.md)），接入即可让 AI 编码助手写出地道、高颜值且符合性能最佳实践的 Velox 应用。
+> **AI-Ready Out of the Box**: Ships with progressive-disclosure agent skills ([skills/velox-kit](skills/velox-kit/SKILL.md) and [skills/velox-design-guides](skills/velox-design-guides/SKILL.md)) so AI coding assistants write idiomatic, high-craft Velox interfaces immediately.
 
 ---
 
-## 常用开发与验收命令
+## Useful Commands
 
 ```bash
-# 运行全工作区自动化单元测试与画廊集成测试
+# Run the full workspace unit & gallery integration test suite
 cargo test --workspace
 
-# 导出任意故事页的 2x HiDPI 无损 PNG 快照
-cargo run -p desktop_app -- --story overview --scale 2 --save-png preview.png
+# Export a crisp 2x HiDPI lossless PNG snapshot of any gallery story
+cargo run -p desktop_app -- --story window --scale 2 --save-png preview.png
 
-# 切换内置纯软件光栅渲染器运行
+# Run with the built-in software renderer
 cargo run -p desktop_app -- --software
 ```
 
-可用 `--story` 页面：`overview` · `buttons` · `selection` · `sliders` · `inputs` · `navigation` · `editor` · `overlays` · `feedback` · `data` · `icons` · `effects` · `motion` · `engine` · `chat` · `canvas`
+Available `--story` pages: `overview` · `buttons` · `selection` · `sliders` · `inputs` · `navigation` · `editor` · `overlays` · `feedback` · `data` · `icons` · `effects` · `motion` · `engine` · `chat` · `canvas` · `window`
 
 
 ---
 
-## 开源协议与商业友好承诺
+## License & Commercial Use
 
-本项目基于 **Mozilla Public License 2.0 (`MPL-2.0`)** 开源，完整条款见 [LICENSE](LICENSE)。
+Licensed under the **Mozilla Public License 2.0 (`MPL-2.0`)**. See [LICENSE](LICENSE) for full terms.
 
-- ✅ **闭源商业软件完全免费可用**：你可以自由地将未修改的 Velox 静态链接至开源项目或闭源商业产品中，**零按席位授权费、零闭源传染**；
-- ✅ **生态共建公平透明**：仅当你修改了 Velox 框架自身的源代码文件时，需将对应框架文件的修改按 `MPL-2.0` 开源回馈社区。
+- ✅ **Commercial-Friendly & Free**: Statically link unmodified Velox crates into open-source or closed-source proprietary commercial software with **zero per-seat royalties**;
+- ✅ **Fair File-Level Copyleft**: Only modifications to Velox framework source files themselves need to be shared under `MPL-2.0`.
 
 <div align="center">
 
-**如果 Velox 帮你省下了数周造轮子时间，或让你的 Rust 客户端焕然一新 —— 欢迎点亮右上角 ⭐ Star 支持项目持续演进！**
+**If Velox saves you weeks of UI engineering or upgrades your Rust app's polish — please ⭐ Star the repo to support ongoing development!**
 
 </div>

@@ -1479,6 +1479,7 @@ fn layout_div_children_vertical(node: &mut LayoutNode<'_, '_>, div: &DivNode<'_>
                         Element::Div(d) => match d.style.height {
                             Length::Px(px) => px,
                             Length::Pct(pct) => ((inner_h as i32 * pct as i32) / 100) as i16,
+                            Length::Full if div.scrollable_max() == Some(i16::MAX) => child.pref_size,
                             _ => 0,
                         },
                         _ => child.pref_size,

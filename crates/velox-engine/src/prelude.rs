@@ -7,8 +7,8 @@ pub use crate::a11y::{
     A11yNode, A11yNodeSnapshot, A11yRole, A11yTreeUpdate,
 };
 pub use crate::app::{
-    application, init, open_window, AppContext, AppError, Application, BuiltWindow, WindowContext,
-    WindowHandle, WindowOptions,
+    application, init, open_window, AppContext, AppError, AppWindowId, Application, BuiltWindow,
+    HeadlessMultiWindowApp, WindowContext, WindowHandle, WindowOptions,
 };
 pub use crate::arena::{ScratchArena, SmallString, SmallVec, StrRef};
 pub use crate::async_rt::{
@@ -70,10 +70,12 @@ pub use crate::platform::os_integration::{
     NativeMenuSection, SystemTraySpec,
 };
 pub use crate::platform::winit::{DetachedDockPanel, DockZone};
+pub use crate::pod::FileDropEvent;
 pub use crate::pod::{
     derive_scoped_id, ActionScope, ClickEvent, CoreTheme, CursorShape, DragEvent, DragPayload,
-    EventPhase, FrameScope, Handle, ImePreedit, InputEvent, KeyCode, KeyModifiers, PinchEvent,
-    PodId, PodPool, PointerButton, PointerKind, SafeAreaInsets, Scope, SwipeDir, WheelEvent,
+    EventPhase, FileHoverEvent, FrameScope, Handle, ImePreedit, InputEvent, KeyCode, KeyModifiers,
+    PinchEvent, PodId, PodPool, PointerButton, PointerKind, SafeAreaInsets, Scope, SwipeDir,
+    WheelEvent,
 };
 pub use crate::renderers::software::OffscreenCompositor;
 pub use crate::renderers::software::{

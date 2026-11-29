@@ -276,6 +276,98 @@ impl PreparedWgpuContext {
             _ => WgpuRenderer::new_with_cache(&self.device, format, self.pso_cache.clone()),
         }
     }
+
+    /// 复用当前共享的 `wgpu::Instance` / `Adapter` / `Device` / `Queue` 与磁盘 PSO 缓存，
+    /// 为任意新窗口快速绑定独立 Swapchain 与局部重绘 [`WgpuWindowRenderer`]（支持真实 OS 多窗口零重复设备初始化）。
+    pub fn create_window_renderer<T>(
+        &mut self,
+        target: T,
+        width: u32,
+        height: u32,
+    ) -> Option<WgpuWindowRenderer>
+    where
+        T: Into<wgpu::SurfaceTarget<'static>>,
+    {
+        let trace = std::env::var_os("VELOX_STARTUP_TRACE").is_some();
+        let t0 = std::time::Instant::now();
+        let instance = self.instance.clone()?;
+        let adapter = self.adapter.clone()?;
+        let surface = instance.create_surface(target).ok()?;
+        let caps = surface.get_capabilities(&adapter);
+        if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
+            return None;
+        }
+        let format = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ]
+        .into_iter()
+        .find(|f| caps.formats.contains(f))
+        .or_else(|| caps.formats.first().copied())?;
+
+        let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            caps.alpha_modes.first().copied()?
+        };
+
+        let w = width.max(1);
+        let h = height.max(1);
+        let surface_supports_copy_dst = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
+        let surface_usage = if surface_supports_copy_dst {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        };
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: surface_usage,
+            format,
+            width: w,
+            height: h,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 1,
+            alpha_mode,
+            view_formats: Vec::new(),
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        surface.configure(&self.device, &surface_config);
+
+        let renderer = match self.precompiled_renderer.take() {
+            Some((fmt, r)) if fmt == format => r,
+            other => {
+                // 若格式不匹配则放回预编译管线以免浪费，另用共享设备+磁盘 PSO 缓存构建新窗口管线
+                if self.precompiled_renderer.is_none() {
+                    self.precompiled_renderer = other;
+                }
+                let mut r =
+                    WgpuRenderer::new_with_cache(&self.device, format, self.pso_cache.clone());
+                r.spawn_background_pipeline_warmup(&self.device, &self.queue);
+                r
+            }
+        };
+        if trace {
+            std::println!(
+                "[VELOX_STARTUP_TRACE] shared GPU window surface attach: {:.1}ms",
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+
+        Some(WgpuWindowRenderer {
+            renderer,
+            persistent_target: None,
+            persistent_valid: false,
+            persistent_target_enabled: true,
+            surface_supports_copy_dst,
+            last_frame_used_partial_repaint: false,
+            surface,
+            surface_config,
+            queue: self.queue.clone(),
+            device: self.device.clone(),
+            _instance: instance,
+            adapter_name: self.adapter_name.clone(),
+            backend_name: self.backend_name,
+        })
+    }
 }
 
 /// 窗口 Swapchain 提交结果状态（用于区分正常呈现、可瞬态重试错误与持续遮挡以杜绝后台空转）。

@@ -16,6 +16,7 @@ mod overlays;
 mod overview;
 mod selection;
 mod sliders;
+pub(crate) mod window_drop;
 
 use velox_kit::prelude::*;
 

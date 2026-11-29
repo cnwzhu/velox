@@ -11,6 +11,7 @@
 - **指针与触控**：`PointerDown { x, y }`、`PointerMove { x, y }`、`PointerUp { x, y }`、`PointerSecondaryDown/Up`、`PointerLeave`、`PointerCancel`、`PointerKindChanged(PointerKind)`
 - **滚动**：`Scroll { x, y, delta_y }`、`ScrollX { x, y, delta_x }`
 - **键盘与文本**：`KeyDown(KeyCode)`、`KeyUp(KeyCode)`、`ModifiersChanged(KeyModifiers)`、`Backspace`、`Delete`、`TextCommit(char)`
+- **操作系统文件拖放**：`FileHovered { x, y }`、`FileDropped { x, y }`、`FileHoverCancelled`（对应声明式事件 `FileHoverEvent` 与 `FileDropEvent`）
 - **系统导航与移动端视图区**：`NavigateBack`、`SafeAreaChanged(SafeAreaInsets)`、`KeyboardInsetChanged(i16)`
 
 ### 指针设备来源隔离（`PointerKind`）与 `GestureConfig`
@@ -41,7 +42,13 @@ let raw_back = cx.action(|this, _acx| {
 });
 ```
 
-在 `Div` 上直接支持：`.on_click(cx, ...)`、`.on_click_raw(...)`、`.on_long_press(cx, ...)`、`.on_long_press_raw(...)`、`.on_drag(cx, ...)`、`.on_secondary_click(cx, ...)`、`.on_swipe(cx, ...)`、`.on_key_input(...)`、`.on_navigate_back(...)`、`.auto_repeat()`。
+在 `Div` 上直接支持：`.on_click(cx, ...)`、`.on_click_raw(...)`、`.on_long_press(cx, ...)`、`.on_long_press_raw(...)`、`.on_drag(cx, ...)`、`.on_secondary_click(cx, ...)`、`.on_swipe(cx, ...)`、`.on_key_input(...)`、`.on_navigate_back(...)`、`.on_file_hover(...)`、`.on_file_drop(...)`、`.auto_repeat()`。
+
+### 声明式操作系统文件拖放（File Drag-and-Drop）
+
+- **悬停与投递回调**：`div().on_file_hover(cx.listener(|this, ev: FileHoverEvent, acx| ...))`（`ev.x` / `ev.y` / `ev.hovering`）与 `div().on_file_drop(cx.listener(|this, ev: FileDropEvent, acx| ...))`（`ev.x` / `ev.y` / `ev.paths: Vec<PathBuf>`）。
+- **全局悬停态查询**：在 `render` 中直接读取 `cx.is_file_hovering()` / `cx.file_drop_hover_pos()` 高亮可拖放目标区域。
+- **语义与零膨胀保证**：`winit` 端同一批次多文件拖放原子聚合为单次 `FileDropEvent`；命中测试严格遵循自前景到背景顺序与 `.overlay().occlude_hit()` 模态遮挡；默认自内向外冒泡并支持 `acx.stop_propagation()` 拦截；无组件处理时回退保留于 `engine.take_dropped_files()`。全部挂在稀疏侧表 `DivRareHandlers`，对 `DivNode` / `DivVisual` / `DivInteractivity` 零字节膨胀。
 
 ---
 

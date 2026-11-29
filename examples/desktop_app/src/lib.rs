@@ -22,6 +22,7 @@ pub use velox_kit::TokioScheduler;
 use i18n::{next_demo_locale, DESKTOP_CATALOG};
 pub use stories::canvas::{CanvasDemoState, CanvasPreset};
 pub use stories::chat::{ChatDemoState, ChatEntry, ChatStreamPhase};
+pub use stories::window_drop::{ChildCounterWindowView, DropBatchRecord, WindowDropDemoState};
 pub use reactive::{GallerySignals, OverviewPlaygroundView, StatusBarView};
 use velox_kit::component::{
     AlertDialog, Button, CalendarState, ColorPickerState, ContextMenu, DateSelection, Dialog, Edit,
@@ -66,7 +67,7 @@ impl View for GalleryCounter {
     }
 }";
 
-/// Gallery 侧边栏组件故事页枚举（15 个交互式故事页）。
+/// Gallery 侧边栏组件故事页枚举（17 个交互式故事页）。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum GalleryStory {
     Overview,
@@ -85,6 +86,7 @@ pub enum GalleryStory {
     EngineLab,
     Chat,
     Canvas,
+    WindowDrop,
 }
 
 /// 兼容旧命名的类型别名。
@@ -111,6 +113,7 @@ impl GalleryStory {
             Self::EngineLab => 14,
             Self::Chat => 15,
             Self::Canvas => 16,
+            Self::WindowDrop => 17,
         }
     }
 
@@ -133,7 +136,8 @@ impl GalleryStory {
             13 => Self::Motion,
             14 => Self::EngineLab,
             15 => Self::Chat,
-            _ => Self::Canvas,
+            16 => Self::Canvas,
+            _ => Self::WindowDrop,
         }
     }
 
@@ -209,6 +213,14 @@ impl GalleryStory {
             || name.eq_ignore_ascii_case("map")
         {
             Some(Self::Canvas)
+        } else if name.eq_ignore_ascii_case("window")
+            || name.eq_ignore_ascii_case("windows")
+            || name.eq_ignore_ascii_case("multi-window")
+            || name.eq_ignore_ascii_case("drop")
+            || name.eq_ignore_ascii_case("file-drop")
+            || name.eq_ignore_ascii_case("window-drop")
+        {
+            Some(Self::WindowDrop)
         } else {
             None
         }
@@ -234,6 +246,7 @@ impl GalleryStory {
             Self::EngineLab => "story.engine",
             Self::Chat => "story.chat",
             Self::Canvas => "story.canvas",
+            Self::WindowDrop => "story.window_drop",
         }
     }
 }
@@ -377,6 +390,9 @@ pub struct GalleryApp {
 
     // Interactive 2D Canvas (Hilbert RTree + OBB SDF + Minimap + optional custom-shader)
     pub canvas_demo: stories::canvas::CanvasDemoState,
+
+    // Native Multi-Window & Declarative OS File Drag-and-Drop
+    pub window_drop: stories::window_drop::WindowDropDemoState,
 }
 
 /// 兼容旧示例主视图命名的类型别名。
@@ -507,6 +523,7 @@ impl GalleryApp {
             input_color_picker: ColorPickerState::from_color(Color::rgb(59, 130, 246)),
             chat: stories::chat::ChatDemoState::new(),
             canvas_demo: stories::canvas::CanvasDemoState::new(),
+            window_drop: stories::window_drop::WindowDropDemoState::new(),
         }
     }
 
@@ -810,6 +827,13 @@ impl View for GalleryApp {
             SidebarItem::new(GalleryStory::Canvas.id(), cx.t("story.canvas").as_str(), "M")
                 .icon_name(IconName::Star)
                 .badge("2D"),
+            SidebarItem::new(
+                GalleryStory::WindowDrop.id(),
+                cx.t("story.window_drop").as_str(),
+                "W",
+            )
+            .icon_name(IconName::Folder)
+            .badge("OS"),
         ]);
 
         let sidebar_sections = cx.arena().alloc_iter([
@@ -829,13 +853,14 @@ impl View for GalleryApp {
 
         let sidebar_panel = div()
             .id(250)
+            .flex_col()
             .w(sidebar_w)
             .h_full()
             .bg(theme.sidebar)
             .border(1, theme.border)
             .spring_bounds(Duration::from_millis(240))
             .animate_color(Duration::from_millis(180))
-            .scrollable(280)
+            .scrollable_auto()
             .overflow_hidden()
             .child(cx, sidebar);
 
@@ -857,6 +882,7 @@ impl View for GalleryApp {
             GalleryStory::EngineLab => self.render_story_engine_lab(cx, theme),
             GalleryStory::Chat => self.render_story_chat(cx, theme),
             GalleryStory::Canvas => self.render_story_canvas(cx, theme),
+            GalleryStory::WindowDrop => self.render_story_window_drop(cx, theme),
         };
         let content_inner = if self.active_story == GalleryStory::Overview {
             raw_story
@@ -867,15 +893,9 @@ impl View for GalleryApp {
                 .ease_spring()
         };
 
-        let content_scroll_max = match self.active_story {
-            GalleryStory::Motion => 1080,
-            GalleryStory::Effects | GalleryStory::Data | GalleryStory::Inputs => 760,
-            GalleryStory::EngineLab
-            | GalleryStory::Feedback
-            | GalleryStory::Chat
-            | GalleryStory::Canvas => 620,
-            _ => 420,
-        };
+        // 每个故事页拥有独立滚动容器 ID（7500 + story.id()），默认互不共享滚动位置，
+        // 并采用 `.scrollable_auto()` 按真实内容高度自动计算上限，禁止滑入底部空白或无限滑动。
+        let story_scroll_id = 7500 + self.active_story.id();
 
         let body_row = div()
             .id(150)
@@ -887,12 +907,12 @@ impl View for GalleryApp {
             .child(
                 cx,
                 div()
-                    .id(160)
+                    .id(story_scroll_id)
                     .flex_col()
                     .flex_grow(1)
                     .h_full()
                     .p(20)
-                    .scrollable(content_scroll_max)
+                    .scrollable_auto()
                     .overflow_hidden()
                     .child(cx, content_inner),
             );

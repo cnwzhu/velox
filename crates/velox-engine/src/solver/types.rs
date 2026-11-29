@@ -228,6 +228,16 @@ impl<'a> HitRegion<'a> {
     pub fn on_secondary_click(&self) -> Option<&'a dyn Fn(&mut ActionScope)> {
         self.interact.and_then(|i| i.rare).and_then(|r| r.on_secondary_click)
     }
+
+    #[inline(always)]
+    pub fn on_file_hover(&self) -> Option<&'a dyn Fn(crate::pod::FileHoverEvent, &mut ActionScope)> {
+        self.interact.and_then(|i| i.rare).and_then(|r| r.on_file_hover)
+    }
+
+    #[inline(always)]
+    pub fn on_file_drop(&self) -> Option<&'a dyn Fn(crate::pod::FileDropEvent, &mut ActionScope)> {
+        self.interact.and_then(|i| i.rare).and_then(|r| r.on_file_drop)
+    }
 }
 
 pub(super) const SUBVIEW_FLAG_ROOT: u8 = 1 << 0;

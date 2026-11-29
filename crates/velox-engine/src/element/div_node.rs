@@ -342,6 +342,8 @@ pub struct DivRareHandlers<'a> {
     pub on_key_nav: Option<&'a dyn Fn(crate::pod::KeyCode, &mut ActionScope)>,
     pub on_navigate_back: Option<&'a dyn Fn(&mut ActionScope)>,
     pub on_secondary_click: Option<&'a dyn Fn(&mut ActionScope)>,
+    pub on_file_hover: Option<&'a dyn Fn(crate::pod::FileHoverEvent, &mut ActionScope)>,
+    pub on_file_drop: Option<&'a dyn Fn(crate::pod::FileDropEvent, &mut ActionScope)>,
 }
 
 /// 按需分配在 [`crate::arena::ScratchArena`] 中的紧凑交互入口（仅 24 Bytes）。
@@ -534,6 +536,16 @@ impl<'a> DivNode<'a> {
     #[inline(always)]
     pub fn on_secondary_click(&self) -> Option<&'a dyn Fn(&mut ActionScope)> {
         self.interact.and_then(|i| i.rare).and_then(|r| r.on_secondary_click)
+    }
+
+    #[inline(always)]
+    pub fn on_file_hover(&self) -> Option<&'a dyn Fn(crate::pod::FileHoverEvent, &mut ActionScope)> {
+        self.interact.and_then(|i| i.rare).and_then(|r| r.on_file_hover)
+    }
+
+    #[inline(always)]
+    pub fn on_file_drop(&self) -> Option<&'a dyn Fn(crate::pod::FileDropEvent, &mut ActionScope)> {
+        self.interact.and_then(|i| i.rare).and_then(|r| r.on_file_drop)
     }
 }
 

@@ -63,7 +63,9 @@ fn main() {
 }
 ```
 
-需要复用同一初始化回调进行测试、`--headless` 或 `--save-png` 时，只需把 `.run(...)` 换成 `.build_headless(...)` 即可拿到 `Option<BuiltWindow>`（包含 `options` 与 `engine`）。
+需要复用同一初始化回调进行测试、`--headless` 或 `--save-png` 时，只需把 `.run(...)` 换成 `.build_headless(...)` 即可拿到 `Option<BuiltWindow>`（包含 `id`、`options` 与 `engine`）；多窗口应用测试可使用 `.build_headless_multi(...)`（`HeadlessMultiWindowApp`）。
+
+> **原生多窗口与文件拖放**：`run(|cx| ...)` 支持多次调用 `open_window(...)` 同时打开多个共享 `wgpu::Device` 的原生窗口，也支持在任意回调中通过 `acx.open_window(...)` / `acx.close_window()` / `acx.close_window_by_id(id)` / `acx.set_window_title(...)` 动态控制；在任意 `div()` 上链式绑定 `.on_file_hover(...)` 与 `.on_file_drop(...)` 即可接收原子多文件拖放事件。
 
 ### 底层手动驱动（`WinitPlatform` / 纯 `WaylandPlatform`）
 

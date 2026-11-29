@@ -48,7 +48,7 @@ fn test_real_view_interaction_and_occlusion() {
   ```
 - **二阶物理弹簧收敛帧预算**：使用 `Easing::Spring`（如 260ms `ProgressBar`）的 Q4 亚像素二阶弹簧收敛至 `0.25px` 静止阈值通常需要约 `26–45` 帧（`@ 16ms`），测试收敛循环上限建议设 `40–60` 帧而非按线性时长硬卡 `20` 帧。
 - **GPU vs Software 逐像素对齐测试**：`WgpuOffscreenRenderer` 默认在物理字号 `>= 28.0px` 时自动路由至 **Slug 2.0** 解析曲线（与 `fontdue` 位图覆盖率存在自然边缘差）。做逐像素 `diff == 0` 位图回归断言前，先调用 `offscreen.set_slug_text_threshold_px(f32::INFINITY)`，再切回默认 `28.0px` 校验混合 Slug 2.0 的整屏平均通道误差。
-- 事件注入：`engine.dispatch_click(x, y)`、`dispatch_mouse_down(x, y)` / `dispatch_touch_down(x, y)` / `dispatch_pointer_down_with_kind(x, y, kind)`、`dispatch_pointer_down/move/up`、`dispatch_key(KeyCode)`、`dispatch_swipe(x, y, dir)`、`dispatch_navigate_back()`、`engine.scroll(list_id, delta_y)`；
+- 事件注入：`engine.dispatch_click(x, y)`、`dispatch_mouse_down(x, y)` / `dispatch_touch_down(x, y)` / `dispatch_pointer_down_with_kind(x, y, kind)`、`dispatch_pointer_down/move/up`、`dispatch_key(KeyCode)`、`dispatch_swipe(x, y, dir)`、`dispatch_navigate_back()`、`dispatch_file_hover(x, y)`、`dispatch_file_hover_cancelled()`、`dispatch_file_drop(paths, x, y)`、`engine.scroll(list_id, delta_y)`；
 - 异步观测与驱动：`engine.poll_async_tasks()`、`engine.has_pending_async_tasks()`、`engine.active_async_task_count()`；
 - 视口与安全区：`engine.resize(w, h)`、`engine.set_safe_area(SafeAreaInsets)`、`engine.set_keyboard_inset(h)`；
 - 性能与缓存观测：`engine.last_damage()`、`engine.last_arena_used_bytes()`、`engine.pod_render_count(handle)`、`engine.subview_cache_hits()`、`engine.partial_relayout_count()`。
@@ -58,7 +58,8 @@ fn test_real_view_interaction_and_occlusion() {
 ## 无头复用极简启动 `build_headless` 与异步虚拟时钟测试
 
 1. **复用极简启动配置**：使用 `velox_kit::application().build_headless(|cx| { ... })` 直接获得 `BuiltWindow { options, engine }`，无需弹出真实 OS 窗口即可验证窗口标题、初始尺寸、主题/语言、默认调度器与交互点击。
-2. **零真睡异步虚拟时钟（`ManualScheduler`）**：将 `ManualScheduler::new()` 注入 `VeloxEngine::new(w, h).with_scheduler(sched.clone())`（或 `application().with_scheduler(sched.clone()).build_headless(...)`），通过 `sched.advance(Duration)` 与 `sched.drive_engine(&mut engine)` 在 `<1ms` 内确定性测试定时器、多阶段后台计算与 RAII `Task<T>` 取消：
+2. **多窗口无头集成测试（`build_headless_multi`）**：使用 `let mut app = velox_kit::application().build_headless_multi(|cx| { ... });` 获取 `HeadlessMultiWindowApp`，通过 `app.window_count()`、`app.windows()` / `app.windows_mut()`、`app.window(id)` / `app.window_mut(id)`、`app.process_window_commands()`（处理回调中发起的 `acx.open_window` / `close_window` / `set_window_title`）与 `app.step_all_dt(16)` 确定性验证多窗口协同与跨窗口共享 `Signal<T>` 自动唤醒。
+3. **零真睡异步虚拟时钟（`ManualScheduler`）**：将 `ManualScheduler::new()` 注入 `VeloxEngine::new(w, h).with_scheduler(sched.clone())`（或 `application().with_scheduler(sched.clone()).build_headless(...)`），通过 `sched.advance(Duration)` 与 `sched.drive_engine(&mut engine)` 在 `<1ms` 内确定性测试定时器、多阶段后台计算与 RAII `Task<T>` 取消：
 
 ```rust
 use velox_kit::prelude::*;

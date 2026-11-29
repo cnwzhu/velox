@@ -12,9 +12,11 @@ Velox 将**窗口事件收集与像素/交换链呈现（`velox_kit::platform`�
 
 ## 桌面端：极简启动 `application()`、`WinitPlatform` 与纯 `WaylandPlatform`
 
-1. **极简桌面启动层（`velox_kit::app`，推荐）**：
+1. **极简桌面启动层与原生多窗口（`velox_kit::app`，推荐）**：
    - `velox_kit::application().run(|cx| { velox_kit::init(cx); velox_kit::open_window(WindowOptions::new(title).size(w, h), cx, |cx| cx.new(|_| MyApp)).expect(...); })`；
-   - 支持 `.with_theme(...)`、`.with_locale(...)`、`.with_backend(...)`、`.with_dpi_scale(scale)`、`.with_scheduler(...)`（开启 feature 后支持 `.with_tokio()` / `.with_smol()`），以及无弹窗复用的 `.build_headless(...)`。
+   - **原生多窗口**：可在 `run` 回调中多次调用 `open_window(...)` 同时启动多个 OS 窗口，也可在任意事件回调通过 `acx.open_window(options, |wcx| ...)`、`acx.close_window()`、`acx.close_window_by_id(id)` 与 `acx.set_window_title(title)` 运行期动态管理窗口；所有窗口共享单一 `PreparedWgpuContext`（`Device`/`Queue`/磁盘 PSO 缓存），且共享同一 `Signal<T>` 时跨窗自动标脏重绘；无头多窗口测试可使用 `.build_headless_multi(|cx| ...)`（`HeadlessMultiWindowApp`）；
+   - **声明式 OS 文件拖放**：在任意 `div()` 上链式绑定 `.on_file_hover(cx.listener(|this, ev: FileHoverEvent, acx| ...))` 与 `.on_file_drop(cx.listener(|this, ev: FileDropEvent, acx| ...))`，配合渲染期 `cx.file_drop_hover_pos()` / `cx.is_file_hovering()` 实现悬停高亮；`winit` 后端自动将同次多文件拖放合并为单次 `FileDropEvent { x, y, paths }` 并遵守模态遮罩 `.occlude_hit()` 拦截与 `acx.stop_propagation()` 冒泡控制；
+   - 支持 `.with_theme(...)`、`.with_locale(...)`、`.with_backend(...)`、`.with_dpi_scale(scale)`、`.with_scheduler(...)`（开启 feature 后支持 `.with_tokio()` / `.with_smol()`），以及无弹窗复用的 `.build_headless(...)` / `.build_headless_windows(...)`。
 2. **`WinitPlatform`**（Windows Win32 / macOS AppKit / Linux Wayland + `softbuffer`）：
    - 底层支持 `WinitPlatform::new(title, w, h).with_dpi_scale(2).with_backend(backend).run_event_loop(engine)`；
    - 自动注册 `EventLoopProxy<WinitUserEvent>`，后台异步任务完成或定时器到期时通过 `WinitUserEvent::WakeAsync` 精准唤醒处于 `ControlFlow::Wait` 的 OS 事件循环（空闲 0% CPU）；

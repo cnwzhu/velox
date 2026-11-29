@@ -1972,3 +1972,289 @@ fn test_gallery_interactive_canvas_story_zoom_lod_presets_and_dual_backend() {
         }
     }
 }
+
+#[test]
+fn test_gallery_window_drop_story_multi_window_and_declarative_file_drop() {
+    use desktop_app::{mount_desktop_app, GalleryApp};
+    use std::path::PathBuf;
+
+    // 1. 通过多窗口无头应用启动画廊并直达 `Window & Drop` 故事页
+    let mut app = velox_kit::application().build_headless_multi(|cx| {
+        velox_kit::init(cx);
+        let opts = WindowOptions::new("Velox Component Gallery")
+            .size(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+        velox_kit::open_window(opts, cx, |wcx| {
+            let app_state = GalleryApp::new().with_story(GalleryStory::WindowDrop);
+            mount_desktop_app(wcx.engine_mut(), app_state)
+        })
+        .expect("Failed to open main gallery window");
+    });
+
+    assert_eq!(app.window_count(), 1);
+    let main_id = app.windows()[0].id;
+    let _ = app.step_all_dt(16);
+    app.window_mut(main_id).unwrap().engine.finish_animations();
+    let _ = app.step_all_dt(0);
+
+    // 2. 点击 "Open Child Window" (id=2910) 运行期弹出真实多窗口子视图
+    let (open_x, open_y) = hit_center(&app.window(main_id).unwrap().engine, 2910);
+    assert!(
+        app.window_mut(main_id)
+            .unwrap()
+            .engine
+            .dispatch_click(open_x, open_y),
+        "Open Child Window click must be handled"
+    );
+    app.process_window_commands();
+    assert_eq!(
+        app.window_count(),
+        2,
+        "clicking Open Child Window must spawn a live child window"
+    );
+    let child_id = app
+        .windows()
+        .iter()
+        .map(|w| w.id)
+        .find(|&id| id != main_id)
+        .expect("expected spawned child window id");
+    let _ = app.step_all_dt(16);
+
+    // 3. 在子窗口点击 "+1" (id=3902)，验证共享 Signal<i32> 自动唤醒并同步主画廊
+    let (inc_x, inc_y) = hit_center(&app.window(child_id).unwrap().engine, 3902);
+    assert!(app
+        .window_mut(child_id)
+        .unwrap()
+        .engine
+        .dispatch_click(inc_x, inc_y));
+    let _ = app.step_all_dt(16);
+    let main_shows_two = app
+        .window(main_id)
+        .unwrap()
+        .engine
+        .cached_draw_ops()
+        .iter()
+        .any(|op| matches!(op.payload, DrawPayload::TextRun { text, .. } if text.as_str() == "Shared Signal: 2"));
+    assert!(main_shows_two, "main gallery must display updated Shared Signal: 2");
+
+    // 4. 在主窗口点击 "Rename Main Window" (id=2913) 验证动态标题更新
+    let (ren_x, ren_y) = hit_center(&app.window(main_id).unwrap().engine, 2913);
+    assert!(app
+        .window_mut(main_id)
+        .unwrap()
+        .engine
+        .dispatch_click(ren_x, ren_y));
+    app.process_window_commands();
+    assert!(
+        app.window(main_id)
+            .unwrap()
+            .options
+            .title
+            .contains("Dynamic Title #1"),
+        "main window title must update dynamically, got {:?}",
+        app.window(main_id).unwrap().options.title
+    );
+
+    // 5. 声明式 OS 文件拖放：先悬停并投递到 Nested Priority Sub-Zone (id=2901)，验证 stop_propagation() 拦截冒泡
+    let (sub_x, sub_y) = hit_center(&app.window(main_id).unwrap().engine, 2901);
+    let main_eng = &mut app.window_mut(main_id).unwrap().engine;
+    assert!(main_eng.dispatch_file_hover(sub_x, sub_y));
+    assert!(main_eng.file_drop_hover_pos().is_some());
+    let _ = main_eng.step_frame_dt(16);
+    assert!(main_eng.dispatch_file_drop(
+        vec![PathBuf::from("design.fig"), PathBuf::from("tokens.json")],
+        sub_x,
+        sub_y,
+    ));
+    let _ = main_eng.step_frame_dt(16);
+    assert!(main_eng.file_drop_hover_pos().is_none());
+    let shows_sub_batch = main_eng.cached_draw_ops().iter().any(|op| {
+        matches!(op.payload, DrawPayload::TextRun { text, .. } if text.as_str().contains("Priority Sub-Zone (stopped)") && text.as_str().contains("design.fig"))
+    });
+    assert!(
+        shows_sub_batch,
+        "Priority Sub-Zone drop must record atomic 2-file batch and stop propagation"
+    );
+
+    // 6. 投递到 Outer Drop Zone (id=2900) 左侧非子区域坐标
+    let outer_op = main_eng
+        .cached_draw_ops()
+        .iter()
+        .rev()
+        .find(|op| op.id == Some(2900))
+        .expect("expected outer drop zone id=2900");
+    let outer_x = outer_op.bounds.x + 40;
+    let outer_y = outer_op.bounds.y + outer_op.bounds.h / 2;
+    assert!(main_eng.dispatch_file_drop(vec![PathBuf::from("README.md")], outer_x, outer_y));
+    let _ = main_eng.step_frame_dt(16);
+    let shows_outer_batch = main_eng.cached_draw_ops().iter().any(|op| {
+        matches!(op.payload, DrawPayload::TextRun { text, .. } if text.as_str().contains("[Outer Zone]") && text.as_str().contains("README.md"))
+    });
+    assert!(shows_outer_batch, "Outer Drop Zone must handle direct drops");
+
+    // 7. 点击 "Close Last Child" (id=2914) 验证主窗口远程关闭子窗口
+    let (close_x, close_y) = hit_center(&app.window(main_id).unwrap().engine, 2914);
+    assert!(app
+        .window_mut(main_id)
+        .unwrap()
+        .engine
+        .dispatch_click(close_x, close_y));
+    app.process_window_commands();
+    assert_eq!(
+        app.window_count(),
+        1,
+        "Close Last Child must close the spawned child window"
+    );
+}
+
+#[test]
+fn test_gallery_sidebar_no_horizontal_scroll_bounded_vertical_scroll_and_per_story_isolation() {
+    let (mut engine, root) = create_desktop_app(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+    let _ = engine.step_frame_dt(16);
+
+    // 1. 左侧导航栏绝不允许左右滚动或横向拖动；820px 高窗口下也不存在无意义的垂直滑动
+    let (ov_x0, ov_y0) = text_center(&engine, "Overview");
+    for _ in 0..30 {
+        let _ = engine.dispatch_event(InputEvent::ScrollX {
+            x: 100,
+            y: 300,
+            delta_x: 40,
+        });
+        let _ = engine.dispatch_event(InputEvent::Scroll {
+            x: 100,
+            y: 300,
+            delta_y: 40,
+        });
+    }
+    let _ = engine.dispatch_touch_down(160, 300);
+    let _ = engine.dispatch_pointer_move(20, 300);
+    let _ = engine.dispatch_pointer_up(20, 300);
+    engine.set_pointer_kind(PointerKind::Mouse);
+    let _ = engine.step_frame_dt(16);
+    let (ov_x1, ov_y1) = text_center(&engine, "Overview");
+    assert_eq!(
+        ov_x0, ov_x1,
+        "Sidebar must never scroll or drag horizontally (before={ov_x0}, after={ov_x1})"
+    );
+    assert_eq!(
+        ov_y0, ov_y1,
+        "Sidebar fits inside 820px height so vertical position must stay fixed (before={ov_y0}, after={ov_y1})"
+    );
+
+    // 缩小窗口高度至 460px 时，侧边栏允许有限垂直滚动但绝不横向位移且严格截断在内容底部
+    engine.resize(DEFAULT_DESKTOP_WIDTH, 460);
+    let _ = engine.step_frame_dt(16);
+    let (short_x0, short_y0) = text_center(&engine, "Overview");
+    for _ in 0..60 {
+        let _ = engine.dispatch_event(InputEvent::Scroll {
+            x: 100,
+            y: 200,
+            delta_y: 40,
+        });
+    }
+    let _ = engine.step_frame_dt(16);
+    let (short_x1, short_y1) = text_center(&engine, "Overview");
+    assert_eq!(short_x0, short_x1, "Sidebar x must remain fixed during vertical scroll");
+    assert!(
+        short_y1 < short_y0,
+        "Shortened viewport should allow sidebar vertical scroll (before={short_y0}, after={short_y1})"
+    );
+    // 再多滚 40 次必须停留在内容底边，不可无限下滑
+    for _ in 0..40 {
+        let _ = engine.dispatch_event(InputEvent::Scroll {
+            x: 100,
+            y: 200,
+            delta_y: 40,
+        });
+    }
+    let _ = engine.step_frame_dt(16);
+    let (_short_x2, short_y2) = text_center(&engine, "Overview");
+    assert_eq!(
+        short_y1, short_y2,
+        "Sidebar vertical scroll must clamp strictly at content bottom"
+    );
+
+    // 恢复标准 820px 高度后，侧边栏自动回弹归位
+    engine.resize(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+    let _ = engine.step_frame_dt(16);
+    let (_restored_x, restored_y) = text_center(&engine, "Overview");
+    assert_eq!(restored_y, ov_y0);
+
+    // 2. 右侧短页面（WindowDrop 内容高度小于视口）绝不可向下滑入空白
+    engine.view_mut(root).unwrap().active_story = GalleryStory::WindowDrop;
+    settle_entrance(&mut engine);
+    let (_, wd_y0) = text_center(&engine, "Native Multi-Window & OS File Drop");
+    for _ in 0..50 {
+        let _ = engine.dispatch_event(InputEvent::Scroll {
+            x: 700,
+            y: 400,
+            delta_y: 40,
+        });
+    }
+    let _ = engine.step_frame_dt(16);
+    let (_, wd_y1) = text_center(&engine, "Native Multi-Window & OS File Drop");
+    assert_eq!(
+        wd_y0, wd_y1,
+        "Short story (WindowDrop) must not scroll into blank void (before={wd_y0}, after={wd_y1})"
+    );
+
+    // 3. 右侧长页面（Motion）可正常上下滚动，但有精确上限，不可无限下滑
+    engine.view_mut(root).unwrap().active_story = GalleryStory::Motion;
+    settle_entrance(&mut engine);
+    let motion_top_y = |eng: &VeloxEngine| -> i16 {
+        eng.cached_draw_ops()
+            .iter()
+            .filter(|op| op.bounds.x >= 220 && op.bounds.y >= 44 && op.bounds.y < 794)
+            .filter(|op| matches!(op.payload, DrawPayload::TextRun { .. }))
+            .map(|op| op.bounds.y)
+            .min()
+            .expect("expected visible TextRun in right story pane")
+    };
+    let motion_bottom_y = |eng: &VeloxEngine| -> i16 {
+        eng.cached_draw_ops()
+            .iter()
+            .filter(|op| op.bounds.x >= 220 && op.bounds.y >= 44 && op.bounds.y < 794)
+            .filter(|op| matches!(op.payload, DrawPayload::TextRun { .. }))
+            .map(|op| op.bounds.bottom())
+            .max()
+            .expect("expected visible TextRun in right story pane")
+    };
+    let motion_snapshot_0 = (motion_top_y(&engine), motion_bottom_y(&engine));
+    for _ in 0..120 {
+        let _ = engine.dispatch_event(InputEvent::Scroll {
+            x: 700,
+            y: 400,
+            delta_y: 40,
+        });
+    }
+    let _ = engine.step_frame_dt(16);
+    let motion_snapshot_1 = (motion_top_y(&engine), motion_bottom_y(&engine));
+    // 滚到底部后，原本首屏可见卡片已滚出顶边，且最后一块可见内容仍在视口内（不会滑成全黑空白）
+    assert!(
+        motion_snapshot_1.1 > 300,
+        "Tall story (Motion) bottom content must remain visible at max scroll (not blank void), got {:?}",
+        motion_snapshot_1
+    );
+    // 继续再滚 60 次必须停在精确内容底边，不再产生任何位移
+    for _ in 0..60 {
+        let _ = engine.dispatch_event(InputEvent::Scroll {
+            x: 700,
+            y: 400,
+            delta_y: 40,
+        });
+    }
+    let _ = engine.step_frame_dt(16);
+    let motion_snapshot_2 = (motion_top_y(&engine), motion_bottom_y(&engine));
+    assert_eq!(
+        motion_snapshot_1, motion_snapshot_2,
+        "Right story pane must stop strictly at real content bottom (no infinite scroll); before={motion_snapshot_0:?}"
+    );
+
+    // 4. 切换到其他页面时，默认绝不共享先前页面的滚动位置（新页面页头位于顶部 y < 110）
+    engine.view_mut(root).unwrap().active_story = GalleryStory::WindowDrop;
+    settle_entrance(&mut engine);
+    let (_, wd_after_switch_y) = text_center(&engine, "Native Multi-Window & OS File Drop");
+    assert_eq!(
+        wd_after_switch_y, wd_y0,
+        "Switching from scrolled Motion story to WindowDrop must start at top (expected {wd_y0}, got {wd_after_switch_y})"
+    );
+}

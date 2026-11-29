@@ -545,6 +545,28 @@ pub enum InputEvent {
     SystemThemeChanged { dark: bool },
 }
 
+/// 外部 OS 文件拖拽悬停进入/移动/离开目标区域事件（纯 `Copy`，全平台可用）。
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub struct FileHoverEvent {
+    /// 当前指针逻辑 X 坐标。
+    pub x: i16,
+    /// 当前指针逻辑 Y 坐标。
+    pub y: i16,
+    /// `true` 表示文件正在当前容器上方悬停，`false` 表示已离开、取消或完成放下。
+    pub hovering: bool,
+}
+
+/// 外部 OS 文件拖放到目标容器时触发的事件载荷（支持一次拖入多个文件，仅 `std` 可用）。
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct FileDropEvent {
+    /// 放下时的窗口逻辑 X 坐标。
+    pub x: i16,
+    /// 放下时的窗口逻辑 Y 坐标。
+    pub y: i16,
+    /// 本次拖入的本地文件路径列表（保持操作系统交付顺序）。
+    pub paths: std::vec::Vec<std::path::PathBuf>,
+}
+
 /// 标准 W3C 事件传播阶段（捕获 -> 目标 -> 冒泡）。
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]

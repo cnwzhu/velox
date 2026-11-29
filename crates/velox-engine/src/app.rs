@@ -1,6 +1,6 @@
-//! 极简桌面应用启动层 `velox_engine::app`（参照 `gpui-kit` 启动范式）。
+//! 极简桌面应用启动层 `velox_engine::app`（参照 `gpui-kit` 启动范式，原生支持多窗口）。
 //!
-//! 让桌面端启动代码精简到极致（仅需数行）：
+//! 让桌面端启动代码精简到极致（仅需数行，支持启动时打开多个原生窗口，亦可在运行期任意回调内动态开关窗口）：
 //! ```no_run
 //! use velox_engine::prelude::*;
 //!
@@ -26,20 +26,25 @@
 
 use core::fmt;
 use std::string::String;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::vec::Vec;
 
 use crate::async_rt::{NativeStdScheduler, SchedulerBackend, Task};
 use crate::element::View;
 use crate::engine::VeloxEngine;
 use crate::i18n::{DynamicCatalog, Locale, StaticCatalog};
 use crate::platform::winit::WinitPlatform;
-use crate::platform::{DesktopRenderBackend, Platform};
+use crate::platform::DesktopRenderBackend;
 use crate::pod::{CoreTheme, Handle};
+
+/// 应用级原生窗口唯一标识符（多窗口模式下在启动回调、事件回调与宿主事件循环间稳定标识每个窗口）。
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct AppWindowId(pub u32);
 
 /// 窗口打开与初始化过程中的错误类型。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum AppError {
-    /// 单窗口桌面运行器中重复打开主窗口。
+    /// 保留的兼容错误变体（当前已全面支持多窗口，正常情况下不会触发）。
     WindowAlreadyOpen,
 }
 
@@ -164,13 +169,20 @@ impl WindowOptions {
     }
 }
 
-/// 已打开窗口的类型化根视图句柄。
+/// 已打开窗口的类型化根视图句柄（同时携带应用级 [`AppWindowId`] 供跨窗口控制）。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct WindowHandle<V> {
+    id: AppWindowId,
     root: Handle<V>,
 }
 
 impl<V> WindowHandle<V> {
+    /// 获取该窗口的应用级唯一标识符 [`AppWindowId`]。
+    #[inline(always)]
+    pub const fn id(&self) -> AppWindowId {
+        self.id
+    }
+
     /// 获取窗口根视图的强类型 [`Handle<V>`]。
     #[inline(always)]
     pub const fn root(&self) -> Handle<V> {
@@ -180,10 +192,17 @@ impl<V> WindowHandle<V> {
 
 /// 窗口初始化闭包上下文（在 [`open_window`] 回调中提供 `cx.new(|cx| ...)` 与子视图挂载能力）。
 pub struct WindowContext<'a> {
+    window_id: AppWindowId,
     engine: &'a mut VeloxEngine,
 }
 
 impl<'a> WindowContext<'a> {
+    /// 获取当前正在初始化窗口的应用级 [`AppWindowId`]。
+    #[inline(always)]
+    pub const fn window_id(&self) -> AppWindowId {
+        self.window_id
+    }
+
     /// 构造并挂载窗口根视图（参照 `gpui-kit` `|cx| cx.new(|_| Example)` 写法）。
     #[inline]
     pub fn new<V: View>(&mut self, build: impl FnOnce(&mut Self) -> V) -> Handle<V> {
@@ -234,92 +253,142 @@ impl<'a> WindowContext<'a> {
     }
 }
 
-/// 无头构建完成后返回的已初始化窗口与引擎（供自动化测试、`--headless` 与 `--save-png` 零弹窗复用）。
+/// 无头构建完成后返回的已初始化窗口与引擎（供自动化测试、`--headless`、`--save-png` 及原生多窗口宿主共用）。
 pub struct BuiltWindow {
+    pub id: AppWindowId,
     pub options: WindowOptions,
     pub engine: VeloxEngine,
 }
 
-/// 应用级启动上下文（传入 [`Application::run`] 回调，参照 `gpui-kit` `|cx| { init(cx); open_window(..., cx, ...); }`）。
-pub struct AppContext {
-    scheduler: Arc<dyn SchedulerBackend>,
-    theme: CoreTheme,
-    locale: Option<Locale>,
-    static_catalog: Option<&'static StaticCatalog>,
-    dynamic_catalog: Option<Arc<DynamicCatalog>>,
-    backend: DesktopRenderBackend,
-    dpi_scale: Option<usize>,
-    primary_window: Option<BuiltWindow>,
+/// 应用级默认窗口继承配置（供运行期通过 `ActionScope::open_window` 动态创建的新窗口自动继承）。
+#[derive(Clone)]
+pub(crate) struct AppWindowDefaults {
+    pub(crate) scheduler: Arc<dyn SchedulerBackend>,
+    pub(crate) theme: CoreTheme,
+    pub(crate) locale: Option<Locale>,
+    pub(crate) static_catalog: Option<&'static StaticCatalog>,
+    pub(crate) dynamic_catalog: Option<Arc<DynamicCatalog>>,
+    pub(crate) backend: DesktopRenderBackend,
+    pub(crate) dpi_scale: Option<usize>,
 }
 
-impl AppContext {
-    /// 设置全局默认异步调度器后端（后续打开的窗口将自动继承）。
-    pub fn set_scheduler(&mut self, scheduler: Arc<dyn SchedulerBackend>) {
-        self.scheduler = scheduler;
+impl Default for AppWindowDefaults {
+    fn default() -> Self {
+        Self {
+            scheduler: NativeStdScheduler::global(),
+            theme: CoreTheme::dark(),
+            locale: None,
+            static_catalog: None,
+            dynamic_catalog: None,
+            backend: DesktopRenderBackend::default_desktop(),
+            dpi_scale: None,
+        }
+    }
+}
+
+/// 运行期跨窗口控制指令（由 `ActionScope` 排入，由 `winit` 多窗口事件循环或无头测试宿主消费执行）。
+pub(crate) enum WindowCommand {
+    Open(BuiltWindow),
+    Close(AppWindowId),
+    SetTitle { id: AppWindowId, title: String },
+}
+
+struct WindowCommandQueueInner {
+    next_id: u32,
+    defaults: AppWindowDefaults,
+    commands: Vec<WindowCommand>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// 线程安全的多窗口控制指令队列（同一应用内的所有窗口共享同一句柄）。
+#[derive(Clone)]
+pub(crate) struct WindowCommandQueue {
+    inner: Arc<Mutex<WindowCommandQueueInner>>,
+}
+
+impl WindowCommandQueue {
+    pub(crate) fn new(defaults: AppWindowDefaults) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(WindowCommandQueueInner {
+                next_id: 1,
+                defaults,
+                commands: Vec::new(),
+                wake: None,
+            })),
+        }
     }
 
-    /// 返回当前应用配置的异步调度器名称。
-    #[inline]
-    pub fn scheduler_name(&self) -> &'static str {
-        self.scheduler.name()
+    pub(crate) fn alloc_id(&self) -> AppWindowId {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = AppWindowId(guard.next_id);
+        guard.next_id = guard.next_id.saturating_add(1).max(1);
+        id
     }
 
-    /// 设置全局默认主题。
-    #[inline]
-    pub fn set_theme(&mut self, theme: CoreTheme) {
-        self.theme = theme;
+    pub(crate) fn update_defaults(&self, defaults: AppWindowDefaults) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.defaults = defaults;
     }
 
-    /// 设置全局默认语言区域。
-    #[inline]
-    pub fn set_locale(&mut self, locale: Locale) {
-        self.locale = Some(locale);
+    pub(crate) fn defaults(&self) -> AppWindowDefaults {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.defaults.clone()
     }
 
-    /// 注册全局静态多语言翻译词典。
-    #[inline]
-    pub fn set_i18n_catalog(&mut self, catalog: &'static StaticCatalog) {
-        self.static_catalog = Some(catalog);
+    #[cfg_attr(not(feature = "winit"), allow(dead_code))]
+    pub(crate) fn set_waker(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.wake = Some(wake);
     }
 
-    /// 注册全局动态多语言翻译词典。
-    #[inline]
-    pub fn set_dynamic_catalog(&mut self, catalog: Arc<DynamicCatalog>) {
-        self.dynamic_catalog = Some(catalog);
+    pub(crate) fn push(&self, cmd: WindowCommand) {
+        let waker = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.commands.push(cmd);
+            guard.wake.clone()
+        };
+        if let Some(w) = waker {
+            w();
+        }
     }
 
-    /// 设置默认桌面渲染后端。
-    #[inline]
-    pub fn set_backend(&mut self, backend: DesktopRenderBackend) {
-        self.backend = backend;
+    pub(crate) fn drain(&self) -> Vec<WindowCommand> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        core::mem::take(&mut guard.commands)
     }
 
-    /// 打开主桌面窗口并挂载根视图。
-    pub fn open_window<V: View>(
-        &mut self,
+    #[cfg_attr(not(feature = "winit"), allow(dead_code))]
+    pub(crate) fn has_pending(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.commands.is_empty()
+    }
+
+    /// 构造并排入一个新的运行期窗口（供 `ActionScope::open_window` 与 `AppContext::open_window` 共用）。
+    pub(crate) fn build_window<V: View>(
+        &self,
         options: WindowOptions,
         build_root: impl FnOnce(&mut WindowContext<'_>) -> Handle<V>,
-    ) -> Result<WindowHandle<V>, AppError> {
-        if self.primary_window.is_some() {
-            return Err(AppError::WindowAlreadyOpen);
-        }
-
+    ) -> (BuiltWindow, WindowHandle<V>) {
+        let defaults = self.defaults();
+        let id = self.alloc_id();
         let w = options.width.max(1);
         let h = options.height.max(1);
-        let mut engine = VeloxEngine::new(w, h).with_scheduler(Arc::clone(&self.scheduler));
-        engine.set_theme(options.theme.unwrap_or(self.theme));
-        if let Some(loc) = options.locale.or(self.locale) {
+        let mut engine = VeloxEngine::new(w, h).with_scheduler(Arc::clone(&defaults.scheduler));
+        engine.set_theme(options.theme.unwrap_or(defaults.theme));
+        if let Some(loc) = options.locale.or(defaults.locale) {
             engine.set_locale(loc);
         }
-        if let Some(cat) = self.static_catalog {
+        if let Some(cat) = defaults.static_catalog {
             engine.set_i18n_catalog(cat);
         }
-        if let Some(cat) = &self.dynamic_catalog {
+        if let Some(cat) = &defaults.dynamic_catalog {
             engine.set_dynamic_catalog(Arc::clone(cat));
         }
+        engine.attach_window_context(id, self.clone());
 
         let root = {
             let mut wcx = WindowContext {
+                window_id: id,
                 engine: &mut engine,
             };
             build_root(&mut wcx)
@@ -327,29 +396,97 @@ impl AppContext {
 
         let mut merged_opts = options;
         if merged_opts.backend.is_none() {
-            merged_opts.backend = Some(self.backend);
+            merged_opts.backend = Some(defaults.backend);
         }
         if merged_opts.dpi_scale.is_none() {
-            merged_opts.dpi_scale = self.dpi_scale;
+            merged_opts.dpi_scale = defaults.dpi_scale;
         }
 
-        self.primary_window = Some(BuiltWindow {
+        let built = BuiltWindow {
+            id,
             options: merged_opts,
             engine,
-        });
-        Ok(WindowHandle { root })
+        };
+        (built, WindowHandle { id, root })
     }
 }
 
-/// 极简跨平台桌面应用启动构建器（由 [`application`] 创建，参照 `gpui-kit`）。
+/// 应用级启动上下文（传入 [`Application::run`] 回调，支持一次打开任意数量的原生窗口）。
+pub struct AppContext {
+    defaults: AppWindowDefaults,
+    window_cmds: WindowCommandQueue,
+    windows: Vec<BuiltWindow>,
+}
+
+impl AppContext {
+    /// 设置全局默认异步调度器后端（后续打开的窗口将自动继承）。
+    pub fn set_scheduler(&mut self, scheduler: Arc<dyn SchedulerBackend>) {
+        self.defaults.scheduler = scheduler;
+        self.window_cmds.update_defaults(self.defaults.clone());
+    }
+
+    /// 返回当前应用配置的异步调度器名称。
+    #[inline]
+    pub fn scheduler_name(&self) -> &'static str {
+        self.defaults.scheduler.name()
+    }
+
+    /// 设置全局默认主题。
+    #[inline]
+    pub fn set_theme(&mut self, theme: CoreTheme) {
+        self.defaults.theme = theme;
+        self.window_cmds.update_defaults(self.defaults.clone());
+    }
+
+    /// 设置全局默认语言区域。
+    #[inline]
+    pub fn set_locale(&mut self, locale: Locale) {
+        self.defaults.locale = Some(locale);
+        self.window_cmds.update_defaults(self.defaults.clone());
+    }
+
+    /// 注册全局静态多语言翻译词典。
+    #[inline]
+    pub fn set_i18n_catalog(&mut self, catalog: &'static StaticCatalog) {
+        self.defaults.static_catalog = Some(catalog);
+        self.window_cmds.update_defaults(self.defaults.clone());
+    }
+
+    /// 注册全局动态多语言翻译词典。
+    #[inline]
+    pub fn set_dynamic_catalog(&mut self, catalog: Arc<DynamicCatalog>) {
+        self.defaults.dynamic_catalog = Some(catalog);
+        self.window_cmds.update_defaults(self.defaults.clone());
+    }
+
+    /// 设置默认桌面渲染后端。
+    #[inline]
+    pub fn set_backend(&mut self, backend: DesktopRenderBackend) {
+        self.defaults.backend = backend;
+        self.window_cmds.update_defaults(self.defaults.clone());
+    }
+
+    /// 返回当前已在初始化回调中注册的窗口数量。
+    #[inline]
+    pub fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// 打开桌面窗口并挂载根视图（可多次调用以同时启动多个原生窗口）。
+    pub fn open_window<V: View>(
+        &mut self,
+        options: WindowOptions,
+        build_root: impl FnOnce(&mut WindowContext<'_>) -> Handle<V>,
+    ) -> Result<WindowHandle<V>, AppError> {
+        let (built, handle) = self.window_cmds.build_window(options, build_root);
+        self.windows.push(built);
+        Ok(handle)
+    }
+}
+
+/// 极简跨平台桌面应用启动构建器（由 [`application`] 创建，原生支持单窗口与多窗口）。
 pub struct Application {
-    scheduler: Arc<dyn SchedulerBackend>,
-    theme: CoreTheme,
-    locale: Option<Locale>,
-    static_catalog: Option<&'static StaticCatalog>,
-    dynamic_catalog: Option<Arc<DynamicCatalog>>,
-    backend: DesktopRenderBackend,
-    dpi_scale: Option<usize>,
+    defaults: AppWindowDefaults,
 }
 
 impl Default for Application {
@@ -362,107 +499,167 @@ impl Application {
     /// 创建一个使用内置零依赖 [`NativeStdScheduler`] 与默认暗色主题的 [`Application`] 构建器。
     pub fn new() -> Self {
         Self {
-            scheduler: NativeStdScheduler::global(),
-            theme: CoreTheme::dark(),
-            locale: None,
-            static_catalog: None,
-            dynamic_catalog: None,
-            backend: DesktopRenderBackend::default_desktop(),
-            dpi_scale: None,
+            defaults: AppWindowDefaults::default(),
         }
     }
 
     /// 注入自定义可插拔异步调度器后端（如 `velox-async` 的 `TokioScheduler::global()` 或 `SmolScheduler::global()`）。
     pub fn with_scheduler(mut self, scheduler: Arc<dyn SchedulerBackend>) -> Self {
-        self.scheduler = scheduler;
+        self.defaults.scheduler = scheduler;
         self
     }
 
     /// 配置应用级默认主题。
     #[inline]
     pub const fn with_theme(mut self, theme: CoreTheme) -> Self {
-        self.theme = theme;
+        self.defaults.theme = theme;
         self
     }
 
     /// 配置应用级默认语言区域。
     #[inline]
     pub const fn with_locale(mut self, locale: Locale) -> Self {
-        self.locale = Some(locale);
+        self.defaults.locale = Some(locale);
         self
     }
 
     /// 注册应用级静态多语言翻译目录。
     #[inline]
     pub const fn with_i18n_catalog(mut self, catalog: &'static StaticCatalog) -> Self {
-        self.static_catalog = Some(catalog);
+        self.defaults.static_catalog = Some(catalog);
         self
     }
 
     /// 注册应用级动态多语言翻译目录。
     pub fn with_dynamic_catalog(mut self, catalog: Arc<DynamicCatalog>) -> Self {
-        self.dynamic_catalog = Some(catalog);
+        self.defaults.dynamic_catalog = Some(catalog);
         self
     }
 
     /// 配置应用级默认桌面渲染后端（GPU / Software）。
     #[inline]
     pub const fn with_backend(mut self, backend: DesktopRenderBackend) -> Self {
-        self.backend = backend;
+        self.defaults.backend = backend;
         self
     }
 
     /// 显式锁定 HiDPI 缩放倍率。
     #[inline]
     pub const fn with_dpi_scale(mut self, scale: usize) -> Self {
-        self.dpi_scale = Some(scale);
+        self.defaults.dpi_scale = Some(scale);
         self
     }
 
     fn into_context(self) -> AppContext {
+        let window_cmds = WindowCommandQueue::new(self.defaults.clone());
         AppContext {
-            scheduler: self.scheduler,
-            theme: self.theme,
-            locale: self.locale,
-            static_catalog: self.static_catalog,
-            dynamic_catalog: self.dynamic_catalog,
-            backend: self.backend,
-            dpi_scale: self.dpi_scale,
-            primary_window: None,
+            defaults: self.defaults,
+            window_cmds,
+            windows: Vec::new(),
         }
     }
 
-    /// 以无头模式执行应用初始化回调并返回已配置好的 [`BuiltWindow`]（不弹出真实窗口，专供测试、CI 与 `--headless`）。
+    /// 以无头模式执行应用初始化回调并返回首个已配置好的 [`BuiltWindow`]（兼容单窗口测试与 `--headless`）。
     pub fn build_headless(self, setup: impl FnOnce(&mut AppContext)) -> Option<BuiltWindow> {
+        let mut windows = self.build_headless_windows(setup);
+        if windows.is_empty() {
+            None
+        } else {
+            Some(windows.remove(0))
+        }
+    }
+
+    /// 以无头模式执行应用初始化回调并返回全部已打开的 [`BuiltWindow`] 列表（专供多窗口集成测试与无头验证）。
+    pub fn build_headless_windows(self, setup: impl FnOnce(&mut AppContext)) -> Vec<BuiltWindow> {
         let mut cx = self.into_context();
         setup(&mut cx);
-        cx.primary_window
+        cx.windows
     }
 
-    /// 启动桌面应用主事件循环：执行 `setup` 打开窗口并自动接管原生 `winit` 事件循环。
+    /// 以无头多窗口宿主模式构建应用（完整模拟运行期 `acx.open_window` / `close_window` / `set_window_title` 与跨窗信号同步）。
+    pub fn build_headless_multi(self, setup: impl FnOnce(&mut AppContext)) -> HeadlessMultiWindowApp {
+        let mut cx = self.into_context();
+        setup(&mut cx);
+        HeadlessMultiWindowApp {
+            windows: cx.windows,
+            window_cmds: cx.window_cmds,
+        }
+    }
+
+    /// 启动桌面应用主事件循环：执行 `setup` 打开一个或多个原生窗口，并接管多窗口 `winit` 事件循环与运行期动态窗口指令。
     pub fn run(self, setup: impl FnOnce(&mut AppContext)) {
-        let Some(built) = self.build_headless(setup) else {
+        let mut cx = self.into_context();
+        setup(&mut cx);
+        if cx.windows.is_empty() {
             return;
-        };
-        let BuiltWindow { options, engine } = built;
-        let mut plat = WinitPlatform::new(
-            options.title,
-            options.width.max(1) as usize,
-            options.height.max(1) as usize,
-        )
-        .with_backend(
-            options
-                .backend
-                .unwrap_or_else(DesktopRenderBackend::default_desktop),
-        );
-        if let Some(scale) = options.dpi_scale {
-            plat = plat.with_dpi_scale(scale);
         }
-        if let Some(scroll_id) = options.scroll_list_id {
-            plat.run(engine, Some(scroll_id));
-        } else {
-            plat.run_event_loop(engine);
+        WinitPlatform::run_windows(cx.windows, cx.window_cmds);
+    }
+}
+
+/// 确定性无头多窗口应用宿主（供 CI、自动化测试与无显示器环境验证真实多窗口动态开关、标题修改与跨窗 `Signal` 同步）。
+pub struct HeadlessMultiWindowApp {
+    windows: Vec<BuiltWindow>,
+    window_cmds: WindowCommandQueue,
+}
+
+impl HeadlessMultiWindowApp {
+    /// 返回当前存活窗口数量。
+    #[inline]
+    pub fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// 只读访问全部存活窗口切片。
+    #[inline]
+    pub fn windows(&self) -> &[BuiltWindow] {
+        &self.windows
+    }
+
+    /// 可变访问全部存活窗口切片。
+    #[inline]
+    pub fn windows_mut(&mut self) -> &mut [BuiltWindow] {
+        &mut self.windows
+    }
+
+    /// 按 [`AppWindowId`] 查找窗口只读引用。
+    pub fn window(&self, id: AppWindowId) -> Option<&BuiltWindow> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    /// 按 [`AppWindowId`] 查找窗口可变引用。
+    pub fn window_mut(&mut self, id: AppWindowId) -> Option<&mut BuiltWindow> {
+        self.windows.iter_mut().find(|w| w.id == id)
+    }
+
+    /// 处理全部待执行的运行期窗口指令（`acx.open_window` / `close_window` / `set_window_title`），返回本次处理的指令数。
+    pub fn process_window_commands(&mut self) -> usize {
+        let cmds = self.window_cmds.drain();
+        let count = cmds.len();
+        for cmd in cmds {
+            match cmd {
+                WindowCommand::Open(built) => self.windows.push(built),
+                WindowCommand::Close(id) => {
+                    self.windows.retain(|w| w.id != id);
+                }
+                WindowCommand::SetTitle { id, title } => {
+                    if let Some(w) = self.window_mut(id) {
+                        w.options.title = title;
+                    }
+                }
+            }
         }
+        count
+    }
+
+    /// 推进全部存活窗口一帧（同时消费待处理窗口指令与跨窗响应式信号脏标记），返回仍存活的窗口数。
+    pub fn step_all_dt(&mut self, dt_ms: u16) -> usize {
+        self.process_window_commands();
+        for win in &mut self.windows {
+            let _ = win.engine.step_frame_dt(dt_ms);
+        }
+        self.process_window_commands();
+        self.windows.len()
     }
 }
 
@@ -476,7 +673,7 @@ pub fn application() -> Application {
 #[inline]
 pub fn init(_cx: &mut AppContext) {}
 
-/// 在应用启动回调中打开桌面窗口并挂载根视图（对齐 `gpui_kit::open_window(options, cx, |cx| cx.new(...))`）。
+/// 在应用启动回调中打开桌面窗口并挂载根视图（可重复调用以打开多个原生窗口）。
 #[inline]
 pub fn open_window<V: View>(
     options: WindowOptions,

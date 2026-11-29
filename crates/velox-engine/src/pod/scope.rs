@@ -48,6 +48,7 @@ pub struct FrameScope {
     pub(crate) i18n: I18nContext,
     pub(crate) locale_override: Cell<Option<Locale>>,
     pub(crate) catalog_override: Cell<Option<&'static StaticCatalog>>,
+    pub(crate) file_drop_hover: Option<(i16, i16)>,
 }
 
 impl Default for FrameScope {
@@ -83,6 +84,7 @@ impl FrameScope {
             i18n: I18nContext::new(Locale::EN_US),
             locale_override: Cell::new(None),
             catalog_override: Cell::new(None),
+            file_drop_hover: None,
         }
     }
 
@@ -130,6 +132,18 @@ impl FrameScope {
     #[inline(always)]
     pub fn set_keyboard_inset(&mut self, height: i16) {
         self.keyboard_inset = height.max(0);
+    }
+
+    /// 获取当前外部 OS 文件拖拽悬停在窗口内的逻辑坐标（未悬停返回 `None`）。
+    #[inline(always)]
+    pub const fn file_drop_hover_pos(&self) -> Option<(i16, i16)> {
+        self.file_drop_hover
+    }
+
+    /// 当前是否有外部 OS 文件正拖拽悬停在窗口上方（便于渲染拖拽高亮提示框）。
+    #[inline(always)]
+    pub const fn is_file_hovering(&self) -> bool {
+        self.file_drop_hover.is_some()
     }
 
     /// 在渲染期安全读取另一个子视图/兄弟视图 `Handle<T>` 的只读状态，返回局部借用守卫 [`super::PodReadGuard`]。
@@ -563,6 +577,8 @@ pub struct ActionScope<'p> {
     pub(crate) now_ms: u32,
     pub(crate) modifiers: super::events::KeyModifiers,
     pub(crate) async_app: Option<crate::async_rt::AsyncApp>,
+    pub(crate) window_id: crate::app::AppWindowId,
+    pub(crate) window_cmds: Option<crate::app::WindowCommandQueue>,
 }
 
 impl<'p> ActionScope<'p> {
@@ -584,6 +600,8 @@ impl<'p> ActionScope<'p> {
             now_ms,
             modifiers: super::events::KeyModifiers::NONE,
             async_app: None,
+            window_id: crate::app::AppWindowId(1),
+            window_cmds: None,
         }
     }
 
@@ -591,6 +609,70 @@ impl<'p> ActionScope<'p> {
     pub(crate) fn with_async_app(mut self, app: crate::async_rt::AsyncApp) -> Self {
         self.async_app = Some(app);
         self
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_window_context(
+        mut self,
+        window_id: crate::app::AppWindowId,
+        window_cmds: Option<crate::app::WindowCommandQueue>,
+    ) -> Self {
+        self.window_id = window_id;
+        self.window_cmds = window_cmds;
+        self
+    }
+
+    /// 获取当前触发事件所属窗口的应用级唯一标识 [`crate::app::AppWindowId`]。
+    #[inline(always)]
+    pub const fn window_id(&self) -> crate::app::AppWindowId {
+        self.window_id
+    }
+
+    /// 在运行期动态打开一个新的原生操作系统窗口并挂载指定根视图（自动继承应用主题、语言、调度器与渲染后端）。
+    ///
+    /// 返回新窗口句柄 [`crate::app::WindowHandle<V>`]；若当前引擎未绑定多窗口命令队列则返回 `None`。
+    pub fn open_window<V: View>(
+        &mut self,
+        options: crate::app::WindowOptions,
+        build_root: impl FnOnce(&mut crate::app::WindowContext<'_>) -> Handle<V>,
+    ) -> Option<crate::app::WindowHandle<V>> {
+        let cmds = self.window_cmds.as_ref()?;
+        let (built, handle) = cmds.build_window(options, build_root);
+        cmds.push(crate::app::WindowCommand::Open(built));
+        Some(handle)
+    }
+
+    /// 请求关闭当前窗口（若这是最后一个存活窗口，桌面事件循环将优雅退出）。
+    pub fn close_window(&mut self) {
+        let id = self.window_id;
+        self.close_window_by_id(id);
+    }
+
+    /// 请求关闭指定 [`crate::app::AppWindowId`] 对应的窗口。
+    pub fn close_window_by_id(&mut self, id: crate::app::AppWindowId) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::Close(id));
+        }
+    }
+
+    /// 动态修改当前操作系统窗口的标题栏文本。
+    pub fn set_window_title(&mut self, title: impl Into<std::string::String>) {
+        let id = self.window_id;
+        self.set_window_title_by_id(id, title);
+    }
+
+    /// 动态修改指定 [`crate::app::AppWindowId`] 窗口的标题栏文本。
+    pub fn set_window_title_by_id(
+        &mut self,
+        id: crate::app::AppWindowId,
+        title: impl Into<std::string::String>,
+    ) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::SetTitle {
+                id,
+                title: title.into(),
+            });
+        }
     }
 
     #[inline(always)]

@@ -35,6 +35,7 @@ impl VeloxEngine {
     pub fn step_frame_dt(&mut self, dt_ms: u16) -> &[Region] {
         self.damage.clear();
         self.last_arena_truncations = 0;
+        self.frame_scope.file_drop_hover = self.file_drop_hover;
         let now = self.frame_scope.now_ms.wrapping_add(dt_ms as u32);
         self.frame_scope.set_now_ms(now);
         let anim_running = self.motion.tick(dt_ms);
@@ -328,6 +329,7 @@ impl VeloxEngine {
         let Some(root_id) = self.root_pod else {
             return;
         };
+        self.frame_scope.file_drop_hover = self.file_drop_hover;
         self.pool.flush_signal_dirty_pods();
         self.interaction.focus_ring_color = self.frame_scope.theme().ring;
         let interaction = self.interaction;

@@ -4,8 +4,9 @@ description: >-
   How to build cross-platform GUI applications with Velox v0.5 (`velox-kit`, re-exporting
   `velox_kit::core`, `velox_kit::base`, `velox_kit::component`, `velox_kit::canvas`,
   `velox_kit::platform`, `velox_kit::app`, `velox_kit::async_rt`, and `velox_kit::scheduler`).
-  Use when setting up a Velox desktop (`application()` / `open_window()` on Windows/macOS/Pure Wayland),
-  mobile (Android/iOS/HarmonyOS), or WebAssembly (`<canvas>`) app; choosing or composing
+  Use when setting up a Velox desktop (`application()` / `open_window()` multi-window on Windows/macOS/Pure Wayland,
+  runtime `acx.open_window` / `close_window` / `set_window_title`, declarative OS file drag-and-drop
+  `div().on_file_hover` / `on_file_drop`), mobile (Android/iOS/HarmonyOS), or WebAssembly (`<canvas>`) app; choosing or composing
   the 75+ components (`Button`, `TextInput`, `CodeEditor`, `Select`, `Dialog`, `BottomSheet`, `Sidebar`,
   `Tabs`, `Table`, `DataTable`, `VirtualList`, `Tree`, `Chart`, `ArcGauge`, `InteractiveCanvas`, etc.);
   using Motion 2.0 (`.spring_bounds()`, `.auto_animate()`, `.stagger()`, `.flip_layout()`, ghost exits),
@@ -140,7 +141,8 @@ fn main() {
 }
 ```
 
-- **极简桌面启动与无头复用**：使用 `velox_kit::application()`（支持 `.with_theme(...)`、`.with_locale(...)`、`.with_backend(...)`、`.with_dpi_scale(...)`、`.with_scheduler(...)`；开启 feature 后可链式 `.with_tokio()` / `.with_smol()`）调用 `.run(|cx| ...)` 启动原生窗口，或在测试/CI 中调用 `.build_headless(|cx| ...)` 获取 `BuiltWindow` 零弹窗复用同一初始化逻辑。
+- **极简桌面启动、原生多窗口与无头复用**：使用 `velox_kit::application()`（支持 `.with_theme(...)`、`.with_locale(...)`、`.with_backend(...)`、`.with_dpi_scale(...)`、`.with_scheduler(...)`；开启 feature 后可链式 `.with_tokio()` / `.with_smol()`）调用 `.run(|cx| ...)` 启动任意多个共享 `wgpu::Device` 的原生窗口；在任意事件回调中可通过 `acx.open_window(opts, |wcx| ...)`、`acx.close_window()`、`acx.close_window_by_id(id)`、`acx.set_window_title(title)` 动态控制多窗口，跨窗口共享 `Signal<T>` 会自动精准唤醒订阅窗口。在测试/CI 中可调用 `.build_headless(|cx| ...)` 或 `.build_headless_multi(|cx| ...)`（`HeadlessMultiWindowApp`）零弹窗复用同一套初始化逻辑。
+- **声明式操作系统文件拖放**：在任意 `Div` 上直接链式挂载 `.on_file_hover(cx.listener(|this, ev: FileHoverEvent, acx| ...))` 与 `.on_file_drop(cx.listener(|this, ev: FileDropEvent, acx| ...))`，并在渲染期通过 `cx.is_file_hovering()` / `cx.file_drop_hover_pos()` 高亮目标区域；多文件按同批次原子投递，自动尊重 `.overlay().occlude_hit()` 遮挡与 `acx.stop_propagation()` 冒泡控制。
 - **GPUI 风格双执行器异步 (`acx.spawn` + `Task<T>`)**：在事件回调中调用 `self.task = Some(acx.spawn(async move |this: Handle<Self>, mut cx: AsyncApp| { let v = cx.background_spawn(...).await; let _ = this.update(&mut cx, |view, _| { ... }); }));`；将 `self.task = None` 或覆盖赋值即可通过 RAII `Drop` 自动取消旧任务。
 - **无状态组件 (`Widget<'a>`)**：在 `render` 中内联构造，不占 `PodPool` 槽位：
   `Button::new(101, "Save").primary().on_click(cx.listener(|this, _: ClickEvent, _acx| { ... }))`

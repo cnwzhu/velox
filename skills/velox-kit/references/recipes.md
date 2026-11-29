@@ -414,6 +414,93 @@ impl View for AsyncFetchPanel {
 
 ---
 
+## 原生多窗口与声明式文件拖放配方
+
+参考画廊故事页 [`examples/desktop_app/src/stories/window_drop.rs`](../../../examples/desktop_app/src/stories/window_drop.rs) 与端到端测试 [`crates/velox-engine/tests/multi_window_and_file_drop_tests.rs`](../../../crates/velox-engine/tests/multi_window_and_file_drop_tests.rs)：
+
+```rust
+use velox_kit::prelude::*;
+
+struct InspectorWindow {
+    shared_count: Signal<i32>,
+}
+
+impl View for InspectorWindow {
+    fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+        let count = self.shared_count.get(); // 跨窗口自动订阅，主窗改值自动唤醒
+        let on_inc = cx.listener(|this, _: ClickEvent, _acx| {
+            this.shared_count.update(|v| *v += 1);
+        });
+        let on_close = cx.listener(|_, _: ClickEvent, acx| {
+            acx.close_window();
+        });
+        div()
+            .size_full()
+            .flex_col()
+            .p(16)
+            .gap(10)
+            .bg(cx.theme().background)
+            .child(cx, text(fmt!(cx, "Shared: {}", count)).size(18).color(cx.theme().foreground))
+            .child(cx, Button::new(1, "+1").primary().on_click(on_inc))
+            .child(cx, Button::new(2, "Close").outline().on_click(on_close))
+            .into_element(cx)
+    }
+}
+
+struct MainWorkspace {
+    shared_count: Signal<i32>,
+    hovering: bool,
+    dropped_files: Vec<String>,
+}
+
+impl View for MainWorkspace {
+    fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+        let count = self.shared_count.get();
+        let on_open_inspector = cx.listener(|this, _: ClickEvent, acx| {
+            let shared = this.shared_count.clone();
+            let _ = acx.open_window(
+                WindowOptions::new("Inspector").size(380, 260),
+                move |wcx| wcx.new(|_| InspectorWindow { shared_count: shared }),
+            );
+            acx.set_window_title("Main Workspace (Inspector Open)");
+        });
+        let on_hover = cx.listener(|this, ev: FileHoverEvent, _acx| {
+            this.hovering = ev.hovering;
+        });
+        let on_drop = cx.listener(|this, ev: FileDropEvent, acx| {
+            this.hovering = false;
+            this.dropped_files = ev.paths.iter().map(|p| p.display().to_string()).collect();
+            acx.stop_propagation();
+        });
+
+        div()
+            .id(10)
+            .size_full()
+            .flex_col()
+            .p(20)
+            .gap(12)
+            .bg(cx.theme().background)
+            .child(cx, Button::new(11, fmt!(cx, "Open Inspector ({})", count)).primary().on_click(on_open_inspector))
+            .child(
+                cx,
+                div()
+                    .id(12)
+                    .w_full()
+                    .h(160)
+                    .p(16)
+                    .rounded(10)
+                    .border(2, if self.hovering || cx.is_file_hovering() { cx.theme().primary } else { cx.theme().border })
+                    .on_file_hover(on_hover)
+                    .on_file_drop(on_drop)
+                    .child(cx, text(fmt!(cx, "Dropped {} file(s)", self.dropped_files.len())).size(13).color(cx.theme().foreground)),
+            )
+            .into_element(cx)
+    }
+}
+```
+
+---
+
 ## 无头集成测试与虚拟时钟配方
 
 直接测试生产视图（不另写测试替身视图），验证 `build_headless`、首次绘制、空闲休眠（0% CPU）、聚焦键盘输入、模态遮罩拦截与 `ManualScheduler` 零真睡异步步进：

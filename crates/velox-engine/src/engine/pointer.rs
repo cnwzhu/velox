@@ -236,6 +236,212 @@ impl VeloxEngine {
         false
     }
 
+    /// 派发外部 OS 文件拖拽悬停进入/移动事件（更新 `FrameScope::file_drop_hover_pos()` 并通知命中区 `.on_file_hover(...)`）。
+    #[inline(never)]
+    pub fn dispatch_file_hover(&mut self, px: i16, py: i16) -> bool {
+        self.file_drop_hover = Some((px, py));
+        self.frame_scope.file_drop_hover = Some((px, py));
+        self.interaction_dirty = true;
+        let Some(root_id) = self.root_pod else {
+            return true;
+        };
+        self.ensure_hits_available();
+        let hits = self.cached_hit_regions();
+
+        let mut next_target: Option<u32> = None;
+        for hit in hits.iter().rev() {
+            let effective = hit.bounds.intersect(hit.clip);
+            if effective.contains(px, py) {
+                if hit.on_file_hover().is_some() {
+                    next_target = hit.id;
+                    break;
+                }
+                if hit.occlude {
+                    break;
+                }
+            }
+        }
+
+        let prev_target = self.hovered_file_drop_id;
+        let mods = self.modifiers;
+        if prev_target != next_target {
+            if let Some(prev_id) = prev_target {
+                for hit in hits.iter().rev() {
+                    if hit.id == Some(prev_id) {
+                        if let Some(cb) = hit.on_file_hover() {
+                            let owner = Self::resolve_hit_pod(root_id, hit.owner_pod);
+                            let mut acx = self
+                                .make_action_scope(owner, (px, py), DragEvent::default())
+                                .with_modifiers(mods);
+                            cb(
+                                crate::pod::FileHoverEvent {
+                                    x: px,
+                                    y: py,
+                                    hovering: false,
+                                },
+                                &mut acx,
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            self.hovered_file_drop_id = next_target;
+        }
+
+        for hit in hits.iter().rev() {
+            let effective = hit.bounds.intersect(hit.clip);
+            if effective.contains(px, py) {
+                if let Some(cb) = hit.on_file_hover() {
+                    let drag_ev = DragEvent {
+                        x: px,
+                        y: py,
+                        local_x: (px - hit.bounds.x).clamp(0, hit.bounds.w),
+                        local_y: (py - hit.bounds.y).clamp(0, hit.bounds.h),
+                        width: hit.bounds.w.max(1),
+                        height: hit.bounds.h.max(1),
+                        delta_x: 0,
+                        delta_y: 0,
+                    };
+                    let owner = Self::resolve_hit_pod(root_id, hit.owner_pod);
+                    let stopped = {
+                        let mut acx = self
+                            .make_action_scope(owner, (px, py), drag_ev)
+                            .with_modifiers(mods);
+                        cb(
+                            crate::pod::FileHoverEvent {
+                                x: px,
+                                y: py,
+                                hovering: true,
+                            },
+                            &mut acx,
+                        );
+                        acx.is_propagation_stopped()
+                    };
+                    if stopped {
+                        break;
+                    }
+                }
+                if hit.occlude {
+                    break;
+                }
+            }
+        }
+        self.flush_async_after_event();
+        true
+    }
+
+    /// 取消外部 OS 文件拖拽悬停（清空悬停坐标并通知先前悬停目标离开）。
+    #[inline(never)]
+    pub fn dispatch_file_hover_cancelled(&mut self) -> bool {
+        let had_hover = self.file_drop_hover.is_some() || self.hovered_file_drop_id.is_some();
+        self.file_drop_hover = None;
+        self.frame_scope.file_drop_hover = None;
+        if had_hover {
+            self.interaction_dirty = true;
+        }
+        let Some(prev_id) = self.hovered_file_drop_id.take() else {
+            return had_hover;
+        };
+        let Some(root_id) = self.root_pod else {
+            return true;
+        };
+        self.ensure_hits_available();
+        let hits = self.cached_hit_regions();
+        let mods = self.modifiers;
+        for hit in hits.iter().rev() {
+            if hit.id == Some(prev_id) {
+                if let Some(cb) = hit.on_file_hover() {
+                    let owner = Self::resolve_hit_pod(root_id, hit.owner_pod);
+                    let mut acx = self
+                        .make_action_scope(owner, (0, 0), DragEvent::default())
+                        .with_modifiers(mods);
+                    cb(
+                        crate::pod::FileHoverEvent {
+                            x: 0,
+                            y: 0,
+                            hovering: false,
+                        },
+                        &mut acx,
+                    );
+                }
+                break;
+            }
+        }
+        self.flush_async_after_event();
+        true
+    }
+
+    /// 派发外部 OS 文件拖放事件（支持一次拖入多个本地文件，按命中区自前向后冒泡并遵守 `.occlude_hit()`）。
+    ///
+    /// - 若至少一个命中容器绑定了 `.on_file_drop(...)` 并消费了本次拖放，则返回 `true`；
+    /// - 若当前位置无任何 `.on_file_drop(...)` 监听者，则保留路径至 [`Self::take_dropped_files`] 以兼容低层轮询消费。
+    #[inline(never)]
+    pub fn dispatch_file_drop(
+        &mut self,
+        paths: std::vec::Vec<std::path::PathBuf>,
+        px: i16,
+        py: i16,
+    ) -> bool {
+        let _ = self.dispatch_file_hover_cancelled();
+        self.interaction_dirty = true;
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(root_id) = self.root_pod else {
+            self.dropped_files.extend(paths);
+            return false;
+        };
+        self.ensure_hits_available();
+        let hits = self.cached_hit_regions();
+        let mods = self.modifiers;
+        let mut handled = false;
+        for hit in hits.iter().rev() {
+            let effective = hit.bounds.intersect(hit.clip);
+            if effective.contains(px, py) {
+                if let Some(cb) = hit.on_file_drop() {
+                    let drag_ev = DragEvent {
+                        x: px,
+                        y: py,
+                        local_x: (px - hit.bounds.x).clamp(0, hit.bounds.w),
+                        local_y: (py - hit.bounds.y).clamp(0, hit.bounds.h),
+                        width: hit.bounds.w.max(1),
+                        height: hit.bounds.h.max(1),
+                        delta_x: 0,
+                        delta_y: 0,
+                    };
+                    let owner = Self::resolve_hit_pod(root_id, hit.owner_pod);
+                    let stopped = {
+                        let mut acx = self
+                            .make_action_scope(owner, (px, py), drag_ev)
+                            .with_modifiers(mods);
+                        cb(
+                            crate::pod::FileDropEvent {
+                                x: px,
+                                y: py,
+                                paths: paths.clone(),
+                            },
+                            &mut acx,
+                        );
+                        acx.is_propagation_stopped()
+                    };
+                    handled = true;
+                    if stopped {
+                        break;
+                    }
+                }
+                if hit.occlude {
+                    break;
+                }
+            }
+        }
+        if !handled {
+            self.dropped_files.extend(paths);
+        }
+        self.flush_async_after_event();
+        handled
+    }
+
     /// 派发指针移动/拖拽事件（更新 `hover_bg`、触发 `on_drag` 滑块连续拖动或滚动容器跟手滑动，复用帧缓存热区）。
     #[inline(never)]
     pub fn dispatch_pointer_move(&mut self, px: i16, py: i16) -> bool {
@@ -391,13 +597,15 @@ impl VeloxEngine {
             let effective = hit.bounds.intersect(hit.clip);
             if effective.contains(sx, sy) {
                 if let Some(target) = hit.scroll_target {
-                    let dim = if hit.scroll_horizontal {
-                        effective.w.max(64)
-                    } else {
-                        effective.h.max(64)
-                    };
-                    scroll_to_apply = Some((target, hit.scroll_horizontal, dim));
-                    break;
+                    if target.1 > 0 {
+                        let dim = if hit.scroll_horizontal {
+                            effective.w.max(64)
+                        } else {
+                            effective.h.max(64)
+                        };
+                        scroll_to_apply = Some((target, hit.scroll_horizontal, dim));
+                        break;
+                    }
                 }
                 if hit.occlude {
                     break;
