@@ -1,4 +1,4 @@
-//! `Settings & Icons` 故事页：完全基于 `velox-component` 的 `Settings` 分组面板与全部 19 个内置 Lucide 矢量 `IconName` 展板。
+//! `Settings & Icons` 故事页：展示 `velox-component` 分组设置面板与全部 21 个内置 Lucide 矢量 `IconName` 展板。
 
 use super::{story_header, story_section};
 use crate::GalleryApp;
@@ -105,43 +105,49 @@ impl GalleryApp {
             SettingsGroup::new("Appearance & Engine", grp1_items),
         ]);
 
-        let mut icon_grid = div().flex_row().flex_wrap().gap(8).w_full();
-        for (idx, &(name, icon_name)) in ALL_ICONS.iter().enumerate() {
-            let col = if matches!(icon_name, IconName::Star) {
-                theme.warning
-            } else if matches!(icon_name, IconName::Error | IconName::Trash) {
-                theme.danger
-            } else if matches!(icon_name, IconName::Check) {
-                theme.success
-            } else {
-                theme.foreground
-            };
-            icon_grid = icon_grid.child(
-                cx,
-                div()
-                    .flex_col()
-                    .w(68)
-                    .h(48)
-                    .p(4)
-                    .gap(4)
-                    .rounded(6)
-                    .bg(theme.background)
-                    .hover_bg(theme.list_hover)
-                    .border(1, theme.border)
-                    .items_center()
-                    .justify_center()
-                    .child(cx, Icon::new(1900 + idx as u32, icon_name).px(15).color(col))
-                    .child(cx, text(name).size(10).color(theme.muted_foreground)),
-            );
+        // 21 个内置图标按 3 × 7 等宽网格排布，彻底消除参差换行与右侧留白
+        let mut icon_rows = div().flex_col().w_full().gap(8);
+        for (row_idx, chunk) in ALL_ICONS.chunks(7).enumerate() {
+            let mut row = div().flex_row().w_full().gap(8);
+            for (col_idx, &(name, icon_name)) in chunk.iter().enumerate() {
+                let idx = row_idx * 7 + col_idx;
+                let col = if matches!(icon_name, IconName::Star) {
+                    theme.warning
+                } else if matches!(icon_name, IconName::Error | IconName::Trash) {
+                    theme.danger
+                } else if matches!(icon_name, IconName::Check) {
+                    theme.success
+                } else {
+                    theme.foreground
+                };
+                row = row.child(
+                    cx,
+                    div()
+                        .flex_col()
+                        .flex_grow(1)
+                        .h(54)
+                        .p(6)
+                        .gap(5)
+                        .rounded(8)
+                        .bg(theme.background)
+                        .hover_bg(theme.list_hover)
+                        .border(1, theme.border)
+                        .items_center()
+                        .justify_center()
+                        .child(cx, Icon::new(1900 + idx as u32, icon_name).px(16).color(col))
+                        .child(cx, text(name).size(10).color(theme.muted_foreground).nowrap()),
+                );
+            }
+            icon_rows = icon_rows.child(cx, row);
         }
 
         let icons_section = story_section(
             cx,
             theme,
-            "Built-in Lucide Vector SVG Icon Catalog (19 Icons)",
+            "Built-in Lucide Vector SVG Icon Catalog (21 Icons)",
             "Native 24x24 SVG paths with anti-aliased stroke joins & GPU SpriteAtlas cache",
         )
-        .child(cx, icon_grid);
+        .child(cx, icon_rows);
 
         div()
             .flex_col()
@@ -153,14 +159,14 @@ impl GalleryApp {
                     cx,
                     theme,
                     "Settings Panel & Vector Icons",
-                    "Themed velox-component grouped preference cards and Lucide SVG vector icon catalog.",
+                    "Themed velox-component grouped preference cards and 21 built-in Lucide SVG vector icons.",
                     "velox_component::{Settings, Icon, IconName}",
                 ),
             )
             .child(
                 cx,
                 Settings::new(1950, groups)
-                    .width(740)
+                    .width(996)
                     .on_item_click(on_settings_click),
             )
             .child(cx, icons_section)

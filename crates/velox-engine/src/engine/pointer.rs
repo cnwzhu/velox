@@ -85,6 +85,33 @@ impl VeloxEngine {
         self.dispatch_pointer_down(px, py)
     }
 
+    /// 判断逻辑坐标 `(px, py)` 是否命中任意可交互组件或遮罩层（不含无交互空白背景）。
+    ///
+    /// 供无边框自定义标题栏（CSD）精准区分“组件自身交互”与“标题栏空白区拖拽 / 双击最大化 / 右键系统菜单”：
+    /// 命中按钮、下拉、输入框等组件时，左键与右键均交由组件自身处理，绝不触发窗口拖拽、双击最大化或系统右键菜单。
+    #[inline]
+    pub fn has_interactive_hit(&mut self, px: i16, py: i16) -> bool {
+        if self.root_pod.is_none() {
+            return false;
+        }
+        self.ensure_hits_available();
+        for hit in self.cached_hit_regions().iter().rev() {
+            let effective = hit.bounds.intersect(hit.clip);
+            if effective.contains(px, py)
+                && (hit.on_click().is_some()
+                    || hit.on_secondary_click().is_some()
+                    || hit.on_drag().is_some()
+                    || hit.on_long_press().is_some()
+                    || hit.focus_index.is_some()
+                    || hit.active_bg_or_focus()
+                    || hit.occlude)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 派发桌面鼠标左键按下事件（标记为 [`PointerKind::Mouse`]，禁用空白区域按住拖动画布滚动与边缘右滑返回）。
     #[inline]
     pub fn dispatch_mouse_down(&mut self, px: i16, py: i16) -> bool {

@@ -43,6 +43,9 @@ pub struct WindowDropDemoState {
     pub hover_pos: Option<(i16, i16)>,
     /// 文件拖放历史批次（按时间倒序保留最新 6 条）。
     pub drop_history: Vec<DropBatchRecord>,
+    /// 系统托盘演示状态：当前托盘是否激活及提示文案更新次数。
+    pub tray_active: bool,
+    pub tray_tip_epoch: u32,
 }
 
 impl WindowDropDemoState {
@@ -61,6 +64,8 @@ impl WindowDropDemoState {
             priority_stop_propagation: true,
             hover_pos: None,
             drop_history: Vec::new(),
+            tray_active: true,
+            tray_tip_epoch: 0,
         }
     }
 
@@ -759,6 +764,102 @@ impl GalleryApp {
         )
         .child(cx, history_box);
 
+        // Section 3: Native System Tray
+        let on_hide_to_tray = cx.listener(|this, _: ClickEvent, acx| {
+            this.window_drop.last_action =
+                String::from("Window hidden to System Tray — click tray icon to restore");
+            acx.hide_window();
+            this.event_count = this.event_count.saturating_add(1);
+        });
+        let on_update_tray_tip = cx.listener(|this, _: ClickEvent, acx| {
+            let epoch = this.window_drop.tray_tip_epoch.saturating_add(1);
+            this.window_drop.tray_tip_epoch = epoch;
+            let tip = format!("Velox Gallery (Counter: {} · Tip #{})", this.window_drop.shared_counter.get_untracked(), epoch);
+            acx.set_tray_tooltip(tip.clone());
+            this.window_drop.last_action = format!("Updated System Tray tooltip -> \"{tip}\"");
+            this.event_count = this.event_count.saturating_add(1);
+        });
+        let on_toggle_tray = cx.listener(|this, _: ClickEvent, acx| {
+            if this.window_drop.tray_active {
+                acx.remove_tray();
+                this.window_drop.tray_active = false;
+                this.window_drop.last_action = String::from("Removed System Tray icon");
+            } else {
+                acx.set_tray(
+                    TrayOptions::new("Velox Component Gallery")
+                        .icon(TrayIcon::default_velox())
+                        .menu(vec![
+                            TrayMenuItem::item(1, "Show / Hide Gallery"),
+                            TrayMenuItem::item(2, "Show All Windows"),
+                            TrayMenuItem::separator(),
+                            TrayMenuItem::item(99, "Quit Velox Gallery"),
+                        ]),
+                );
+                this.window_drop.tray_active = true;
+                this.window_drop.last_action = String::from("Restored System Tray icon & menu");
+            }
+            this.event_count = this.event_count.saturating_add(1);
+        });
+
+        let tray_section = story_section(
+            cx,
+            theme,
+            "Native System Tray & Background Resident Mode",
+            "Application::with_tray() · acx.hide_window() · acx.set_tray_tooltip() · acx.remove_tray()",
+        )
+        .child(
+            cx,
+            div()
+                .flex_row()
+                .flex_wrap()
+                .gap(8)
+                .items_center()
+                .child(
+                    cx,
+                    if self.window_drop.tray_active {
+                        Badge::new("Tray Active").success()
+                    } else {
+                        Badge::new("Tray Removed").secondary()
+                    },
+                )
+                .child(
+                    cx,
+                    state_pill(
+                        cx,
+                        theme,
+                        fmt!(cx, "Tooltip Updates: {}", self.window_drop.tray_tip_epoch),
+                    ),
+                )
+                .child(
+                    cx,
+                    Button::new(2930, "Hide to Tray")
+                        .primary()
+                        .small()
+                        .on_click(on_hide_to_tray),
+                )
+                .child(
+                    cx,
+                    Button::new(2931, "Update Tray Tooltip")
+                        .outline()
+                        .small()
+                        .on_click(on_update_tray_tip),
+                )
+                .child(
+                    cx,
+                    Button::new(
+                        2932,
+                        if self.window_drop.tray_active {
+                            "Remove Tray Icon"
+                        } else {
+                            "Restore Tray Icon"
+                        },
+                    )
+                    .secondary()
+                    .small()
+                    .on_click(on_toggle_tray),
+                ),
+        );
+
         div()
             .flex_col()
             .w_full()
@@ -769,11 +870,12 @@ impl GalleryApp {
                     cx,
                     theme,
                     "Native Multi-Window & OS File Drop",
-                    "Shared GPU multi-window spawning, cross-window Signal sync, dynamic titles & declarative multi-file drag-and-drop",
-                    "velox_engine::app + div",
+                    "Shared GPU multi-window spawning, cross-window Signal sync, native System Tray & declarative file drag-and-drop",
+                    "velox_engine::app + tray + div",
                 ),
             )
             .child(cx, multi_window_section)
             .child(cx, file_drop_section)
+            .child(cx, tray_section)
     }
 }

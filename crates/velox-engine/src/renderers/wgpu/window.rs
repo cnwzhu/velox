@@ -359,6 +359,8 @@ impl PreparedWgpuContext {
             persistent_target_enabled: true,
             surface_supports_copy_dst,
             last_frame_used_partial_repaint: false,
+            last_configure_us: 0,
+            last_acquire_us: 0,
             surface,
             surface_config,
             queue: self.queue.clone(),
@@ -397,6 +399,8 @@ pub struct WgpuWindowRenderer {
     persistent_target_enabled: bool,
     surface_supports_copy_dst: bool,
     last_frame_used_partial_repaint: bool,
+    last_configure_us: u64,
+    last_acquire_us: u64,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
     queue: wgpu::Queue,
@@ -533,6 +537,8 @@ impl WgpuWindowRenderer {
             persistent_target_enabled: true,
             surface_supports_copy_dst,
             last_frame_used_partial_repaint: false,
+            last_configure_us: 0,
+            last_acquire_us: 0,
             surface,
             surface_config,
             queue,
@@ -631,6 +637,8 @@ impl WgpuWindowRenderer {
             persistent_target_enabled: true,
             surface_supports_copy_dst,
             last_frame_used_partial_repaint: false,
+            last_configure_us: 0,
+            last_acquire_us: 0,
             surface,
             surface_config,
             queue,
@@ -753,8 +761,22 @@ impl WgpuWindowRenderer {
         self.persistent_target = None;
         self.persistent_valid = false;
         self.last_frame_used_partial_repaint = false;
+        let t_cfg = std::time::Instant::now();
         self.surface.configure(&self.device, &self.surface_config);
+        self.last_configure_us = t_cfg.elapsed().as_micros() as u64;
         self.renderer.on_viewport_resized(width, height);
+    }
+
+    /// 取出并清零最近一次 `surface.configure()` 耗时（微秒，供 `VELOX_FRAME_TRACE=1` 诊断使用）。
+    #[inline]
+    pub fn take_last_configure_us(&mut self) -> u64 {
+        core::mem::take(&mut self.last_configure_us)
+    }
+
+    /// 返回最近一次 `surface.get_current_texture()` 耗时（微秒）。
+    #[inline]
+    pub const fn last_acquire_us(&self) -> u64 {
+        self.last_acquire_us
     }
 
     /// 后台化或内存压力时主动释放全部空闲离屏纹理、持久渲染目标与 SVG 遮罩显存。
@@ -857,7 +879,10 @@ impl WgpuWindowRenderer {
     }
 
     fn acquire_surface_texture_status(&mut self) -> Result<wgpu::SurfaceTexture, SurfacePresentOutcome> {
-        match self.surface.get_current_texture() {
+        let t_acq = std::time::Instant::now();
+        let first = self.surface.get_current_texture();
+        self.last_acquire_us = t_acq.elapsed().as_micros() as u64;
+        match first {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Ok(tex),
             wgpu::CurrentSurfaceTexture::Occluded => {
@@ -869,8 +894,15 @@ impl WgpuWindowRenderer {
                 // Swapchain 重建后按 Slint `NewBuffer` 规则强制失效持久缓存
                 self.persistent_valid = false;
                 self.last_frame_used_partial_repaint = false;
+                let t_cfg = std::time::Instant::now();
                 self.surface.configure(&self.device, &self.surface_config);
-                match self.surface.get_current_texture() {
+                self.last_configure_us =
+                    self.last_configure_us.saturating_add(t_cfg.elapsed().as_micros() as u64);
+                let t_acq2 = std::time::Instant::now();
+                let second = self.surface.get_current_texture();
+                self.last_acquire_us =
+                    self.last_acquire_us.saturating_add(t_acq2.elapsed().as_micros() as u64);
+                match second {
                     wgpu::CurrentSurfaceTexture::Success(tex)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Ok(tex),
                     wgpu::CurrentSurfaceTexture::Occluded => {

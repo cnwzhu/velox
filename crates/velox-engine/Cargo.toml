@@ -25,7 +25,7 @@ custom-shader = ["gpu"]
 gpu-interop = ["gpu", "dep:windows", "dep:ash"]
 
 # 跨平台桌面窗口（其余纯 Rust 平台桥接 wayland / android / ios / harmony / web 默认可用）
-winit = ["std", "dep:winit", "dep:softbuffer"]
+winit = ["std", "dep:winit", "dep:softbuffer", "dep:windows-sys"]
 
 # 可选零拷贝 OpenType GSUB/GPOS 高级塑形与可变字体（Variable Fonts）引擎（基于 swash）
 swash = ["std", "dep:swash"]
@@ -40,6 +40,7 @@ wgpu = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, optional = true }
+windows-sys = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 ash = { workspace = true, optional = true }

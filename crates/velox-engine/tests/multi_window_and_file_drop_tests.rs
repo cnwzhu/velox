@@ -449,3 +449,370 @@ fn test_shared_prepared_wgpu_context_multi_renderer_reuse() {
     let r2 = ctx.take_or_create_renderer(wgpu::TextureFormat::Bgra8Unorm);
     assert_eq!(r1.slug_text_threshold_px(), r2.slug_text_threshold_px());
 }
+
+#[test]
+fn test_scale_factor_change_forces_full_repaint_and_slug_bbox_norm_high_zoom() {
+    struct DpiSlugView {
+        shifted: bool,
+    }
+    impl View for DpiSlugView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            div()
+                .id(1)
+                .size_full()
+                .flex_col()
+                .bg(Color::rgb(12, 16, 24))
+                .p(16)
+                .child(
+                    cx,
+                    div()
+                        .id(2)
+                        .w(if self.shifted { 240 } else { 120 })
+                        .h(40)
+                        .rounded(8)
+                        .bg(Color::rgb(59, 130, 246))
+                        .spring_bounds(Duration::from_millis(300)),
+                )
+                .child(
+                    cx,
+                    text("Il|Velox 繁體龍")
+                        .size(48)
+                        .color(Color::WHITE),
+                )
+                .into_element(cx)
+        }
+    }
+
+    let mut engine = VeloxEngine::new(480, 200);
+    engine.set_scale_factor(1.0);
+    let root = engine.mount_root(DpiSlugView { shifted: false });
+    let _ = engine.step_frame_dt(16);
+    assert!(engine.step_frame_dt(16).is_empty());
+
+    // 启动 Q4 亚像素弹簧过渡，在飞行途中模拟跨显示器 DPI 变化 (1.0 -> 2.0)
+    engine.view_mut(root).unwrap().shifted = true;
+    let _ = engine.step_frame_dt(16);
+    assert!(engine.needs_redraw(), "spring animation should be mid-flight");
+
+    engine.set_scale_factor(2.0);
+    let dmg = engine.step_frame_dt(16);
+    assert_eq!(
+        dmg,
+        &[Region::new(0, 0, 480, 200)],
+        "DPI scale change must force full viewport repaint"
+    );
+
+    #[cfg(feature = "gpu")]
+    {
+        use velox_engine::renderers::wgpu::WgpuOffscreenRenderer;
+        let mut gpu = WgpuOffscreenRenderer::new(960, 400);
+        if gpu.ensure_gpu() {
+            let ops = engine.cached_draw_ops();
+            assert!(gpu.render_draw_ops_scaled(ops, engine.viewport_region(), 2.0));
+            let lit_white = gpu
+                .rgba_buffer
+                .chunks_exact(4)
+                .filter(|px| px[0] > 200 && px[1] > 200 && px[2] > 200)
+                .count();
+            assert!(
+                lit_white > 1500,
+                "BBox-normalized f16 Slug 2.0 must render crisp high-zoom narrow ASCII + CJK text, got {lit_white} white px"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_web_canvas_integer_dpi_scale_switch_repaints_full_framebuffer() {
+    use velox_engine::platform::web::WebCanvasApp;
+
+    struct SolidView;
+    impl View for SolidView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            div()
+                .id(1)
+                .size_full()
+                .bg(Color::rgb(30, 64, 175))
+                .into_element(cx)
+        }
+    }
+
+    let mut web = WebCanvasApp::new(160, 100);
+    web.engine.mount_root(SolidView);
+    assert!(web.step_frame(16) > 0);
+    // 静止帧收敛为 0 脏区
+    assert_eq!(web.step_frame(16), 0);
+
+    // 从 1x 整数 DPI 切换至 2x：必须触发全视口脏区并填满整个 320x200 物理帧缓冲（右下角无透明空白）
+    web.set_dpi_scale(2);
+    let dirty_count = web.step_frame(16);
+    assert!(
+        dirty_count > 0,
+        "set_dpi_scale(1 -> 2) on idle WebCanvasApp must emit full-viewport dirty rect"
+    );
+    assert_eq!(web.dirty_rects()[0].w, 320);
+    assert_eq!(web.dirty_rects()[0].h, 200);
+    let bytes = web.rgba_bytes();
+    assert_eq!(bytes.len(), 320 * 200 * 4);
+    let transparent_px = bytes.chunks_exact(4).filter(|px| px[3] == 0).count();
+    assert_eq!(
+        transparent_px, 0,
+        "2x WebCanvasApp framebuffer must have 0 transparent/stale pixels after DPI switch"
+    );
+}
+
+#[test]
+fn test_close_last_window_then_open_new_window_in_same_callback() {
+    struct ReplacementView;
+    impl View for ReplacementView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            div()
+                .id(200)
+                .size_full()
+                .bg(Color::rgb(16, 185, 129))
+                .into_element(cx)
+        }
+    }
+
+    struct ReplaceTriggerView;
+    impl View for ReplaceTriggerView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            let on_replace = cx.listener(|_this, _: ClickEvent, acx| {
+                // 同一回调中先关闭最后一个旧窗口，再打开新窗口
+                acx.close_window();
+                let _ = acx.open_window(
+                    WindowOptions::new("Replacement Window").size(360, 240),
+                    |wcx| wcx.new(|_| ReplacementView),
+                );
+            });
+            div()
+                .id(100)
+                .size_full()
+                .bg(Color::rgb(15, 23, 42))
+                .on_click(cx, on_replace)
+                .into_element(cx)
+        }
+    }
+
+    let mut app = velox_engine::app::application().build_headless_multi(|cx| {
+        let _ = velox_engine::app::open_window(
+            WindowOptions::new("Initial Window").size(320, 200),
+            cx,
+            |wcx| wcx.new(|_| ReplaceTriggerView),
+        );
+    });
+    let old_id = app.windows()[0].id;
+    let _ = app.step_all_dt(16);
+    assert!(app.window_mut(old_id).unwrap().engine.dispatch_click(50, 50));
+    let alive = app.step_all_dt(16);
+    assert_eq!(alive, 1, "closing last window then opening a new window in one callback must keep 1 window alive");
+    assert_ne!(app.windows()[0].id, old_id);
+    assert_eq!(app.windows()[0].options.title, "Replacement Window");
+}
+
+#[test]
+fn test_tray_icon_builders_and_validation() {
+    let default_icon = TrayIcon::default_velox();
+    assert_eq!(default_icon.width, 32);
+    assert_eq!(default_icon.height, 32);
+    assert_eq!(default_icon.rgba.len(), 32 * 32 * 4);
+    assert!(
+        default_icon.rgba.chunks_exact(4).any(|px| px[3] > 200),
+        "default Velox tray icon must contain opaque badge pixels"
+    );
+
+    // 校验非法尺寸与长度不匹配的 RGBA 均安全返回 None
+    assert!(TrayIcon::from_rgba(vec![0; 16], 0, 4).is_none());
+    assert!(TrayIcon::from_rgba(vec![0; 12], 2, 2).is_none());
+    let custom = TrayIcon::from_rgba(vec![255; 16], 2, 2).expect("valid 2x2 RGBA icon");
+    assert_eq!(custom.width, 2);
+    assert_eq!(custom.height, 2);
+}
+
+#[test]
+fn test_system_tray_hide_on_close_menu_updates_and_quit() {
+    struct TrayDemoView;
+    impl View for TrayDemoView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            let on_hide = cx.listener(|_this, _: ClickEvent, acx| {
+                acx.set_tray_tooltip("Velox Tray (Updated)");
+                acx.hide_window();
+            });
+            div()
+                .id(1)
+                .size_full()
+                .bg(Color::rgb(20, 24, 34))
+                .on_click(cx, on_hide)
+                .into_element(cx)
+        }
+    }
+
+    let mut app = velox_engine::app::application()
+        .with_tray(
+            TrayOptions::new("Velox Tray Demo")
+                .menu(vec![
+                    TrayMenuItem::item(1, "Show / Hide"),
+                    TrayMenuItem::item(2, "Update Menu").checked(true),
+                    TrayMenuItem::separator(),
+                    TrayMenuItem::item(99, "Quit"),
+                ])
+                .hide_on_close(true),
+        )
+        .on_tray_event(|ev, tcx| match ev {
+            TrayEvent::Click => {
+                tcx.toggle_main_window();
+            }
+            TrayEvent::DoubleClick | TrayEvent::MenuItem(1) => {
+                tcx.show_main_window();
+            }
+            TrayEvent::MenuItem(2) => {
+                tcx.set_tooltip("Menu Clicked");
+                tcx.set_menu(vec![TrayMenuItem::item(99, "Quit Now")]);
+            }
+            TrayEvent::MenuItem(3) => {
+                tcx.hide_main_window();
+            }
+            TrayEvent::MenuItem(99) => {
+                tcx.quit();
+            }
+            _ => {}
+        })
+        .build_headless_multi(|cx| {
+            let _ = velox_engine::app::open_window(
+                WindowOptions::new("Tray Main").size(320, 200),
+                cx,
+                |wcx| wcx.new(|_| TrayDemoView),
+            );
+        });
+
+    let main_id = app.windows()[0].id;
+    let _ = app.step_all_dt(16);
+    assert!(app.is_window_visible(main_id));
+    assert_eq!(
+        app.tray_options().map(|t| t.tooltip.as_str()),
+        Some("Velox Tray Demo")
+    );
+
+    // 1. 开启 hide_on_close 时点击主窗关闭仅隐藏至托盘，进程与窗口仍存活
+    app.request_close_window(main_id);
+    assert_eq!(app.window_count(), 1);
+    assert!(!app.is_window_visible(main_id));
+    assert!(!app.quit_requested());
+
+    // 2. 单击系统托盘图标立即恢复显示主窗；随后双击保持显示不反向隐藏
+    app.dispatch_tray_event(TrayEvent::Click);
+    assert!(app.is_window_visible(main_id));
+    app.dispatch_tray_event(TrayEvent::DoubleClick);
+    assert!(app.is_window_visible(main_id));
+
+    // 2.5 显式菜单项 hide_main_window / show_main_window 确定性切换
+    app.dispatch_tray_event(TrayEvent::MenuItem(3));
+    assert!(!app.is_window_visible(main_id));
+    app.dispatch_tray_event(TrayEvent::MenuItem(1));
+    assert!(app.is_window_visible(main_id));
+
+    // 3. 视图内通过 ActionScope 动态更新托盘 Tooltip 并主动隐藏至托盘
+    assert!(app.window_mut(main_id).unwrap().engine.dispatch_click(40, 40));
+    let _ = app.step_all_dt(16);
+    assert!(!app.is_window_visible(main_id));
+    assert_eq!(
+        app.tray_options().map(|t| t.tooltip.as_str()),
+        Some("Velox Tray (Updated)")
+    );
+
+    // 4. 点击托盘菜单项动态刷新菜单与提示
+    app.dispatch_tray_event(TrayEvent::MenuItem(2));
+    assert_eq!(
+        app.tray_options().map(|t| t.tooltip.as_str()),
+        Some("Menu Clicked")
+    );
+    assert_eq!(app.tray_options().unwrap().menu.len(), 1);
+
+    // 5. 点击托盘 Quit 菜单项干净移除托盘并请求退出
+    app.dispatch_tray_event(TrayEvent::MenuItem(99));
+    assert!(app.quit_requested());
+    assert!(app.tray_options().is_none());
+    assert_eq!(app.window_count(), 0);
+}
+
+#[test]
+fn test_scale_factor_change_preserves_ongoing_transition_animation() {
+    struct AnimatedBoxView {
+        expanded: bool,
+    }
+    impl View for AnimatedBoxView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            let w = if self.expanded { 240 } else { 80 };
+            let on_toggle = cx.listener(|this, _: ClickEvent, _acx| {
+                this.expanded = !this.expanded;
+            });
+            div()
+                .id(1)
+                .size_full()
+                .bg(Color::rgb(15, 23, 42))
+                .child(
+                    cx,
+                    div()
+                        .id(2)
+                        .w(w)
+                        .h(48)
+                        .bg(Color::rgb(59, 130, 246))
+                        .animate_bounds(core::time::Duration::from_millis(300))
+                        .on_click(cx, on_toggle),
+                )
+                .into_element(cx)
+        }
+    }
+
+    let mut engine = VeloxEngine::new(400, 200);
+    engine.set_scale_factor(1.0);
+    engine.mount_root(AnimatedBoxView { expanded: false });
+    let _ = engine.step_frame_dt(16);
+
+    // 触发 300ms 宽度过渡动画并推进到中段（约 64ms）
+    assert!(engine.dispatch_click(20, 20));
+    let _ = engine.step_frame_dt(32);
+    let _ = engine.step_frame_dt(32);
+    assert!(
+        engine.needs_redraw(),
+        "transition animation should keep engine active mid-flight"
+    );
+    let mid_w_before = engine
+        .cached_draw_ops()
+        .iter()
+        .rev()
+        .find(|op| op.id == Some(2))
+        .expect("animated box draw op")
+        .bounds
+        .w;
+    assert!(
+        mid_w_before > 80 && mid_w_before < 240,
+        "expected intermediate width before DPI switch, got {mid_w_before}"
+    );
+
+    // 模拟跨屏拖拽触发 DPI 切换（1.0x -> 1.5x）：
+    // 必须触发全屏脏区重绘，且绝不把正在进行的过渡动画提前 snap 到终点 240px
+    engine.set_scale_factor(1.5);
+    let dmg = engine.step_frame_dt(16).to_vec();
+    assert_eq!(
+        dmg,
+        vec![Region::new(0, 0, 400, 200)],
+        "DPI switch must still force a full viewport repaint"
+    );
+    assert!(
+        engine.needs_redraw(),
+        "DPI switch must not prematurely finish ongoing transition animations"
+    );
+    let mid_w_after = engine
+        .cached_draw_ops()
+        .iter()
+        .rev()
+        .find(|op| op.id == Some(2))
+        .expect("animated box draw op after DPI switch")
+        .bounds
+        .w;
+    assert!(
+        mid_w_after < 240 && mid_w_after >= mid_w_before,
+        "animation should continue smoothly after DPI switch instead of snapping to 240, before={mid_w_before}, after={mid_w_after}"
+    );
+}

@@ -2,13 +2,25 @@
 //!
 //! 模块职责划分：
 //! - `mod`：[`WinitPlatform`]（及兼容别名 [`DesktopWindowRunner`]）对外构建器与 [`Platform`] / [`PlatformSurface`] 实现；
-//! - `handler`：`WinitAppHandler` 原生事件循环、GPU/软光栅桥接、分数 DPI 与 IME 光标跟随；
+//! - `policy`：帧调度步长、尺寸合并、隐身显存回收、托盘焦点切换判定与 `VELOX_FRAME_TRACE` 统计；
+//! - `slot`：`WinitWindowSlot` 单窗口显示表面（`softbuffer` / `wgpu` 热升舱）、帧提交与 DPI/IME/光标同步；
+//! - `events`：单窗口原生输入事件分发与无边框 CSD 八向缩放/拖拽/系统菜单交互；
+//! - `handler`：`WinitAppHandler` 多窗口应用宿主与原生事件循环调度；
+//! - `tray`：原生系统托盘控制器；
 //! - `nested`：[`run_nested_compositor_window`] 自定义合成器嵌套窗口宿主。
 
+#[cfg(feature = "winit")]
+mod events;
 #[cfg(feature = "winit")]
 mod handler;
 pub mod multi_window;
 mod nested;
+#[cfg(feature = "winit")]
+mod policy;
+#[cfg(feature = "winit")]
+mod slot;
+#[cfg(feature = "winit")]
+mod tray;
 
 use std::eprintln;
 use std::string::String;
@@ -141,8 +153,18 @@ impl WinitPlatform {
     /// 启动原生跨平台多窗口事件循环（共享单一 `wgpu::Device` / `Queue` / 磁盘 PSO 缓存与跨窗 `Signal` 同步，
     /// 并支持运行期通过 `ActionScope::open_window` / `close_window` / `set_window_title` 动态管理窗口）。
     pub(crate) fn run_windows(
+        windows: std::vec::Vec<crate::app::BuiltWindow>,
+        window_cmds: crate::app::WindowCommandQueue,
+    ) {
+        Self::run_windows_with_tray(windows, window_cmds, None, None);
+    }
+
+    /// 启动原生跨平台多窗口 + 系统托盘事件循环。
+    pub(crate) fn run_windows_with_tray(
         mut windows: std::vec::Vec<crate::app::BuiltWindow>,
         window_cmds: crate::app::WindowCommandQueue,
+        tray_options: Option<crate::tray::TrayOptions>,
+        tray_handler: Option<crate::tray::TrayEventHandler>,
     ) {
         if windows.is_empty() {
             return;
@@ -218,6 +240,8 @@ impl WinitPlatform {
                 windows,
                 window_cmds,
                 proxy,
+                tray_options,
+                tray_handler,
                 #[cfg(feature = "gpu")]
                 gpu_warmup_in_flight,
             ));
@@ -226,7 +250,7 @@ impl WinitPlatform {
         }
         #[cfg(not(feature = "winit"))]
         {
-            let _ = window_cmds;
+            let _ = (window_cmds, tray_options, tray_handler);
             eprintln!("[velox::platform::winit] 未启用 winit 特性，以无头模式步进 10 帧。");
             for w in &mut windows {
                 let plat = WinitPlatform::new(
@@ -333,4 +357,3 @@ impl Platform for WinitPlatform {
         self.run(engine, None);
     }
 }
-

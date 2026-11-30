@@ -159,9 +159,17 @@ fn main() {
         let r1 = winit_plat.flush_frame_dt(&mut engine, 16);
         assert!(r1.has_updates(), "Frame 1 must render initial gallery frame");
 
-        // 点击顶部栏 "Toast" 按钮弹出右上角 Notification（1280px 宽窗口右侧按钮区坐标）
-        let clicked = engine.dispatch_click(1044, 22);
-        assert!(clicked, "Expected click at (1044, 22) to trigger Gallery Toast");
+        // 点击顶部自定义标题栏 "Toast" 按钮 (id=101) 弹出右上角 Notification
+        let toast_op = engine
+            .cached_draw_ops()
+            .iter()
+            .rev()
+            .find(|op| op.id == Some(101))
+            .expect("Expected custom titlebar Toast button (id=101)");
+        let tx = toast_op.bounds.x + toast_op.bounds.w / 2;
+        let ty = toast_op.bounds.y + toast_op.bounds.h / 2;
+        let clicked = engine.dispatch_click(tx, ty);
+        assert!(clicked, "Expected click at ({tx}, {ty}) to trigger Gallery Toast");
         let r2 = winit_plat.flush_frame_dt(&mut engine, 16);
         assert!(r2.has_updates(), "Frame 2 must repaint notification dirty region");
         assert!(engine.view(root).unwrap().notification_open);
@@ -236,10 +244,39 @@ fn main() {
         return;
     }
 
-    // 精简桌面应用启动（参照 gpui-kit application().run(|cx| open_window(...))）
+    // 精简桌面应用启动（含原生系统托盘：左键单击智能唤起/隐藏、双击稳定唤起主窗、右键明确菜单操作）
     let mut app = velox_kit::application()
         .with_theme(theme_mode.to_theme())
-        .with_backend(backend);
+        .with_backend(backend)
+        .with_tray(
+            TrayOptions::new("Velox Component Gallery")
+                .icon(TrayIcon::default_velox())
+                .menu(vec![
+                    TrayMenuItem::item(1, "Show Gallery"),
+                    TrayMenuItem::item(2, "Hide to Tray"),
+                    TrayMenuItem::item(3, "Show All Windows"),
+                    TrayMenuItem::separator(),
+                    TrayMenuItem::item(99, "Quit Velox Gallery"),
+                ]),
+        )
+        .on_tray_event(|ev, tcx| match ev {
+            TrayEvent::Click => {
+                tcx.toggle_main_window();
+            }
+            TrayEvent::DoubleClick | TrayEvent::MenuItem(1) => {
+                tcx.show_main_window();
+            }
+            TrayEvent::MenuItem(2) => {
+                tcx.hide_main_window();
+            }
+            TrayEvent::MenuItem(3) => {
+                tcx.show_all_windows();
+            }
+            TrayEvent::MenuItem(99) => {
+                tcx.quit();
+            }
+            _ => {}
+        });
     if !use_native_scheduler {
         app = app.with_tokio();
     }
@@ -263,8 +300,10 @@ fn main() {
             backend,
             cx.scheduler_name()
         );
-        let opts = WindowOptions::new("Velox Base Gallery — Component Showcase")
-            .size(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+        let opts = WindowOptions::new("Velox Component Gallery")
+            .size(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT)
+            .borderless()
+            .titlebar_height(36);
         velox_kit::open_window(opts, cx, move |wcx| {
             let root = mount_desktop_app(wcx.engine_mut(), app_state);
             if let Some(url) = explicit_http_url {

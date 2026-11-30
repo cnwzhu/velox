@@ -675,6 +675,116 @@ impl<'p> ActionScope<'p> {
         }
     }
 
+    /// 最小化当前操作系统窗口（专供自定义无边框标题栏按钮调用）。
+    pub fn minimize_window(&mut self) {
+        let id = self.window_id;
+        self.minimize_window_by_id(id);
+    }
+
+    /// 最小化指定 [`crate::app::AppWindowId`] 窗口。
+    pub fn minimize_window_by_id(&mut self, id: crate::app::AppWindowId) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::Minimize(id));
+        }
+    }
+
+    /// 切换当前操作系统窗口的最大化 / 还原状态（专供自定义无边框标题栏按钮调用）。
+    pub fn toggle_maximize(&mut self) {
+        let id = self.window_id;
+        self.toggle_maximize_by_id(id);
+    }
+
+    /// 切换指定 [`crate::app::AppWindowId`] 窗口的最大化 / 还原状态。
+    pub fn toggle_maximize_by_id(&mut self, id: crate::app::AppWindowId) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::ToggleMaximize(id));
+        }
+    }
+
+    /// 立即启动当前操作系统窗口的原生拖拽移动（通常绑定在自定义标题栏空白区）。
+    pub fn start_window_drag(&mut self) {
+        let id = self.window_id;
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::StartDrag(id));
+        }
+    }
+
+    /// 在指定窗口逻辑坐标 `(x, y)` 处弹出操作系统原生窗口系统菜单（Windows `WM_SYSCOMMAND` 系统菜单 / Wayland `xdg_toplevel_show_window_menu`）。
+    pub fn show_window_menu(&mut self, x: i16, y: i16) {
+        let id = self.window_id;
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::ShowWindowMenu { id, x, y });
+        }
+    }
+
+    /// 隐藏当前窗口（常用于最小化/关闭至系统托盘后台常驻）。
+    pub fn hide_window(&mut self) {
+        let id = self.window_id;
+        self.hide_window_by_id(id);
+    }
+
+    /// 隐藏指定 [`crate::app::AppWindowId`] 窗口。
+    pub fn hide_window_by_id(&mut self, id: crate::app::AppWindowId) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::HideWindow(id));
+        }
+    }
+
+    /// 显示并置前聚焦当前窗口。
+    pub fn show_window(&mut self) {
+        let id = self.window_id;
+        self.show_window_by_id(id);
+    }
+
+    /// 显示并置前聚焦指定 [`crate::app::AppWindowId`] 窗口。
+    pub fn show_window_by_id(&mut self, id: crate::app::AppWindowId) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::ShowWindow(id));
+        }
+    }
+
+    /// 运行期创建或重建系统托盘图标与菜单。
+    pub fn set_tray(&mut self, options: crate::tray::TrayOptions) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::SetTray(options));
+        }
+    }
+
+    /// 运行期动态更新系统托盘悬停提示文案（Tooltip）。
+    pub fn set_tray_tooltip(&mut self, tooltip: impl Into<std::string::String>) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::UpdateTrayTooltip(tooltip.into()));
+        }
+    }
+
+    /// 运行期动态更新系统托盘图标位图。
+    pub fn set_tray_icon(&mut self, icon: crate::tray::TrayIcon) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::UpdateTrayIcon(icon));
+        }
+    }
+
+    /// 运行期动态替换系统托盘右键上下文菜单。
+    pub fn set_tray_menu(&mut self, items: impl Into<std::vec::Vec<crate::tray::TrayMenuItem>>) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::UpdateTrayMenu(items.into()));
+        }
+    }
+
+    /// 运行期移除系统托盘图标。
+    pub fn remove_tray(&mut self) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::RemoveTray);
+        }
+    }
+
+    /// 显式退出整个桌面应用（移除系统托盘并终止事件循环）。
+    pub fn quit_app(&mut self) {
+        if let Some(cmds) = &self.window_cmds {
+            cmds.push(crate::app::WindowCommand::QuitApp);
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn with_modifiers(mut self, modifiers: super::events::KeyModifiers) -> Self {
         self.modifiers = modifiers;

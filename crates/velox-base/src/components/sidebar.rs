@@ -11,6 +11,7 @@ pub struct SidebarItem<'a> {
     pub label: &'a str,
     pub icon: &'a str,
     pub icon_name: Option<IconName<'a>>,
+    pub icon_svg: Option<&'a str>,
     pub badge: Option<&'a str>,
 }
 
@@ -23,6 +24,7 @@ impl<'a> SidebarItem<'a> {
             label,
             icon,
             icon_name: None,
+            icon_svg: None,
             badge: None,
         }
     }
@@ -31,6 +33,13 @@ impl<'a> SidebarItem<'a> {
     #[inline(always)]
     pub const fn icon_name(mut self, name: IconName<'a>) -> Self {
         self.icon_name = Some(name);
+        self
+    }
+
+    /// 设置自定义 24×24 Lucide 风格矢量 SVG Path `d` 图标（优先级高于 `icon_name` 与纯文本 `icon`）。
+    #[inline(always)]
+    pub const fn icon_svg(mut self, path_d: &'a str) -> Self {
+        self.icon_svg = Some(path_d);
         self
     }
 
@@ -99,6 +108,8 @@ pub struct Sidebar<'a> {
     pub badge_fg: Color,
     pub collapse_btn_bg: Color,
     pub focus_ring: bool,
+    /// 是否绘制组件外围 1px 四周边框（默认 `true`；嵌入已有分隔线的应用壳层时可设为 `false` 避免边框重叠变粗）。
+    pub bordered: bool,
     pub rounded: u8,
     pub style: Style,
     pub style_ext: StyleExt,
@@ -135,6 +146,7 @@ impl<'a> Sidebar<'a> {
             badge_fg: Color::TRANSPARENT,
             collapse_btn_bg: Color::TRANSPARENT,
             focus_ring: false,
+            bordered: true,
             rounded: 0,
             style: Style::DEFAULT,
             style_ext: StyleExt::DEFAULT,
@@ -155,6 +167,13 @@ impl<'a> Sidebar<'a> {
     #[inline(always)]
     pub const fn collapsed(mut self, collapsed: bool) -> Self {
         self.collapsed = collapsed;
+        self
+    }
+
+    /// 设置是否绘制外围 1px 边框（嵌入带独立 1px 分隔线的应用壳层时建议关闭以消除双边框重叠）。
+    #[inline(always)]
+    pub const fn bordered(mut self, bordered: bool) -> Self {
+        self.bordered = bordered;
         self
     }
 
@@ -261,10 +280,11 @@ impl<'a> Widget<'a> for Sidebar<'a> {
             "M15 18l-6-6 6-6"
         };
 
+        let collapse_btn_size = if self.collapsed { 28 } else { 24 };
         let mut collapse_btn = div()
             .id(self.id ^ 0x5342_0001)
-            .w(24)
-            .h(24)
+            .w(collapse_btn_size)
+            .h(collapse_btn_size)
             .rounded(btn_rounded)
             .bg(collapse_btn_bg)
             .items_center()
@@ -293,8 +313,12 @@ impl<'a> Widget<'a> for Sidebar<'a> {
             .flex_row()
             .w(eff_w - 16)
             .h(32)
-            .items_center()
-            .justify_between();
+            .items_center();
+        header = if self.collapsed {
+            header.justify_center()
+        } else {
+            header.justify_between()
+        };
         if !self.collapsed {
             header = header.child(
                 cx,
@@ -314,7 +338,7 @@ impl<'a> Widget<'a> for Sidebar<'a> {
             .gap(6)
             .bg(bg)
             .child(cx, header);
-        if border_color != Color::TRANSPARENT {
+        if self.bordered && border_color != Color::TRANSPARENT {
             bar = bar.border(1, border_color);
         }
         bar = if eff_h <= 0 {
@@ -326,6 +350,9 @@ impl<'a> Widget<'a> for Sidebar<'a> {
         let on_sel = self.on_select;
         for (sec_idx, sec) in self.sections.iter().enumerate() {
             let mut sec_col = div().flex_col().w(eff_w - 16).gap(2);
+            if self.collapsed {
+                sec_col = sec_col.items_center();
+            }
             if !self.collapsed && !sec.title.is_empty() {
                 let mut title_box = div().px(8).py(2);
                 if sec_idx > 0 {
@@ -343,8 +370,15 @@ impl<'a> Widget<'a> for Sidebar<'a> {
                 } else {
                     muted_color
                 };
-                let mut left_group = div().flex_row().gap(8).items_center().overflow_hidden();
-                if let Some(svg_d) = item.icon_name.and_then(|n| n.svg_path()) {
+                let mut left_group = if self.collapsed {
+                    div().flex_row().items_center().justify_center()
+                } else {
+                    div().flex_row().gap(8).items_center().overflow_hidden()
+                };
+                if let Some(svg_d) = item
+                    .icon_svg
+                    .or_else(|| item.icon_name.and_then(|n| n.svg_path()))
+                {
                     left_group = left_group.child(
                         cx,
                         svg_icon(14, 14, svg_d).tint(icon_col).stroke_width(18),
@@ -366,8 +400,13 @@ impl<'a> Widget<'a> for Sidebar<'a> {
                     let mut row = div()
                         .id(crate::scoped_child_id(self.id, 0xC87A_CFC7, item.id))
                         .flex_row()
-                        .items_center()
-                        .justify_between()
+                        .items_center();
+                    row = if self.collapsed {
+                        row.justify_center()
+                    } else {
+                        row.justify_between()
+                    };
+                    row = row
                         .focusable()
                         .no_focus_border()
                         .child(cx, left_group);
@@ -392,19 +431,26 @@ impl<'a> Widget<'a> for Sidebar<'a> {
                 let mut row = div()
                     .id(crate::scoped_child_id(self.id, 0xC87A_CFC7, item.id))
                     .flex_row()
-                    .w(eff_w - 16)
+                    .w(if self.collapsed {
+                        collapse_btn_size
+                    } else {
+                        eff_w - 16
+                    })
                     .h(28)
-                    .px(8)
-                    .rounded(rounded)
+                    .px(if self.collapsed { 0 } else { 8 })
+                    .rounded(if self.collapsed { btn_rounded } else { rounded })
                     .bg(if is_active {
                         active_bg
                     } else {
                         Color::TRANSPARENT
                     })
-                    .items_center()
-                    .justify_between()
-                    .focusable()
-                    .child(cx, left_group);
+                    .items_center();
+                row = if self.collapsed {
+                    row.justify_center()
+                } else {
+                    row.justify_between()
+                };
+                row = row.focusable().child(cx, left_group);
                 if !self.focus_ring {
                     row = row.no_focus_border();
                 }

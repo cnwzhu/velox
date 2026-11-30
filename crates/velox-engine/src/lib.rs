@@ -42,6 +42,7 @@ pub mod svg;
 pub mod swash_shaper;
 pub mod text_rich;
 pub mod theme;
+pub mod tray;
 pub mod vector_canvas;
 
 pub use engine::{GestureConfig, VeloxEngine, MAX_DRAW_OPS, MAX_HIT_REGIONS};

@@ -300,8 +300,35 @@ fn test_gallery_overview_animation_settles_to_idle() {
         "ProgressBar bounds transition should animate across multiple frames (got {animated_frames})"
     );
     assert!(
-        frames_needed > 0 && frames_needed <= 40 && !engine.needs_redraw(),
-        "Gallery must return to 0% CPU idle sleep after 260ms spring animation settles (frames={frames_needed})"
+        frames_needed > 0 && frames_needed <= 55 && !engine.needs_redraw(),
+        "Gallery must return to 0% CPU idle sleep after spring animation settles (frames={frames_needed})"
+    );
+
+    // 验证切出后再切回 Overview 时同样具备弹簧入场动效，并最终平滑收敛至 0% CPU 休眠
+    let (btn_x, btn_y) = text_center(&engine, "Button & Toggle");
+    assert!(engine.dispatch_click(btn_x, btn_y));
+    settle_entrance(&mut engine);
+    assert_eq!(engine.view(root).unwrap().active_story, GalleryStory::Buttons);
+
+    let (ov_x, ov_y) = text_center(&engine, "Overview");
+    assert!(engine.dispatch_click(ov_x, ov_y));
+    assert_eq!(engine.view(root).unwrap().active_story, GalleryStory::Overview);
+    let _ = engine.step_frame_dt(16);
+    assert!(
+        engine.needs_redraw(),
+        "Returning to Overview must play spring slide-in + staggered entrance animation"
+    );
+    let mut ov_frames = 0usize;
+    for i in 0..60 {
+        let _ = engine.step_frame_dt(16);
+        if !engine.needs_redraw() {
+            ov_frames = i + 1;
+            break;
+        }
+    }
+    assert!(
+        ov_frames >= 2 && !engine.needs_redraw(),
+        "Overview entrance animation must animate across multiple frames and settle to idle (frames={ov_frames})"
     );
 }
 
@@ -2256,5 +2283,190 @@ fn test_gallery_sidebar_no_horizontal_scroll_bounded_vertical_scroll_and_per_sto
     assert_eq!(
         wd_after_switch_y, wd_y0,
         "Switching from scrolled Motion story to WindowDrop must start at top (expected {wd_y0}, got {wd_after_switch_y})"
+    );
+}
+
+#[test]
+fn test_gallery_collapsed_sidebar_icon_alignment_and_zero_double_borders() {
+    let (mut engine, root) = create_desktop_app(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+    {
+        let app = engine.view_mut(root).unwrap();
+        app.sidebar_collapsed = true;
+        app.active_story = GalleryStory::Overlays;
+    }
+    settle_entrance(&mut engine);
+
+    // 1. 验证收缩态下顶部折叠按钮 (200 ^ 0x5342_0001) 与所有左侧导航项按钮及图标宽度完全一致且严格共轴居中 (x = 26)
+    let collapse_id = 200u32 ^ 0x5342_0001;
+    let collapse_op = engine
+        .cached_draw_ops()
+        .iter()
+        .find(|op| op.id == Some(collapse_id))
+        .expect("expected collapsed sidebar toggle button");
+    let collapse_cx = collapse_op.bounds.x + collapse_op.bounds.w / 2;
+    assert_eq!(
+        collapse_cx, 26,
+        "Collapsed toggle button must be centered at x=26, got {collapse_cx} (bounds={:?})",
+        collapse_op.bounds
+    );
+    assert_eq!(collapse_op.bounds.w, 28);
+    assert_eq!(collapse_op.bounds.h, 28);
+
+    // 验证激活态导航按钮（Overlays）与顶部展开按钮宽度与左右边界完全一致
+    let active_row_op = engine
+        .cached_draw_ops()
+        .iter()
+        .find(|op| {
+            matches!(op.payload, DrawPayload::Quad { bg, .. } if bg.a() > 0)
+                && op.bounds.x > 0
+                && op.bounds.x < 52
+                && op.bounds.y > 100
+                && op.bounds.h == 28
+        })
+        .expect("expected active collapsed sidebar item button quad");
+    assert_eq!(
+        active_row_op.bounds.w, collapse_op.bounds.w,
+        "Collapsed sidebar item button width ({}) must match expand button width ({})",
+        active_row_op.bounds.w, collapse_op.bounds.w
+    );
+    assert_eq!(
+        active_row_op.bounds.x, collapse_op.bounds.x,
+        "Collapsed sidebar item button x ({}) must align with expand button x ({})",
+        active_row_op.bounds.x, collapse_op.bounds.x
+    );
+
+    let sidebar_icons: Vec<_> = engine
+        .cached_draw_ops()
+        .iter()
+        .filter(|op| {
+            matches!(op.payload, DrawPayload::Sprite(SpriteSource::Svg { .. }))
+                && op.bounds.x < 52
+                && op.bounds.y >= 36
+                && op.bounds.y < DEFAULT_DESKTOP_HEIGHT - 26
+        })
+        .collect();
+    assert!(
+        sidebar_icons.len() >= 18,
+        "expected collapse chevron + 17 story icons in collapsed sidebar, got {}",
+        sidebar_icons.len()
+    );
+    for icon in &sidebar_icons {
+        let icx = icon.bounds.x + icon.bounds.w / 2;
+        assert_eq!(
+            icx, collapse_cx,
+            "Collapsed sidebar icon at y={} must align strictly with toggle button center x={} (got x={}, bounds={:?})",
+            icon.bounds.y, collapse_cx, icx, icon.bounds
+        );
+    }
+
+    // 2. 验证应用壳层容器（Toolbar=100 / Sidebar=200 / SidebarPanel=250 / StatusBar=600）不绘制重叠的四周边框
+    for shell_id in [100u32, 200, 250, 600] {
+        let has_box_border = engine.cached_draw_ops().iter().any(|op| {
+            op.id == Some(shell_id)
+                && matches!(op.payload, DrawPayload::Quad { border_width, .. } if border_width > 0)
+        });
+        assert!(
+            !has_box_border,
+            "Gallery shell container id={shell_id} must use crisp 1px hairlines instead of overlapping 4-sided borders"
+        );
+    }
+}
+
+#[test]
+fn test_gallery_borderless_custom_titlebar_and_history_navigation() {
+    use desktop_app::{
+        create_desktop_app, GalleryStory, DEFAULT_DESKTOP_HEIGHT, DEFAULT_DESKTOP_WIDTH,
+    };
+
+    // 1. 验证 WindowOptions 无边框 CSD 构建器配置正确
+    let opts = WindowOptions::new("Velox Gallery")
+        .size(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT)
+        .borderless()
+        .titlebar_height(36);
+    assert!(!opts.decorations, "borderless() must disable OS titlebar decorations");
+    assert_eq!(opts.titlebar_height, 36);
+
+    // 2. 验证自定义标题栏高度、右上角原生三态窗口控制按钮（107/108/109）贴边对齐
+    let (mut engine, root) = create_desktop_app(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+    let _ = engine.step_frame_dt(16);
+
+    let bar_op = engine
+        .cached_draw_ops()
+        .iter()
+        .find(|op| op.id == Some(100))
+        .expect("custom titlebar root id=100");
+    let bar = bar_op.bounds;
+    assert_eq!(bar.y, 0);
+    assert_eq!(bar.h, 36);
+    assert!(
+        matches!(bar_op.payload, DrawPayload::Quad { bg, .. } if bg == engine.theme().sidebar),
+        "custom titlebar background must match gallery theme.sidebar"
+    );
+
+    // 2b. 验证标题栏所有交互按钮均命中 has_interactive_hit（左键走组件自身行为、右键不弹系统菜单），
+    //     仅中间空白区返回 false（支持拖拽、双击最大化与 Windows 右键系统菜单）
+    for btn_id in [101u32, 102, 103, 104, 106, 107, 108, 109, 112, 118, 119] {
+        let (bx, by) = hit_center(&engine, btn_id);
+        assert!(
+            engine.has_interactive_hit(bx, by),
+            "titlebar interactive widget id={btn_id} at ({bx},{by}) must register interactive hit"
+        );
+    }
+    assert!(
+        !engine.has_interactive_hit(DEFAULT_DESKTOP_WIDTH / 2, 18),
+        "empty titlebar center area must not have an interactive hit so drag/maximize/system-menu work"
+    );
+
+    let min_btn = engine
+        .cached_draw_ops()
+        .iter()
+        .find(|op| op.id == Some(107))
+        .expect("minimize caption button id=107")
+        .bounds;
+    let max_btn = engine
+        .cached_draw_ops()
+        .iter()
+        .find(|op| op.id == Some(108))
+        .expect("maximize caption button id=108")
+        .bounds;
+    let close_btn = engine
+        .cached_draw_ops()
+        .iter()
+        .find(|op| op.id == Some(109))
+        .expect("close caption button id=109")
+        .bounds;
+    assert!(min_btn.x < max_btn.x && max_btn.x < close_btn.x);
+    assert_eq!(
+        close_btn.x + close_btn.w,
+        DEFAULT_DESKTOP_WIDTH,
+        "close button must sit flush against top-right window edge"
+    );
+    assert_eq!(min_btn.y, 0);
+    assert_eq!(close_btn.w, 46);
+    assert_eq!(close_btn.h, 35);
+
+    // 3. 验证标题栏浏览历史后退/前进按钮（118 / 119）联动故事页导航
+    assert_eq!(engine.view(root).unwrap().active_story, GalleryStory::Overview);
+    let (btn_x, btn_y) = text_center(&engine, "Button & Toggle");
+    assert!(engine.dispatch_click(btn_x, btn_y));
+    let _ = engine.step_frame_dt(16);
+    assert_eq!(engine.view(root).unwrap().active_story, GalleryStory::Buttons);
+
+    let (back_x, back_y) = hit_center(&engine, 118);
+    assert!(engine.dispatch_click(back_x, back_y));
+    let _ = engine.step_frame_dt(16);
+    assert_eq!(
+        engine.view(root).unwrap().active_story,
+        GalleryStory::Overview,
+        "titlebar Back button (118) must navigate to previous story"
+    );
+
+    let (fwd_x, fwd_y) = hit_center(&engine, 119);
+    assert!(engine.dispatch_click(fwd_x, fwd_y));
+    let _ = engine.step_frame_dt(16);
+    assert_eq!(
+        engine.view(root).unwrap().active_story,
+        GalleryStory::Buttons,
+        "titlebar Forward button (119) must navigate forward in history"
     );
 }

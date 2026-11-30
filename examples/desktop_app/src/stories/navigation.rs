@@ -1,6 +1,6 @@
-//! `Tabs & Accordion` 故事页：完全基于 `velox-component` 的 `Tabs`（Segmented / Underline / Pill）+ `Accordion` + `Stepper` + `Pagination`。
+//! `Tabs & Accordion` 故事页：`Tabs`（Segmented / Underline / Pill）+ `Accordion` + `Stepper` + `Pagination`。
 
-use super::{state_pill, story_header, story_section};
+use super::{state_pill, story_header, story_section, story_subpanel};
 use crate::GalleryApp;
 use velox_kit::component::{
     Accordion, AccordionItem, Pagination, StepItem, StepStatus, Stepper, Tabs,
@@ -60,32 +60,26 @@ impl GalleryApp {
             this.event_count = this.event_count.saturating_add(1);
         });
 
+        // 双栏均分展示 3 种 Tab 形态，消除右侧大片空白
         let tabs_section = story_section(
             cx,
             theme,
-            "Tabs (velox-component Segmented • Underline • Pill)",
+            "Tabs (Segmented • Underline • Pill)",
             "Elevated segmented surface, native shared-element spring underline & pill tabs",
         )
         .child(
             cx,
             div()
-                .flex_col()
+                .flex_row()
                 .w_full()
-                .gap(14)
+                .gap(16)
+                .items_stretch()
                 .child(
                     cx,
-                    div()
-                        .flex_col()
-                        .gap(6)
+                    story_subpanel(cx, theme, "Segmented & Block / Pill")
                         .child(
                             cx,
-                            text("Segmented")
-                                .size(11)
-                                .color(theme.muted_foreground),
-                        )
-                        .child(
-                            cx,
-                            div().w(440).child(
+                            div().w(420).child(
                                 cx,
                                 Tabs::new(
                                     1501,
@@ -95,43 +89,6 @@ impl GalleryApp {
                                 .segmented()
                                 .on_select(on_tab_seg),
                             ),
-                        ),
-                )
-                .child(
-                    cx,
-                    div()
-                        .flex_col()
-                        .gap(6)
-                        .child(
-                            cx,
-                            text("Underline (Native Spring Follower)")
-                                .size(11)
-                                .color(theme.muted_foreground),
-                        )
-                        .child(
-                            cx,
-                            div().w(420).child(
-                                cx,
-                                Tabs::new(
-                                    1502,
-                                    &["Overview", "Performance", "Diagnostics"],
-                                    self.tabs_underline_idx,
-                                )
-                                .underline()
-                                .on_select(on_tab_ul),
-                            ),
-                        ),
-                )
-                .child(
-                    cx,
-                    div()
-                        .flex_col()
-                        .gap(4)
-                        .child(
-                            cx,
-                            text("Block / Pill")
-                                .size(11)
-                                .color(theme.muted_foreground),
                         )
                         .child(
                             cx,
@@ -145,6 +102,29 @@ impl GalleryApp {
                                 .pill()
                                 .on_select(on_tab_pill),
                             ),
+                        ),
+                )
+                .child(
+                    cx,
+                    story_subpanel(cx, theme, "Underline (Native Spring Follower)")
+                        .child(
+                            cx,
+                            div().w(420).child(
+                                cx,
+                                Tabs::new(
+                                    1502,
+                                    &["Overview", "Performance", "Diagnostics"],
+                                    self.tabs_underline_idx,
+                                )
+                                .underline()
+                                .on_select(on_tab_ul),
+                            ),
+                        )
+                        .child(
+                            cx,
+                            text("Active tab underline tracks geometry changes smoothly with a 180ms spring follower.")
+                                .size(11)
+                                .color(theme.muted_foreground),
                         ),
                 ),
         );

@@ -1118,7 +1118,7 @@ mod std_pipeline {
         }
     }
 
-    fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    pub(crate) fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         if bytes.len() < 33 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
             return None;
         }
@@ -1264,6 +1264,8 @@ mod std_pipeline {
         Some((width, height, rgba))
     }
 }
+
+pub(crate) use std_pipeline::decode_png;
 
 pub use std_pipeline::{
     async_decode_worker_count, clear_global_image_cache, decode_image_bytes, detect_image_format,

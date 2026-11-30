@@ -40,11 +40,11 @@ impl GalleryApp {
             on_toggle_grp_inner((idx, on), acx);
         });
 
-        // 1. velox-component 全套 8 档语义变体（自带 std 无闪烁平滑配色微动效）与 unstyled 模式展示
+        // 1. 全套 8 档语义变体（自带无闪烁平滑配色微动效）与 unstyled 模式对比展示
         let gpui_showcase_section = story_section(
             cx,
             theme,
-            "velox-component Semantic Variants (8 Variants + Zero-Flicker Hover Motion)",
+            "Semantic Variants (8 Variants + Zero-Flicker Hover Motion)",
             "Primary / Secondary / Outline / Ghost / Success / Warning / Danger / Info with automatic theme tokens",
         )
         .child(
@@ -53,7 +53,7 @@ impl GalleryApp {
                 .flex_row()
                 .w_full()
                 .gap(16)
-                .items_center()
+                .items_stretch()
                 .child(
                     cx,
                     div()
@@ -66,7 +66,7 @@ impl GalleryApp {
                         .border(1, theme.border)
                         .child(
                             cx,
-                            text("velox_component::Button (8 Shadcn Semantic Variants)")
+                            text("Button (8 Shadcn Semantic Variants)")
                                 .size(11)
                                 .color(theme.muted_foreground),
                         )
@@ -142,7 +142,7 @@ impl GalleryApp {
         let sizes_states_section = story_section(
             cx,
             theme,
-            "Standard Sizes & Interactive States (velox-component)",
+            "Standard Sizes & Interactive States",
             "Small / Medium / Large • Selected • Loading (SDF spinner) • Disabled • Custom Pill",
         )
         .child(
@@ -203,7 +203,7 @@ impl GalleryApp {
         let toggle_section = story_section(
             cx,
             theme,
-            "Toggle & ToggleGroup (velox-component)",
+            "Toggle & ToggleGroup",
             "Themed toggle buttons & multi-select formatting toolbar group",
         )
         .child(

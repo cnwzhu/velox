@@ -187,7 +187,11 @@ fn fs_slug(in: VsOut) -> @location(0) vec4<f32> {
     let em_min = inst.em_bounds.xy;
     let em_max = inst.em_bounds.zw;
     let em_span = max(em_max - em_min, vec2<f32>(1e-5, 1e-5));
-    let norm = clamp((em - em_min) / em_span, vec2<f32>(0.0, 0.0), vec2<f32>(0.99999, 0.99999));
+    let em_center = 0.5 * (em_min + em_max);
+    // 与 CPU 端 SlugCurve 严格一致的单字形 BBox 中心归一化空间 [-0.5, +0.5]
+    let q_pos = (em - em_center) / em_span;
+    let pixels_per_q = pixels_per_em * em_span;
+    let norm = clamp(q_pos + vec2<f32>(0.5, 0.5), vec2<f32>(0.0, 0.0), vec2<f32>(0.99999, 0.99999));
 
     let num_h = max(inst.band_info.y, 1u);
     let num_v = max(inst.band_info.w, 1u);
@@ -201,15 +205,15 @@ fn fs_slug(in: VsOut) -> @location(0) vec4<f32> {
     let h_end = h_band.start + h_band.count;
     for (var i = h_band.start; i < h_end; i = i + 1u) {
         let c = curves[band_indices[i]].p012_pad;
-        let p1 = unpack2x16float(c.x) - em;
-        let p2 = unpack2x16float(c.y) - em;
-        let p3 = unpack2x16float(c.z) - em;
-        if (max(max(p1.x, p2.x), p3.x) * pixels_per_em.x < -0.5) {
+        let p1 = unpack2x16float(c.x) - q_pos;
+        let p2 = unpack2x16float(c.y) - q_pos;
+        let p3 = unpack2x16float(c.z) - q_pos;
+        if (max(max(p1.x, p2.x), p3.x) * pixels_per_q.x < -0.5) {
             break;
         }
         let code = calc_root_code(p1.y, p2.y, p3.y);
         if (code != 0u) {
-            let r = solve_horiz_poly(p1, p2, p3) * pixels_per_em.x;
+            let r = solve_horiz_poly(p1, p2, p3) * pixels_per_q.x;
             if ((code & 1u) != 0u) {
                 xcov = xcov + clamp(r.x + 0.5, 0.0, 1.0);
                 xwgt = max(xwgt, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));
@@ -228,15 +232,15 @@ fn fs_slug(in: VsOut) -> @location(0) vec4<f32> {
     let v_end = v_band.start + v_band.count;
     for (var i = v_band.start; i < v_end; i = i + 1u) {
         let c = curves[band_indices[i]].p012_pad;
-        let p1 = unpack2x16float(c.x) - em;
-        let p2 = unpack2x16float(c.y) - em;
-        let p3 = unpack2x16float(c.z) - em;
-        if (max(max(p1.y, p2.y), p3.y) * pixels_per_em.y < -0.5) {
+        let p1 = unpack2x16float(c.x) - q_pos;
+        let p2 = unpack2x16float(c.y) - q_pos;
+        let p3 = unpack2x16float(c.z) - q_pos;
+        if (max(max(p1.y, p2.y), p3.y) * pixels_per_q.y < -0.5) {
             break;
         }
         let code = calc_root_code(p1.x, p2.x, p3.x);
         if (code != 0u) {
-            let r = solve_vert_poly(p1, p2, p3) * pixels_per_em.y;
+            let r = solve_vert_poly(p1, p2, p3) * pixels_per_q.y;
             if ((code & 1u) != 0u) {
                 ycov = ycov - clamp(r.x + 0.5, 0.0, 1.0);
                 ywgt = max(ywgt, clamp(1.0 - abs(r.x) * 2.0, 0.0, 1.0));

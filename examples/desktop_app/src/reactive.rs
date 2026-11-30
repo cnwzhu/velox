@@ -94,24 +94,31 @@ impl View for StatusBarView {
 
         div()
             .id(600)
-            .flex_row()
+            .flex_col()
             .w_full()
             .h(26)
-            .px(12)
             .bg(theme.card)
-            .border(1, theme.border)
-            .items_center()
-            .justify_between()
-            .child(cx, text(left_item.label).size(11).color(theme.muted_foreground))
-            .child(cx, text(center_item.label).size(11).color(theme.foreground))
-            .child(cx, text(right_item.label).size(11).color(theme.muted_foreground))
+            .child(cx, div().w_full().h(1).bg(theme.border))
+            .child(
+                cx,
+                div()
+                    .flex_row()
+                    .w_full()
+                    .h(25)
+                    .px(12)
+                    .items_center()
+                    .justify_between()
+                    .child(cx, text(left_item.label).size(11).color(theme.muted_foreground))
+                    .child(cx, text(center_item.label).size(11).color(theme.foreground))
+                    .child(cx, text(right_item.label).size(11).color(theme.muted_foreground)),
+            )
             .into_element(cx)
     }
 }
 
 /// `Overview` 故事页独立实时交互体验台子视图（固定高度边界 `210px`）：
 /// - 使用 `Slider::bind` / `Switch::bind` / `Checkbox::bind` 零堆双向绑定；
-/// - 使用 `batch` 原子更新 `cpu_load_pct` 与 `event_count`；
+/// - 使用 `batch` 原子更新 `cpu_load_pct` 与 `event_count`，`ProgressBar` / `Switch` 与卡片配色全走 L1 Pass-4-Only 零重排动画；
 /// - 交互时根视图 `GalleryApp`、顶栏、侧边栏均 0 次重跑 `render()`，原地局部重排！
 pub struct OverviewPlaygroundView {
     pub signals: GallerySignals,
@@ -170,9 +177,10 @@ impl View for OverviewPlaygroundView {
                     .h_full()
                     .p(16)
                     .gap(12)
-                    .rounded(8)
+                    .rounded(10)
                     .bg(theme.card)
                     .border(1, theme.border)
+                    .animate_color(Duration::from_millis(180))
                     .items_center()
                     .child(
                         cx,
@@ -226,9 +234,10 @@ impl View for OverviewPlaygroundView {
                     .h_full()
                     .p(16)
                     .gap(12)
-                    .rounded(8)
+                    .rounded(10)
                     .bg(theme.card)
                     .border(1, theme.border)
+                    .animate_color(Duration::from_millis(180))
                     .child(
                         cx,
                         div()

@@ -1,7 +1,7 @@
 //! `Alerts & Badges` 故事页：全面使用 `velox-component` 展示 `Alert`、`Badge`、`Tag`、`Tooltip`、`Popover`、
-//! `Kbd`、`Avatar`，并新增 `Rating`、`Skeleton`、`Spinner` 与 `Bubble` 对话气泡组件！
+//! `Kbd`、`Avatar`、`Rating`、`Skeleton`、`Spinner` 与 `Bubble` 对话气泡组件。
 
-use super::{state_pill, story_header, story_section};
+use super::{state_pill, story_header, story_section, story_subpanel};
 use crate::GalleryApp;
 use velox_kit::component::{
     Alert, AlertVariant, Avatar, AvatarStatus, Badge, Bubble, BubbleAlign, Button, Kbd, Popover,
@@ -43,44 +43,87 @@ impl GalleryApp {
             this.event_count = this.event_count.saturating_add(1);
         });
 
+        // 1. 满宽 2×2 语义提示横幅矩阵（消除右侧空白）
         let alerts_section = story_section(
             cx,
             theme,
-            "Alerts (velox-component: Info • Success • Warning • Error)",
+            "Alerts (Info • Success • Warning • Error)",
             "Native 24x24 Lucide vector icons with themed semantic borders & surface tints",
         )
         .child(
             cx,
             div()
                 .id(1700)
-                .flex_row()
-                .flex_wrap()
+                .flex_col()
+                .w_full()
                 .gap(10)
                 .auto_animate_with(Duration::from_millis(220))
-                .stagger(Duration::from_millis(45))
+                .stagger(Duration::from_millis(40))
                 .child(
                     cx,
-                    Alert::new(1701, "System Ready", "wgpu 2D SDF pipeline active at 1.5x HiDPI.")
-                        .variant(AlertVariant::Info)
-                        .width(360),
+                    div()
+                        .flex_row()
+                        .w_full()
+                        .gap(12)
+                        .child(
+                            cx,
+                            div().flex_grow(1).child(
+                                cx,
+                                Alert::new(
+                                    1701,
+                                    "System Ready",
+                                    "wgpu 2D SDF pipeline active at 1.5x HiDPI.",
+                                )
+                                .variant(AlertVariant::Info)
+                                .width(464),
+                            ),
+                        )
+                        .child(
+                            cx,
+                            div().flex_grow(1).child(
+                                cx,
+                                Alert::new(
+                                    1702,
+                                    "Build Succeeded",
+                                    "All workspace tests passed with 0 warnings.",
+                                )
+                                .variant(AlertVariant::Success)
+                                .width(464),
+                            ),
+                        ),
                 )
                 .child(
                     cx,
-                    Alert::new(1702, "Build Succeeded", "All workspace tests passed with 0 warnings.")
-                        .variant(AlertVariant::Success)
-                        .width(360),
-                )
-                .child(
-                    cx,
-                    Alert::new(1703, "High Frame Budget", "Spring animation running; will settle to 0% CPU.")
-                        .variant(AlertVariant::Warning)
-                        .width(360),
-                )
-                .child(
-                    cx,
-                    Alert::new(1704, "Validation Error", "Target port is currently occupied by another process.")
-                        .variant(AlertVariant::Error)
-                        .width(360),
+                    div()
+                        .flex_row()
+                        .w_full()
+                        .gap(12)
+                        .child(
+                            cx,
+                            div().flex_grow(1).child(
+                                cx,
+                                Alert::new(
+                                    1703,
+                                    "High Frame Budget",
+                                    "Spring animation running; will settle to 0% CPU.",
+                                )
+                                .variant(AlertVariant::Warning)
+                                .width(464),
+                            ),
+                        )
+                        .child(
+                            cx,
+                            div().flex_grow(1).child(
+                                cx,
+                                Alert::new(
+                                    1704,
+                                    "Validation Error",
+                                    "Target port is currently occupied by another process.",
+                                )
+                                .variant(AlertVariant::Error)
+                                .width(464),
+                            ),
+                        ),
                 ),
         );
 
@@ -121,11 +164,12 @@ impl GalleryApp {
             );
         }
 
-        let badges_section = story_section(
+        // 2. 并排双栏卡片：左 = Badges & Closable Tags，右 = Kbd / Avatars / Tooltip & Popover（避免底部浮层遮挡状态栏）
+        let badges_card = story_section(
             cx,
             theme,
-            "Badges, Closable Tags, Kbd & Avatars (velox-component)",
-            "Full 8-variant badges, closable vector tags, keyboard shortcuts & status avatars",
+            "Badges & Closable Tags",
+            "7 semantic badges + dismissible vector tags",
         )
         .child(
             cx,
@@ -142,13 +186,20 @@ impl GalleryApp {
                 .child(cx, Badge::new("Danger").danger())
                 .child(cx, Badge::new("Info").info()),
         )
-        .child(cx, tags_row)
+        .child(cx, tags_row);
+
+        let kbd_popups_card = story_section(
+            cx,
+            theme,
+            "Kbd, Avatars & Popups",
+            "Shortcuts, presence rings, Tooltip & Popover",
+        )
         .child(
             cx,
             div()
                 .flex_row()
                 .flex_wrap()
-                .gap(16)
+                .gap(12)
                 .items_center()
                 .child(cx, Kbd::new(1730, "Ctrl+K"))
                 .child(cx, Kbd::new(1731, "Shift+Tab"))
@@ -158,86 +209,12 @@ impl GalleryApp {
                 .child(cx, Avatar::new(1734, "GP").status(AvatarStatus::Busy))
                 .child(cx, Avatar::new(1735, "UI").status(AvatarStatus::Away))
                 .child(cx, Avatar::new(1736, "OS").status(AvatarStatus::Offline)),
-        );
-
-        let rich_feedback_section = story_section(
-            cx,
-            theme,
-            "Rating, Skeleton, Spinner & Chat Bubbles (velox-component)",
-            "Interactive star Rating, loading Skeleton & Spinner, and conversational Bubble widgets",
         )
         .child(
             cx,
             div()
                 .flex_row()
-                .w_full()
-                .gap(20)
-                .items_start()
-                .child(
-                    cx,
-                    div()
-                        .flex_col()
-                        .gap(10)
-                        .child(
-                            cx,
-                            div()
-                                .flex_row()
-                                .gap(10)
-                                .items_center()
-                                .child(
-                                    cx,
-                                    Rating::new(1750, self.feedback_rating)
-                                        .max(5)
-                                        .on_change(on_rating),
-                                )
-                                .child(
-                                    cx,
-                                    state_pill(cx, theme, fmt!(cx, "{} / 5 Stars", self.feedback_rating)),
-                                ),
-                        )
-                        .child(
-                            cx,
-                            div()
-                                .flex_row()
-                                .gap(12)
-                                .items_center()
-                                .child(cx, Skeleton::circle(1751, 34))
-                                .child(cx, Skeleton::text_lines(1752, 160, 2))
-                                .child(cx, Spinner::new(1753, 24, 45).thickness(3)),
-                        ),
-                )
-                .child(
-                    cx,
-                    div()
-                        .flex_col()
-                        .flex_grow(1)
-                        .gap(8)
-                        .child(
-                            cx,
-                            Bubble::new(1755, "Velox Component ships 75+ themed widgets with spring motion!")
-                                .align(BubbleAlign::Start)
-                                .max_width(340),
-                        )
-                        .child(
-                            cx,
-                            Bubble::new(1756, "Awesome — zero-heap frame layout + GPU SDF parity.")
-                                .align(BubbleAlign::End)
-                                .max_width(340),
-                        ),
-                ),
-        );
-
-        let popups_section = story_section(
-            cx,
-            theme,
-            "Tooltip & Animated Popover (velox-component)",
-            "Click triggers to preview floating Tooltip and EaseOutBack animated Popover",
-        )
-        .child(
-            cx,
-            div()
-                .flex_row()
-                .gap(20)
+                .gap(14)
                 .items_start()
                 .child(
                     cx,
@@ -279,13 +256,97 @@ impl GalleryApp {
                             div()
                                 .flex_col()
                                 .gap(4)
-                                .child(cx, text("Animated Popover").size(13).color(theme.foreground))
+                                .child(
+                                    cx,
+                                    text("Animated Popover").size(13).color(theme.foreground),
+                                )
                                 .child(
                                     cx,
                                     text("Press Escape to dismiss this themed popover card.")
                                         .size(11)
                                         .color(theme.muted_foreground),
                                 ),
+                        ),
+                ),
+        );
+
+        let middle_row = div()
+            .flex_row()
+            .w_full()
+            .gap(16)
+            .items_start()
+            .child(cx, div().flex_grow(1).child(cx, badges_card))
+            .child(cx, div().flex_grow(1).child(cx, kbd_popups_card));
+
+        // 3. 均分双子面板：左 = Rating / Skeleton / Spinner，右 = Chat Bubbles
+        let rich_feedback_section = story_section(
+            cx,
+            theme,
+            "Rating, Loading States & Chat Bubbles",
+            "Interactive star Rating, Skeleton placeholder, SDF Spinner & conversational Bubbles",
+        )
+        .child(
+            cx,
+            div()
+                .flex_row()
+                .w_full()
+                .gap(16)
+                .items_stretch()
+                .child(
+                    cx,
+                    story_subpanel(cx, theme, "Rating & Loading Indicators")
+                        .child(
+                            cx,
+                            div()
+                                .flex_row()
+                                .gap(10)
+                                .items_center()
+                                .child(
+                                    cx,
+                                    Rating::new(1750, self.feedback_rating)
+                                        .max(5)
+                                        .on_change(on_rating),
+                                )
+                                .child(
+                                    cx,
+                                    state_pill(
+                                        cx,
+                                        theme,
+                                        fmt!(cx, "{} / 5 Stars", self.feedback_rating),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            cx,
+                            div()
+                                .flex_row()
+                                .gap(14)
+                                .items_center()
+                                .child(cx, Skeleton::circle(1751, 34))
+                                .child(cx, Skeleton::text_lines(1752, 180, 2))
+                                .child(cx, Spinner::new(1753, 24, 45).thickness(3)),
+                        ),
+                )
+                .child(
+                    cx,
+                    story_subpanel(cx, theme, "Conversational Bubbles")
+                        .child(
+                            cx,
+                            Bubble::new(
+                                1755,
+                                "Velox Component ships 75+ themed widgets with spring motion!",
+                            )
+                            .align(BubbleAlign::Start)
+                            .max_width(360),
+                        )
+                        .child(
+                            cx,
+                            Bubble::new(
+                                1756,
+                                "Awesome — zero-heap frame layout + GPU SDF parity.",
+                            )
+                            .align(BubbleAlign::End)
+                            .max_width(360),
                         ),
                 ),
         );
@@ -305,8 +366,7 @@ impl GalleryApp {
                 ),
             )
             .child(cx, alerts_section)
-            .child(cx, badges_section)
+            .child(cx, middle_row)
             .child(cx, rich_feedback_section)
-            .child(cx, popups_section)
     }
 }

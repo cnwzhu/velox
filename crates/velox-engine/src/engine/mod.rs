@@ -541,21 +541,47 @@ impl VeloxEngine {
         self.pool.render_count(handle.pod_id())
     }
 
-    /// 设置物理像素 HiDPI 缩放倍率（默认 `1`，桌面端可设为 `2` 实现 2x Retina 矢量光栅化）。
     /// 设置 HiDPI 整数缩放倍率（如 `1` / `2` / `3`，同步更新精确浮点 `scale_factor`）。
-    #[inline(always)]
+    ///
+    /// 缩放倍率发生变化时，与 [`Self::set_scale_factor`] 共用全帧失效逻辑，确保 Web / 移动端 / 桌面端
+    /// 静止画面在倍增分辨率后立即重绘整个视口，避免新扩展区域残留空白。
+    #[inline]
     pub fn set_dpi_scale(&mut self, scale: i16) {
         let s = scale.max(1);
+        let sf = s as f32;
+        let changed = self.dpi_scale != s || (sf - self.scale_factor).abs() >= 0.001;
         self.dpi_scale = s;
-        self.scale_factor = s as f32;
+        self.scale_factor = sf;
+        if changed {
+            self.invalidate_after_scale_change();
+        }
     }
 
     /// 设置精确分数 DPI 缩放因子（如 `1.25` / `1.5` / `1.75` / `2.0`，支持 Pixel Snapping）。
-    #[inline(always)]
+    ///
+    /// 跨显示器拖拽导致缩放倍率发生变化时，强制下一帧按新 DPI 执行整屏全量重绘并重算布局，
+    /// 同时保留进行中的逻辑坐标过渡动画使其在新倍率下平滑延续，避免旧 DPI 脏区串帧或动画突然跳变。
+    #[inline]
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
         let sf = scale_factor.clamp(0.5, 4.0);
+        let next_dpi = ((sf + 0.5) as i16).max(1);
+        let changed = (sf - self.scale_factor).abs() >= 0.001 || next_dpi != self.dpi_scale;
         self.scale_factor = sf;
-        self.dpi_scale = ((sf + 0.5) as i16).max(1);
+        self.dpi_scale = next_dpi;
+        if changed {
+            self.invalidate_after_scale_change();
+        }
+    }
+
+    /// DPI / 缩放倍率变更后的统一重绘失效逻辑（供 `set_dpi_scale` 与 `set_scale_factor` 共用）。
+    ///
+    /// 仅标记全帧重绘与布局/视图脏标，不调用 `motion.finish_all()`，确保跨屏拖拽期间
+    /// 正在进行的过渡动画继续平滑演进，而不会瞬间跳到终点。
+    #[inline]
+    fn invalidate_after_scale_change(&mut self) {
+        self.first_frame = true;
+        self.invalidate_layout_cache();
+        self.pool.mark_all_dirty();
     }
 
     /// 获取当前整数 HiDPI 缩放倍率（兼容旧接口）。

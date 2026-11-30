@@ -15,34 +15,35 @@ impl GalleryApp {
             div()
                 .id(id)
                 .flex_col()
-                .w(108)
-                .h(52)
-                .p(8)
-                .rounded(6)
+                .flex_grow(1)
+                .h(56)
+                .p(10)
+                .rounded(8)
                 .bg(bg)
                 .border(1, theme.border)
                 .animate_color(Duration::from_millis(220))
                 .justify_between()
-                .child(cx, text(name).size(11).color(fg))
+                .child(cx, text(name).size(11).color(fg).nowrap())
                 .child(
                     cx,
                     text(fmt!(cx, "#{:02X}{:02X}{:02X}", bg.r(), bg.g(), bg.b()))
                         .size(10)
-                        .color(fg),
+                        .color(fg)
+                        .nowrap(),
                 )
         };
 
         let palette_section = story_section(
             cx,
             theme,
-            "Semantic Theme Palette (velox-component Shadcn Zinc + Blue)",
+            "Semantic Theme Palette (Shadcn Zinc + Blue)",
             "Automatic Dark / Light semantic tokens with 220ms smooth color transitions",
         )
         .child(
             cx,
             div()
                 .flex_row()
-                .flex_wrap()
+                .w_full()
                 .gap(8)
                 .child(cx, swatch(320, "background", theme.background, theme.foreground))
                 .child(cx, swatch(321, "card", theme.card, theme.foreground))
@@ -251,10 +252,11 @@ impl GalleryApp {
                 .color(theme.muted_foreground),
         );
 
-        let mut root = div()
-            .flex_col()
-            .w_full()
-            .gap(16)
+        let mut root = div().flex_col().w_full().gap(16);
+        if self.story_history.len() > 1 {
+            root = root.stagger(Duration::from_millis(45));
+        }
+        root = root
             .child(
                 cx,
                 story_header(
@@ -269,6 +271,7 @@ impl GalleryApp {
         if let Some(async_handle) = self.async_task_view {
             root = root.child(cx, async_handle);
         }
-        root.child(cx, palette_section).child(cx, arch_section)
+        root.child(cx, palette_section.id(318))
+            .child(cx, arch_section.id(319))
     }
 }

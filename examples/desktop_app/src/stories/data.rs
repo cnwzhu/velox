@@ -48,10 +48,10 @@ const SAMPLE_PATCH: &str = "\
  }";
 
 const PKG_COLS: &[TableColumn<'static>] = &[
-    TableColumn::new("Crate", 150),
-    TableColumn::new("Layer", 130),
-    TableColumn::new("Mode", 110),
-    TableColumn::new("Role", 330),
+    TableColumn::new("Crate", 180),
+    TableColumn::new("Layer", 150),
+    TableColumn::new("Mode", 130),
+    TableColumn::new("Role", 480),
 ];
 
 const PKG_ROWS_ASC: &[&[&str]] = &[
@@ -120,7 +120,7 @@ impl GalleryApp {
         let table_section = story_section(
             cx,
             theme,
-            "DataTable (velox-component: Sortable Headers & Row Hover)",
+            "DataTable (Sortable Headers & Row Hover)",
             "Click any column header to toggle sort direction, or click rows to select",
         )
         .child(
@@ -171,16 +171,16 @@ impl GalleryApp {
             .flex_row()
             .w_full()
             .gap(16)
-            .items_start()
+            .items_stretch()
             .child(
                 cx,
                 div().flex_grow(1).child(
                     cx,
-                    story_section(cx, theme, "List (velox-component)", "Two-line items with trailing metrics")
+                    story_section(cx, theme, "List", "Two-line items with trailing metrics")
                         .child(
                             cx,
                             List::new(1810, LIST_ITEMS)
-                                .width(380)
+                                .width(452)
                                 .selected(Some(self.list_selected))
                                 .on_select(on_list_sel),
                         ),
@@ -190,7 +190,7 @@ impl GalleryApp {
                 cx,
                 div().flex_grow(1).child(
                     cx,
-                    story_section(cx, theme, "Tree (velox-component)", "Click vector chevrons to expand/collapse")
+                    story_section(cx, theme, "Tree", "Click vector chevrons to expand/collapse")
                         .child(
                             cx,
                             Tree::new(1820, tree_slice)

@@ -26,7 +26,7 @@ description: >-
 
 # Velox Kit (`velox-kit` v0.5)
 
-应用程序只需依赖唯一入口 Crate：`velox-kit = "0.5"`。常用类型与构建器通过 `use velox_kit::prelude::*;` 一次性导入，同时各分层命名空间也可按需显式访问：
+应用程序只需依赖唯一入口 Crate：`velox-kit = "0.5.2"`。常用类型与构建器通过 `use velox_kit::prelude::*;` 一次性导入，同时各分层命名空间也可按需显式访问：
 
 - `velox_kit::core`（`velox-engine`）：帧级零堆 UI 引擎内核（`ScratchArena`、`PodPool`、`Signal<T>`、24B `Style` / `Styled`、四步一维弹性布局求解器、动效 2.0 `MotionCache`、`DamageTracker`、Paint 特效管线、`RichText`、`VectorCanvas`、`i18n`、`a11y`），默认开启 `gpu`（自研 `wgpu` 2D SDF 窗口级持久局刷 + 混合 Slug 2.0 曲线字形渲染器，可选 `swash` / `gpu-interop` / `custom-shader`）
 - `velox_kit::app`（由 `velox_kit::*` 与 `prelude` 重导出）：极简桌面启动层（`application()`、`init(cx)`、`open_window(...)`、`WindowOptions`、`Application::build_headless`）
@@ -66,8 +66,10 @@ description: >-
 | 行为与视觉表现边界          | `velox-base` vs `velox-component` vs 应用层样式定制             |
 | 主题与 24 字节紧凑样式      | `cx.theme()`、`ThemeMode`、`Styled`、`TailwindStyled`、显式优先规则 |
 | 事件、手势、焦点与路由栈    | `cx.listener`、`cx.action`、`PointerKind`、`GestureConfig`、`focusable`、`Navigator` |
+| 原生多窗口与声明式文件拖放  | `acx.open_window`、`close_window_by_id`、`set_window_title`、`on_file_hover`、`on_file_drop`、`build_headless_multi`（见 `platforms-and-renderers.md` / `events-focus-and-input.md` / `recipes.md`） |
 | 动画与连续帧控制            | `Div` 声明式过渡、`Tween`、`Presence`、`cx.request_frame()`、0% 休眠 |
-| 布局求解与滚动              | `flex_grow`、`Two-Pass Axis Solver`、`scrollable`、`SafeAreaInsets` |
+| 高密度 2D 画布与 Slug 2.0 排版 | `velox-canvas`（`InteractiveCanvas`、`SceneStore`、`FlatRTree`、`Minimap`、WGSL）与 Slug 2.0 / `swash` 排版（见 `canvas-and-effects.md` / `platforms-and-renderers.md`） |
+| 布局求解与滚动              | `flex_grow`、`Two-Pass Axis Solver`、`scrollable` / `scrollable_auto`、`SafeAreaInsets` |
 | 列表、表格与代码编辑器      | `VirtualList` / `UniformList`、`Table` / `DataTable`、`CodeEditor` |
 | 公共 API 与 Feature 设计    | 构造器参数、公开字段、Trait 扩展、可加性 Feature 与零外部异步依赖约束 |
 | 跨平台后端与渲染器边界      | `Winit` / `Wayland` / `Mobile` / `Web` 与双渲染后端               |

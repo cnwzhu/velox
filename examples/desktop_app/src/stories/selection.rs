@@ -1,6 +1,6 @@
-//! `Checkbox & Radio` 故事页：完全基于 `velox-component` 的三态原生矢量 SVG 复选框 + 键盘方向键循环切换 `RadioGroup`。
+//! `Checkbox & Radio` 故事页：三态原生矢量 SVG 复选框 + 键盘方向键循环切换 `RadioGroup`。
 
-use super::{state_pill, story_header, story_section};
+use super::{state_pill, story_header, story_section, story_subpanel};
 use crate::GalleryApp;
 use velox_kit::component::{Checkbox, Radio, RadioGroup};
 use velox_kit::prelude::*;
@@ -43,20 +43,19 @@ impl GalleryApp {
         let cb_section = story_section(
             cx,
             theme,
-            "Tri-State Checkbox (velox-component Native SVG Check & Dash)",
-            "Click child items to see parent automatically switch between Unchecked / Indeterminate / Checked",
+            "Tri-State Checkbox (Native SVG Check & Dash)",
+            "Click child items to switch parent between Unchecked / Indeterminate / Checked",
         )
         .child(
             cx,
             div()
                 .flex_row()
                 .w_full()
-                .gap(36)
+                .gap(16)
+                .items_stretch()
                 .child(
                     cx,
-                    div()
-                        .flex_col()
-                        .gap(10)
+                    story_subpanel(cx, theme, "Parent / Child Indeterminate Tree")
                         .child(
                             cx,
                             Checkbox::new(1201, all_checked)
@@ -92,15 +91,7 @@ impl GalleryApp {
                 )
                 .child(
                     cx,
-                    div()
-                        .flex_col()
-                        .gap(10)
-                        .child(
-                            cx,
-                            text("Sizes & Disabled States")
-                                .size(12)
-                                .color(theme.muted_foreground),
-                        )
+                    story_subpanel(cx, theme, "Sizes & Disabled States")
                         .child(
                             cx,
                             Checkbox::new(1205, true)
@@ -124,15 +115,21 @@ impl GalleryApp {
                         )
                         .child(
                             cx,
-                            Checkbox::new(1208, true)
-                                .disabled(true)
-                                .label("Disabled Checked"),
-                        )
-                        .child(
-                            cx,
-                            Checkbox::new(1209, false)
-                                .disabled(true)
-                                .label("Disabled Unchecked"),
+                            div()
+                                .flex_row()
+                                .gap(20)
+                                .child(
+                                    cx,
+                                    Checkbox::new(1208, true)
+                                        .disabled(true)
+                                        .label("Disabled Checked"),
+                                )
+                                .child(
+                                    cx,
+                                    Checkbox::new(1209, false)
+                                        .disabled(true)
+                                        .label("Disabled Unchecked"),
+                                ),
                         ),
                 ),
         )
@@ -162,7 +159,7 @@ impl GalleryApp {
         let radio_section = story_section(
             cx,
             theme,
-            "Radio & RadioGroup (velox-component Arrow-Key Roving Selection)",
+            "Radio & RadioGroup (Arrow-Key Roving Selection)",
             "Focus any radio item with Tab, then press Arrow Left/Right/Up/Down or Home/End",
         )
         .child(
@@ -170,44 +167,28 @@ impl GalleryApp {
             div()
                 .flex_row()
                 .w_full()
-                .gap(48)
+                .gap(16)
+                .items_stretch()
                 .child(
                     cx,
-                    div()
-                        .flex_col()
-                        .gap(10)
-                        .child(
-                            cx,
-                            text("Vertical Group")
-                                .size(12)
-                                .color(theme.muted_foreground),
+                    story_subpanel(cx, theme, "Vertical Group").child(
+                        cx,
+                        RadioGroup::new(
+                            1220,
+                            &[
+                                "Auto (GPU wgpu + Software Fallback)",
+                                "Force Built-in Software SDF",
+                                "Headless Testing Surface",
+                            ],
+                            Some(self.radio_plan),
                         )
-                        .child(
-                            cx,
-                            RadioGroup::new(
-                                1220,
-                                &[
-                                    "Auto (GPU wgpu + Software Fallback)",
-                                    "Force Built-in Software SDF",
-                                    "Headless Testing Surface",
-                                ],
-                                Some(self.radio_plan),
-                            )
-                            .vertical()
-                            .on_change(on_radio_plan),
-                        ),
+                        .vertical()
+                        .on_change(on_radio_plan),
+                    ),
                 )
                 .child(
                     cx,
-                    div()
-                        .flex_col()
-                        .gap(12)
-                        .child(
-                            cx,
-                            text("Horizontal Group & Disabled")
-                                .size(12)
-                                .color(theme.muted_foreground),
-                        )
+                    story_subpanel(cx, theme, "Horizontal Group & Disabled")
                         .child(
                             cx,
                             RadioGroup::new(

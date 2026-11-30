@@ -12,6 +12,7 @@ pub mod demos;
 pub mod i18n;
 pub mod reactive;
 mod stories;
+mod titlebar;
 
 pub use async_demo::{
     run_async_platform_demo, run_tokio_http_demo, AsyncDemoReport, AsyncTaskStatus, AsyncTaskView,
@@ -28,7 +29,7 @@ use velox_kit::component::{
     AlertDialog, Button, CalendarState, ColorPickerState, ContextMenu, DateSelection, Dialog, Edit,
     EditableText, IconName, MenuItem, Metrics, Modal, MotionPreset, Notification,
     NotificationVariant, OtpState, RustSyntaxHighlighter, Sheet, SheetSide, Sidebar, SidebarItem,
-    SidebarSection, SimpleDate, SortDirection, SpringAnimator, StatusBarItem, Svg, SyntaxEditor,
+    SidebarSection, SimpleDate, SortDirection, SpringAnimator, StatusBarItem, SyntaxEditor,
     SyntaxTheme, TreeState,
 };
 use velox_kit::prelude::*;
@@ -39,7 +40,7 @@ pub const DEFAULT_DESKTOP_WIDTH: i16 = 1280;
 pub const DEFAULT_DESKTOP_HEIGHT: i16 = 820;
 
 /// Velox 原生多色矢量 Logo SVG。
-const VELOX_LOGO_SVG: &str = r##"<svg viewBox="0 0 24 24">
+pub(crate) const VELOX_LOGO_SVG: &str = r##"<svg viewBox="0 0 24 24">
   <rect x="1" y="1" width="22" height="22" rx="6" fill="#09090B" stroke="#3B82F6" stroke-width="1.5"/>
   <path d="M5.5 7.2L12 18.2L18.5 7.2" fill="none" stroke="#3B82F6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M9.4 7.2L12 12.2L14.6 7.2Z" fill="#60A5FA"/>
@@ -263,6 +264,10 @@ pub enum ContextMenuTarget {
 pub struct GalleryApp {
     /// 当前激活的故事页。
     pub active_story: GalleryStory,
+    /// 标题栏前进/后退导航历史栈。
+    pub story_history: Vec<GalleryStory>,
+    /// 当前位于 `story_history` 的索引位置。
+    pub story_history_idx: usize,
     /// 左侧边栏是否处于折叠紧凑模式。
     pub sidebar_collapsed: bool,
     /// 当前明暗主题模式（默认 `Dark`，支持一键切换 `Light`）。
@@ -424,6 +429,8 @@ impl GalleryApp {
 
         Self {
             active_story: GalleryStory::Overview,
+            story_history: vec![GalleryStory::Overview],
+            story_history_idx: 0,
             sidebar_collapsed: false,
             theme_mode: ThemeMode::Dark,
             locale: Locale::EN_US,
@@ -544,6 +551,8 @@ impl GalleryApp {
     /// 指定初始打开的故事页（配合 `--story <name>`）。
     pub fn with_story(mut self, story: GalleryStory) -> Self {
         self.active_story = story;
+        self.story_history = vec![story];
+        self.story_history_idx = 0;
         self.signals.active_story.set_if_changed(story);
         self
     }
@@ -658,20 +667,13 @@ impl View for GalleryApp {
             this.last_overlay_result = "Dismissed Right Sheet (Close / Escape)";
         });
 
-        // 侧边栏导航回调
+        // 侧边栏导航回调（同步维护标题栏前进/后退历史栈）
         let on_select_story = cx.listener(|this, item_id: u32, _acx| {
-            this.active_story = GalleryStory::from_id(item_id);
+            let next = GalleryStory::from_id(item_id);
             this.select_open = false;
             this.dropdown_open = false;
             this.input_ctx_menu = None;
-            this.event_count = this.event_count.saturating_add(1);
-            this.last_synced_root_events = this.event_count;
-            batch(|| {
-                this.signals.active_story.set_if_changed(this.active_story);
-                this.signals
-                    .event_count
-                    .update(|n| *n = n.saturating_add(1));
-            });
+            this.navigate_to_story(next);
         });
         let raw_toggle_sidebar = cx.action(|this, _acx| {
             this.sidebar_collapsed = !this.sidebar_collapsed;
@@ -682,171 +684,131 @@ impl View for GalleryApp {
                 .update(|n| *n = n.saturating_add(1));
         });
 
-        // 1. 顶部标题工具栏 (h = 44)
-        let theme_btn_label = if self.theme_mode.is_dark() {
-            cx.t("toolbar.light_mode")
-        } else {
-            cx.t("toolbar.dark_mode")
-        };
+        // 1. 画廊专属无边框一体化自定义标题栏 (h = 36，与侧边栏/状态栏共享 theme.sidebar 配色)
         let active_story_label = cx.t(self.active_story.i18n_key());
+        let toolbar = self.render_custom_titlebar(
+            cx,
+            theme,
+            on_cycle_locale,
+            on_trigger_toast,
+            on_toggle_theme,
+            on_open_about,
+            on_toggle_hud,
+        );
 
-        let hud_btn = if self.inspector_enabled {
-            Button::new(106, cx.t("toolbar.hud"))
-                .info()
-                .small()
-                .w(54)
-                .on_click(on_toggle_hud)
-        } else {
-            Button::new(106, cx.t("toolbar.hud"))
-                .outline()
-                .small()
-                .w(54)
-                .on_click(on_toggle_hud)
-        };
+        // 2. 左侧分组可折叠导航栏（17 个 Story 重组为 5 大均衡功能域，每项配专属 24x24 Lucide 矢量图标）
+        const ICON_DASHBOARD: &str = "M3 3h7v9H3ZM14 3h7v5h-7ZM14 12h7v9h-7ZM3 16h7v5H3Z";
+        const ICON_POINTER: &str = "M4 4l7 17 2.5-6.5L20 12 4 4Z";
+        const ICON_CHECK_SQ: &str =
+            "M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11";
+        const ICON_SLIDERS: &str =
+            "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4";
+        const ICON_INPUT: &str =
+            "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM7 9h10M7 14h6";
+        const ICON_TABS: &str =
+            "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5ZM3 9h18M9 3v6";
+        const ICON_LAYERS: &str =
+            "M12 2 2 7l10 5 10-5-10-5ZM2 17l10 5 10-5M2 12l10 5 10-5";
+        const ICON_BELL: &str =
+            "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0";
+        const ICON_TABLE: &str =
+            "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5ZM3 10h18M3 15h18M9 3v18";
+        const ICON_CODE: &str = "M18 16l4-4-4-4M6 8l-4 4 4 4M14.5 4l-5 16";
+        const ICON_CHAT: &str =
+            "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z";
+        const ICON_COMPASS: &str =
+            "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20ZM16.24 7.76l-2.12 6.36-6.36 2.12 2.12-6.36 6.36-2.12Z";
+        const ICON_SPARKLES: &str =
+            "M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3Z";
+        const ICON_ACTIVITY: &str = "M22 12h-4l-3 9L9 3l-3 9H2";
+        const ICON_CPU: &str =
+            "M9 9h6v6H9ZM4 15h2M4 9h2M18 15h2M18 9h2M9 4v2M15 4v2M9 18v2M15 18v2M6 6h12v12H6Z";
+        const ICON_WINDOW: &str =
+            "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5ZM3 9h18M7 6h.01M10 6h.01";
 
-        let toolbar = div()
-            .id(100)
-            .flex_row()
-            .w_full()
-            .h(44)
-            .px(16)
-            .items_center()
-            .justify_between()
-            .bg(theme.card)
-            .border(1, theme.border)
-            .child(
-                cx,
-                div()
-                    .flex_row()
-                    .gap(10)
-                    .items_center()
-                    .child(cx, Svg::new(105, VELOX_LOGO_SVG).square(24))
-                    .child(cx, text(cx.t("app.title")).size(15).color(theme.foreground))
-                    .child(
-                        cx,
-                        div()
-                            .px(8)
-                            .py(2)
-                            .rounded(6)
-                            .bg(theme.secondary)
-                            .border(1, theme.border)
-                            .child(
-                                cx,
-                                text(active_story_label)
-                                    .size(11)
-                                    .color(theme.muted_foreground),
-                            ),
-                    )
-                    .child(cx, hud_btn),
-            )
-            .child(
-                cx,
-                div()
-                    .flex_row()
-                    .gap(8)
-                    .items_center()
-                    .child(
-                        cx,
-                        Button::new(104, self.locale.native_short_name())
-                            .outline()
-                            .small()
-                            .w(64)
-                            .on_click(on_cycle_locale),
-                    )
-                    .child(
-                        cx,
-                        Button::new(101, cx.t("toolbar.toast"))
-                            .primary()
-                            .small()
-                            .w(84)
-                            .on_click(on_trigger_toast),
-                    )
-                    .child(
-                        cx,
-                        Button::new(102, theme_btn_label)
-                            .outline()
-                            .small()
-                            .w(96)
-                            .on_click(on_toggle_theme),
-                    )
-                    .child(
-                        cx,
-                        Button::new(103, cx.t("toolbar.about"))
-                            .outline()
-                            .small()
-                            .w(68)
-                            .on_click(on_open_about),
-                    ),
-            );
-
-        // 2. 左侧分组可折叠导航栏（14 个 Story 分 4 大组，直接使用 velox-component::Sidebar）
-        let sec_actions = cx.arena().alloc_iter([
+        let sec_foundations = cx.arena().alloc_iter([
             SidebarItem::new(GalleryStory::Overview.id(), cx.t("story.overview").as_str(), "*")
-                .icon_name(IconName::Info),
+                .icon_svg(ICON_DASHBOARD),
+            SidebarItem::new(
+                GalleryStory::SettingsIcons.id(),
+                cx.t("story.icons").as_str(),
+                "G",
+            )
+            .icon_name(IconName::Settings)
+            .badge("21"),
+        ]);
+        let sec_controls = cx.arena().alloc_iter([
             SidebarItem::new(GalleryStory::Buttons.id(), cx.t("story.buttons").as_str(), "B")
-                .icon_name(IconName::Star)
+                .icon_svg(ICON_POINTER)
                 .badge("8"),
-            SidebarItem::new(GalleryStory::Selection.id(), cx.t("story.selection").as_str(), "C")
-                .icon_name(IconName::Check),
+            SidebarItem::new(
+                GalleryStory::Selection.id(),
+                cx.t("story.selection").as_str(),
+                "C",
+            )
+            .icon_svg(ICON_CHECK_SQ),
             SidebarItem::new(GalleryStory::Sliders.id(), cx.t("story.sliders").as_str(), "S")
-                .icon_name(IconName::Plus),
+                .icon_svg(ICON_SLIDERS),
             SidebarItem::new(GalleryStory::Inputs.id(), cx.t("story.inputs").as_str(), "I")
-                .icon_name(IconName::Search),
+                .icon_svg(ICON_INPUT),
         ]);
-        let sec_nav = cx.arena().alloc_iter([
+        let sec_overlays = cx.arena().alloc_iter([
             SidebarItem::new(GalleryStory::Navigation.id(), cx.t("story.nav").as_str(), "T")
-                .icon_name(IconName::ChevronRight),
-            SidebarItem::new(GalleryStory::Editor.id(), cx.t("story.editor").as_str(), "#")
-                .icon_name(IconName::File),
-        ]);
-        let sec_feedback = cx.arena().alloc_iter([
+                .icon_svg(ICON_TABS),
             SidebarItem::new(GalleryStory::Overlays.id(), cx.t("story.overlays").as_str(), "D")
-                .icon_name(IconName::Warning)
-                .badge("4"),
+                .icon_svg(ICON_LAYERS)
+                .badge("5"),
             SidebarItem::new(GalleryStory::Feedback.id(), cx.t("story.feedback").as_str(), "A")
-                .icon_name(IconName::Info),
+                .icon_svg(ICON_BELL),
         ]);
-        let sec_data = cx.arena().alloc_iter([
+        let sec_workspace = cx.arena().alloc_iter([
             SidebarItem::new(GalleryStory::Data.id(), cx.t("story.data").as_str(), "L")
-                .icon_name(IconName::Folder),
-            SidebarItem::new(GalleryStory::SettingsIcons.id(), cx.t("story.icons").as_str(), "G")
-                .icon_name(IconName::Settings)
-                .badge("19"),
-            SidebarItem::new(GalleryStory::Effects.id(), cx.t("story.effects").as_str(), "F")
-                .icon_name(IconName::Star)
-                .badge("FX"),
-            SidebarItem::new(GalleryStory::Motion.id(), cx.t("story.motion").as_str(), "M")
-                .icon_name(IconName::Star)
-                .badge("SPR"),
-            SidebarItem::new(GalleryStory::EngineLab.id(), cx.t("story.engine").as_str(), "E")
-                .icon_name(IconName::Settings)
-                .badge("PRO"),
+                .icon_svg(ICON_TABLE),
+            SidebarItem::new(GalleryStory::Editor.id(), cx.t("story.editor").as_str(), "#")
+                .icon_svg(ICON_CODE),
             SidebarItem::new(GalleryStory::Chat.id(), cx.t("story.chat").as_str(), "C")
-                .icon_name(IconName::Info)
+                .icon_svg(ICON_CHAT)
                 .badge("AI"),
             SidebarItem::new(GalleryStory::Canvas.id(), cx.t("story.canvas").as_str(), "M")
-                .icon_name(IconName::Star)
+                .icon_svg(ICON_COMPASS)
                 .badge("2D"),
+        ]);
+        let sec_engine = cx.arena().alloc_iter([
+            SidebarItem::new(GalleryStory::Effects.id(), cx.t("story.effects").as_str(), "F")
+                .icon_svg(ICON_SPARKLES)
+                .badge("FX"),
+            SidebarItem::new(GalleryStory::Motion.id(), cx.t("story.motion").as_str(), "M")
+                .icon_svg(ICON_ACTIVITY)
+                .badge("SPR"),
+            SidebarItem::new(
+                GalleryStory::EngineLab.id(),
+                cx.t("story.engine").as_str(),
+                "E",
+            )
+            .icon_svg(ICON_CPU)
+            .badge("PRO"),
             SidebarItem::new(
                 GalleryStory::WindowDrop.id(),
                 cx.t("story.window_drop").as_str(),
                 "W",
             )
-            .icon_name(IconName::Folder)
+            .icon_svg(ICON_WINDOW)
             .badge("OS"),
         ]);
 
         let sidebar_sections = cx.arena().alloc_iter([
-            SidebarSection::new(cx.t("grp.actions").as_str(), sec_actions),
-            SidebarSection::new(cx.t("grp.nav").as_str(), sec_nav),
-            SidebarSection::new(cx.t("grp.feedback").as_str(), sec_feedback),
-            SidebarSection::new(cx.t("grp.data").as_str(), sec_data),
+            SidebarSection::new(cx.t("grp.foundations").as_str(), sec_foundations),
+            SidebarSection::new(cx.t("grp.controls").as_str(), sec_controls),
+            SidebarSection::new(cx.t("grp.overlays").as_str(), sec_overlays),
+            SidebarSection::new(cx.t("grp.workspace").as_str(), sec_workspace),
+            SidebarSection::new(cx.t("grp.engine").as_str(), sec_engine),
         ]);
 
         let sidebar_w = if self.sidebar_collapsed { 52 } else { 220 };
         let sidebar = Sidebar::new(200, cx.t("sidebar.title").as_str(), sidebar_sections)
             .size(220, 0)
             .collapsed(self.sidebar_collapsed)
+            .bordered(false)
             .active(Some(self.active_story.id()))
             .on_select(on_select_story)
             .on_toggle_collapse(raw_toggle_sidebar);
@@ -857,7 +819,6 @@ impl View for GalleryApp {
             .w(sidebar_w)
             .h_full()
             .bg(theme.sidebar)
-            .border(1, theme.border)
             .spring_bounds(Duration::from_millis(240))
             .animate_color(Duration::from_millis(180))
             .scrollable_auto()
@@ -884,7 +845,19 @@ impl View for GalleryApp {
             GalleryStory::Canvas => self.render_story_canvas(cx, theme),
             GalleryStory::WindowDrop => self.render_story_window_drop(cx, theme),
         };
-        let content_inner = if self.active_story == GalleryStory::Overview {
+        // 首次冷启动首页直出以保持 0ms 首屏与 0% CPU 休眠；从任意故事页切回 Overview 或切换其他页默认执行弹簧上浮入场动效。
+        // 设置环境变量 VELOX_NO_STORY_ANIM=1 可关闭整页入场动画，便于配合 VELOX_FRAME_TRACE=1 做重型页面切页首帧 A/B 测帧对照。
+        let disable_story_anim = {
+            static NO_ANIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *NO_ANIM.get_or_init(|| {
+                std::env::var("VELOX_NO_STORY_ANIM")
+                    .map(|v| v != "0" && !v.is_empty())
+                    .unwrap_or(false)
+            })
+        };
+        let is_cold_boot_overview =
+            self.active_story == GalleryStory::Overview && self.story_history.len() <= 1;
+        let content_inner = if is_cold_boot_overview || disable_story_anim {
             raw_story
         } else {
             raw_story
@@ -904,6 +877,7 @@ impl View for GalleryApp {
             .flex_grow(1)
             .overflow_hidden()
             .child(cx, sidebar_panel)
+            .child(cx, div().w(1).h_full().bg(theme.border))
             .child(
                 cx,
                 div()
@@ -911,7 +885,8 @@ impl View for GalleryApp {
                     .flex_col()
                     .flex_grow(1)
                     .h_full()
-                    .p(20)
+                    .px(24)
+                    .py(20)
                     .scrollable_auto()
                     .overflow_hidden()
                     .child(cx, content_inner),
@@ -944,17 +919,24 @@ impl View for GalleryApp {
             );
             div()
                 .id(600)
-                .flex_row()
+                .flex_col()
                 .w_full()
                 .h(26)
-                .px(12)
                 .bg(theme.card)
-                .border(1, theme.border)
-                .items_center()
-                .justify_between()
-                .child(cx, text(left_item.label).size(11).color(theme.muted_foreground))
-                .child(cx, text(center_item.label).size(11).color(theme.foreground))
-                .child(cx, text(right_item.label).size(11).color(theme.muted_foreground))
+                .child(cx, div().w_full().h(1).bg(theme.border))
+                .child(
+                    cx,
+                    div()
+                        .flex_row()
+                        .w_full()
+                        .h(25)
+                        .px(12)
+                        .items_center()
+                        .justify_between()
+                        .child(cx, text(left_item.label).size(11).color(theme.muted_foreground))
+                        .child(cx, text(center_item.label).size(11).color(theme.foreground))
+                        .child(cx, text(right_item.label).size(11).color(theme.muted_foreground)),
+                )
                 .into_element(cx)
         };
 

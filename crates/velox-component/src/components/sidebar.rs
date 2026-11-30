@@ -40,6 +40,7 @@ crate::define_themed_component! {
     forward: [
         active(active_id: Option<u32>),
         collapsed(collapsed: bool),
+        bordered(bordered: bool),
         size(width: i16, height: i16),
         on_select(handler: &'a dyn Fn(u32, &mut ActionScope)),
         on_toggle_collapse(handler: &'a dyn Fn(&mut ActionScope)),

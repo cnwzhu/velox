@@ -529,24 +529,40 @@ impl SlugTextEngine {
             };
         }
 
-        let curve_base = self.curves.len() as u32;
-        for &(p0, p1, p2) in &collector.curves {
-            self.curves.push(SlugCurve {
-                p012_pad: [
-                    pack_f16x2(p0[0], p0[1]),
-                    pack_f16x2(p1[0], p1[1]),
-                    pack_f16x2(p2[0], p2[1]),
-                    0,
-                ],
-            });
-        }
-
         let min_x = collector.min_x;
         let min_y = collector.min_y;
         let max_x = collector.max_x.max(min_x + 1e-4);
         let max_y = collector.max_y.max(min_y + 1e-4);
         let span_x = max_x - min_x;
         let span_y = max_y - min_y;
+        let center_x = 0.5 * (min_x + max_x);
+        let center_y = 0.5 * (min_y + max_y);
+        let inv_span_x = 1.0 / span_x;
+        let inv_span_y = 1.0 / span_y;
+
+        // 将控制点相对单字形自身 BBox 中心归一化至 [-0.5, +0.5] 后再打包为 16B f16：
+        // IEEE 754 f16 在 [-0.5, +0.5] 内步长 <= 1/4096（高于 4096 upem 字体整数网格精度），
+        // 避免高倍率缩放复杂 CJK / 窄字形时出现控制点量化抖动，且零额外显存与片元内循环开销。
+        let norm_pt = |p: [f32; 2]| -> (f32, f32) {
+            (
+                ((p[0] - center_x) * inv_span_x).clamp(-0.5, 0.5),
+                ((p[1] - center_y) * inv_span_y).clamp(-0.5, 0.5),
+            )
+        };
+        let curve_base = self.curves.len() as u32;
+        for &(p0, p1, p2) in &collector.curves {
+            let (q0x, q0y) = norm_pt(p0);
+            let (q1x, q1y) = norm_pt(p1);
+            let (q2x, q2y) = norm_pt(p2);
+            self.curves.push(SlugCurve {
+                p012_pad: [
+                    pack_f16x2(q0x, q0y),
+                    pack_f16x2(q1x, q1y),
+                    pack_f16x2(q2x, q2y),
+                    0,
+                ],
+            });
+        }
 
         let n_curves = collector.curves.len();
         let num_bands: u32 = if n_curves <= 12 {

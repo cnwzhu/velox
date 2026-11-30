@@ -79,6 +79,10 @@ pub struct WindowOptions {
     pub backend: Option<DesktopRenderBackend>,
     /// 可选默认滚轮回退目标列表 ID。
     pub scroll_list_id: Option<u32>,
+    /// 是否显示操作系统原生标题栏与边框（默认 `true`；设为 `false` 可隐藏系统默认标题栏并使用客户端自绘自定义标题栏 CSD）。
+    pub decorations: bool,
+    /// 无边框模式（`decorations == false`）下可拖拽移动/双击最大化/右键系统菜单的自定义标题栏高度（逻辑像素，默认 `36`）。
+    pub titlebar_height: i16,
 }
 
 impl Default for WindowOptions {
@@ -92,6 +96,8 @@ impl Default for WindowOptions {
             dpi_scale: None,
             backend: None,
             scroll_list_id: None,
+            decorations: true,
+            titlebar_height: 36,
         }
     }
 }
@@ -158,6 +164,27 @@ impl WindowOptions {
     #[inline]
     pub const fn gpu(mut self) -> Self {
         self.backend = Some(DesktopRenderBackend::Wgpu);
+        self
+    }
+
+    /// 设置是否显示操作系统原生标题栏与窗口装饰（设为 `false` 即启用客户端自定义标题栏 CSD）。
+    #[inline]
+    pub const fn decorations(mut self, decorations: bool) -> Self {
+        self.decorations = decorations;
+        self
+    }
+
+    /// 隐藏操作系统默认标题栏与边框（等同于 `.decorations(false)`，自动启用标题栏拖拽、双击最大化与八向边缘缩放）。
+    #[inline]
+    pub const fn borderless(mut self) -> Self {
+        self.decorations = false;
+        self
+    }
+
+    /// 设置无边框模式下的自定义标题栏高度（逻辑像素，用于空白区拖拽与双击最大化命中测试）。
+    #[inline]
+    pub const fn titlebar_height(mut self, height: i16) -> Self {
+        self.titlebar_height = if height > 0 { height } else { 0 };
         self
     }
 
@@ -287,10 +314,28 @@ impl Default for AppWindowDefaults {
 }
 
 /// 运行期跨窗口控制指令（由 `ActionScope` 排入，由 `winit` 多窗口事件循环或无头测试宿主消费执行）。
+#[cfg_attr(not(feature = "winit"), allow(dead_code))]
 pub(crate) enum WindowCommand {
     Open(BuiltWindow),
     Close(AppWindowId),
     SetTitle { id: AppWindowId, title: String },
+    Minimize(AppWindowId),
+    ToggleMaximize(AppWindowId),
+    StartDrag(AppWindowId),
+    ShowWindowMenu { id: AppWindowId, x: i16, y: i16 },
+    ShowWindow(AppWindowId),
+    HideWindow(AppWindowId),
+    ShowMainWindow,
+    HideMainWindow,
+    ShowAllWindows,
+    HideAllWindows,
+    ToggleMainWindow,
+    QuitApp,
+    SetTray(crate::tray::TrayOptions),
+    UpdateTrayTooltip(String),
+    UpdateTrayIcon(crate::tray::TrayIcon),
+    UpdateTrayMenu(Vec<crate::tray::TrayMenuItem>),
+    RemoveTray,
 }
 
 struct WindowCommandQueueInner {
@@ -411,11 +456,13 @@ impl WindowCommandQueue {
     }
 }
 
-/// 应用级启动上下文（传入 [`Application::run`] 回调，支持一次打开任意数量的原生窗口）。
+/// 应用级启动上下文（传入 [`Application::run`] 回调，支持一次打开任意数量的原生窗口并配置系统托盘）。
 pub struct AppContext {
     defaults: AppWindowDefaults,
     window_cmds: WindowCommandQueue,
     windows: Vec<BuiltWindow>,
+    tray: Option<crate::tray::TrayOptions>,
+    tray_handler: Option<crate::tray::TrayEventHandler>,
 }
 
 impl AppContext {
@@ -466,6 +513,19 @@ impl AppContext {
         self.window_cmds.update_defaults(self.defaults.clone());
     }
 
+    /// 配置应用系统托盘图标、提示文案与右键菜单。
+    pub fn set_tray(&mut self, options: crate::tray::TrayOptions) {
+        self.tray = Some(options);
+    }
+
+    /// 注册系统托盘交互事件回调（单击/双击/右键菜单项点击）。
+    pub fn on_tray_event(
+        &mut self,
+        handler: impl Fn(crate::tray::TrayEvent, &mut crate::tray::TrayActionContext<'_>) + 'static,
+    ) {
+        self.tray_handler = Some(std::boxed::Box::new(handler));
+    }
+
     /// 返回当前已在初始化回调中注册的窗口数量。
     #[inline]
     pub fn window_count(&self) -> usize {
@@ -484,9 +544,11 @@ impl AppContext {
     }
 }
 
-/// 极简跨平台桌面应用启动构建器（由 [`application`] 创建，原生支持单窗口与多窗口）。
+/// 极简跨平台桌面应用启动构建器（由 [`application`] 创建，原生支持单窗口、多窗口与系统托盘）。
 pub struct Application {
     defaults: AppWindowDefaults,
+    tray: Option<crate::tray::TrayOptions>,
+    tray_handler: Option<crate::tray::TrayEventHandler>,
 }
 
 impl Default for Application {
@@ -500,6 +562,8 @@ impl Application {
     pub fn new() -> Self {
         Self {
             defaults: AppWindowDefaults::default(),
+            tray: None,
+            tray_handler: None,
         }
     }
 
@@ -550,12 +614,29 @@ impl Application {
         self
     }
 
+    /// 启用并配置应用级系统托盘图标、提示文案与右键菜单。
+    pub fn with_tray(mut self, options: crate::tray::TrayOptions) -> Self {
+        self.tray = Some(options);
+        self
+    }
+
+    /// 注册系统托盘交互事件处理器（左键单击、双击与右键菜单点击）。
+    pub fn on_tray_event(
+        mut self,
+        handler: impl Fn(crate::tray::TrayEvent, &mut crate::tray::TrayActionContext<'_>) + 'static,
+    ) -> Self {
+        self.tray_handler = Some(std::boxed::Box::new(handler));
+        self
+    }
+
     fn into_context(self) -> AppContext {
         let window_cmds = WindowCommandQueue::new(self.defaults.clone());
         AppContext {
             defaults: self.defaults,
             window_cmds,
             windows: Vec::new(),
+            tray: self.tray,
+            tray_handler: self.tray_handler,
         }
     }
 
@@ -576,31 +657,45 @@ impl Application {
         cx.windows
     }
 
-    /// 以无头多窗口宿主模式构建应用（完整模拟运行期 `acx.open_window` / `close_window` / `set_window_title` 与跨窗信号同步）。
+    /// 以无头多窗口宿主模式构建应用（完整模拟运行期窗口开关、标题修改、系统托盘事件与跨窗信号同步）。
     pub fn build_headless_multi(self, setup: impl FnOnce(&mut AppContext)) -> HeadlessMultiWindowApp {
         let mut cx = self.into_context();
         setup(&mut cx);
+        let hidden_windows = Vec::new();
         HeadlessMultiWindowApp {
             windows: cx.windows,
             window_cmds: cx.window_cmds,
+            tray: cx.tray,
+            tray_handler: cx.tray_handler,
+            hidden_windows,
+            quit_requested: false,
         }
     }
 
-    /// 启动桌面应用主事件循环：执行 `setup` 打开一个或多个原生窗口，并接管多窗口 `winit` 事件循环与运行期动态窗口指令。
+    /// 启动桌面应用主事件循环：执行 `setup` 打开一个或多个原生窗口，并接管多窗口 `winit` 事件循环、运行期窗口指令与系统托盘。
     pub fn run(self, setup: impl FnOnce(&mut AppContext)) {
         let mut cx = self.into_context();
         setup(&mut cx);
         if cx.windows.is_empty() {
             return;
         }
-        WinitPlatform::run_windows(cx.windows, cx.window_cmds);
+        WinitPlatform::run_windows_with_tray(
+            cx.windows,
+            cx.window_cmds,
+            cx.tray,
+            cx.tray_handler,
+        );
     }
 }
 
-/// 确定性无头多窗口应用宿主（供 CI、自动化测试与无显示器环境验证真实多窗口动态开关、标题修改与跨窗 `Signal` 同步）。
+/// 确定性无头多窗口应用宿主（供 CI、自动化测试与无显示器环境验证多窗口动态开关、系统托盘与跨窗 `Signal` 同步）。
 pub struct HeadlessMultiWindowApp {
     windows: Vec<BuiltWindow>,
     window_cmds: WindowCommandQueue,
+    tray: Option<crate::tray::TrayOptions>,
+    tray_handler: Option<crate::tray::TrayEventHandler>,
+    hidden_windows: Vec<AppWindowId>,
+    quit_requested: bool,
 }
 
 impl HeadlessMultiWindowApp {
@@ -608,6 +703,47 @@ impl HeadlessMultiWindowApp {
     #[inline]
     pub fn window_count(&self) -> usize {
         self.windows.len()
+    }
+
+    /// 返回当前激活的系统托盘配置（未设置或已移除时返回 `None`）。
+    #[inline]
+    pub fn tray_options(&self) -> Option<&crate::tray::TrayOptions> {
+        self.tray.as_ref()
+    }
+
+    /// 判断指定窗口当前是否处于可见状态（存活且未被隐藏至托盘）。
+    #[inline]
+    pub fn is_window_visible(&self, id: AppWindowId) -> bool {
+        self.windows.iter().any(|w| w.id == id) && !self.hidden_windows.contains(&id)
+    }
+
+    /// 是否已收到显式退出应用请求（`TrayActionContext::quit` / `ActionScope::quit_app`）。
+    #[inline]
+    pub const fn quit_requested(&self) -> bool {
+        self.quit_requested
+    }
+
+    /// 模拟用户点击指定窗口的系统关闭按钮（若托盘开启 `hide_on_close` 则隐藏主窗而非销毁）。
+    pub fn request_close_window(&mut self, id: AppWindowId) {
+        let hide_on_close = self.tray.as_ref().is_some_and(|t| t.hide_on_close);
+        let is_primary = self.windows.first().is_some_and(|w| w.id == id);
+        if hide_on_close && is_primary {
+            if !self.hidden_windows.contains(&id) {
+                self.hidden_windows.push(id);
+            }
+        } else {
+            self.windows.retain(|w| w.id != id);
+            self.hidden_windows.retain(|&h| h != id);
+        }
+    }
+
+    /// 模拟操作系统派发一次系统托盘事件（单击 / 双击 / 菜单项点击），并立即消费回调产生的窗口与托盘指令。
+    pub fn dispatch_tray_event(&mut self, event: crate::tray::TrayEvent) -> usize {
+        if let Some(handler) = &self.tray_handler {
+            let mut tcx = crate::tray::TrayActionContext::new(&self.window_cmds);
+            handler(event, &mut tcx);
+        }
+        self.process_window_commands()
     }
 
     /// 只读访问全部存活窗口切片。
@@ -632,7 +768,7 @@ impl HeadlessMultiWindowApp {
         self.windows.iter_mut().find(|w| w.id == id)
     }
 
-    /// 处理全部待执行的运行期窗口指令（`acx.open_window` / `close_window` / `set_window_title`），返回本次处理的指令数。
+    /// 处理全部待执行的运行期窗口与系统托盘指令，返回本次处理的指令数。
     pub fn process_window_commands(&mut self) -> usize {
         let cmds = self.window_cmds.drain();
         let count = cmds.len();
@@ -640,12 +776,79 @@ impl HeadlessMultiWindowApp {
             match cmd {
                 WindowCommand::Open(built) => self.windows.push(built),
                 WindowCommand::Close(id) => {
-                    self.windows.retain(|w| w.id != id);
+                    self.request_close_window(id);
                 }
                 WindowCommand::SetTitle { id, title } => {
                     if let Some(w) = self.window_mut(id) {
                         w.options.title = title;
                     }
+                }
+                WindowCommand::Minimize(_)
+                | WindowCommand::ToggleMaximize(_)
+                | WindowCommand::StartDrag(_)
+                | WindowCommand::ShowWindowMenu { .. } => {}
+                WindowCommand::ShowWindow(id) => {
+                    self.hidden_windows.retain(|&h| h != id);
+                }
+                WindowCommand::HideWindow(id) => {
+                    if self.windows.iter().any(|w| w.id == id) && !self.hidden_windows.contains(&id)
+                    {
+                        self.hidden_windows.push(id);
+                    }
+                }
+                WindowCommand::ShowMainWindow => {
+                    if let Some(primary) = self.windows.first().map(|w| w.id) {
+                        self.hidden_windows.retain(|&h| h != primary);
+                    }
+                }
+                WindowCommand::HideMainWindow => {
+                    if let Some(primary) = self.windows.first().map(|w| w.id) {
+                        if !self.hidden_windows.contains(&primary) {
+                            self.hidden_windows.push(primary);
+                        }
+                    }
+                }
+                WindowCommand::ShowAllWindows => {
+                    self.hidden_windows.clear();
+                }
+                WindowCommand::HideAllWindows => {
+                    self.hidden_windows = self.windows.iter().map(|w| w.id).collect();
+                }
+                WindowCommand::ToggleMainWindow => {
+                    if let Some(primary) = self.windows.first().map(|w| w.id) {
+                        if self.hidden_windows.contains(&primary) {
+                            self.hidden_windows.retain(|&h| h != primary);
+                        } else {
+                            self.hidden_windows.push(primary);
+                        }
+                    }
+                }
+                WindowCommand::QuitApp => {
+                    self.quit_requested = true;
+                    self.tray = None;
+                    self.windows.clear();
+                    self.hidden_windows.clear();
+                }
+                WindowCommand::SetTray(opts) => {
+                    self.tray = Some(opts);
+                }
+                WindowCommand::UpdateTrayTooltip(tip) => {
+                    if let Some(t) = &mut self.tray {
+                        t.tooltip = tip;
+                    }
+                }
+                WindowCommand::UpdateTrayIcon(icon) => {
+                    if let Some(t) = &mut self.tray {
+                        t.icon = icon;
+                    }
+                }
+                WindowCommand::UpdateTrayMenu(menu) => {
+                    if let Some(t) = &mut self.tray {
+                        t.menu = menu;
+                    }
+                }
+                WindowCommand::RemoveTray => {
+                    self.tray = None;
                 }
             }
         }

@@ -10,6 +10,9 @@ pub use crate::app::{
     application, init, open_window, AppContext, AppError, AppWindowId, Application, BuiltWindow,
     HeadlessMultiWindowApp, WindowContext, WindowHandle, WindowOptions,
 };
+pub use crate::tray::{
+    TrayActionContext, TrayEvent, TrayEventHandler, TrayIcon, TrayMenuItem, TrayOptions,
+};
 pub use crate::arena::{ScratchArena, SmallString, SmallVec, StrRef};
 pub use crate::async_rt::{
     run_async_event_loop, AsyncDriver, AsyncLoopConfig, AsyncLoopReport, SchedulerCapabilities,
