@@ -9,8 +9,10 @@ use std::eprintln;
 use std::println;
 #[cfg(feature = "winit")]
 use std::sync::Arc;
+#[cfg(all(feature = "winit", feature = "gpu"))]
+use std::time::Duration;
 #[cfg(feature = "winit")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 #[cfg(feature = "winit")]
 use std::vec::Vec;
 
@@ -37,7 +39,9 @@ pub(super) use super::policy::WinitUserEvent;
 use super::policy::{should_trim_hidden_gpu_memory, HIDDEN_TRIM_GRACE};
 #[cfg(feature = "winit")]
 use super::policy::{
-    is_color_dark, should_defer_window_visible, should_reveal_on_tray_toggle, FrameTraceStats,
+    is_color_dark, plan_active_redraw_schedule, refresh_period_us_from_millihertz,
+    should_defer_window_visible, should_reveal_on_tray_toggle, FrameTraceStats,
+    RedrawScheduleAction,
 };
 #[cfg(feature = "winit")]
 use super::slot::WinitWindowSlot;
@@ -139,9 +143,11 @@ impl WinitAppHandler {
         };
         #[cfg(target_os = "windows")]
         if !options.decorations {
-            attrs = attrs
-                .with_undecorated_shadow(true)
-                .with_corner_preference(CornerPreference::Round);
+            // 仅启用 Windows 11 原生圆角（`DWMWA_WINDOW_CORNER_PREFERENCE = Round` 自动附带原生 DWM 阴影与细边）；
+            // 绝不可调用 `with_undecorated_shadow(true)`：winit 在 `WM_NCCALCSIZE` 中的 `top+=1; bottom+=1` Hack
+            // 会导致 `GetClientRect()` 比 DWM 实际可见客户区多 1px，触发 DXGI `DXGI_SCALING_STRETCH`
+            // 把整个窗口（如 1435px → 1434px）按双线性纵向拉伸，在屏幕中段造成高达 0.5px 的全屏文字/图标模糊。
+            attrs = attrs.with_corner_preference(CornerPreference::Round);
         }
 
         let win = match event_loop.create_window(attrs) {
@@ -163,6 +169,10 @@ impl WinitAppHandler {
         let mut driver = SoftwareSurfaceDriver::new(1, 1).with_backend(backend);
         driver.resize(1, 1);
 
+        let refresh_period_us = refresh_period_us_from_millihertz(
+            win.current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz()),
+        );
         let mut slot = WinitWindowSlot {
             app_id,
             title: options.title,
@@ -203,6 +213,9 @@ impl WinitAppHandler {
             cursor_pos: (0, 0),
             mouse_down: false,
             last_tick: Instant::now(),
+            dt_remainder_us: 0,
+            refresh_period_us,
+            redraw_queued: false,
             was_animating: false,
             resumed_from_hidden: false,
             pending_resize: None,
@@ -287,11 +300,13 @@ impl WinitAppHandler {
             win.set_visible(true);
             win.focus_window();
             slot.window_shown = true;
+            slot.refresh_monitor_period();
             slot.force_present_once = true;
-            win.request_redraw();
+            slot.request_redraw();
         } else {
             slot.window_shown = true;
-            win.request_redraw();
+            slot.refresh_monitor_period();
+            slot.request_redraw();
         }
 
         self.app_id_to_winit.insert(app_id, winit_id);
@@ -492,6 +507,8 @@ impl WinitAppHandler {
         slot.last_focus_lost_at = None;
         slot.force_present_once = true;
         slot.resumed_from_hidden = true;
+        slot.dt_remainder_us = 0;
+        slot.refresh_monitor_period();
         #[cfg(feature = "gpu")]
         {
             slot.hidden_since = None;
@@ -499,7 +516,7 @@ impl WinitAppHandler {
             slot.gpu_present_retry_streak = 0;
             slot.gpu_retry_not_before = None;
         }
-        slot.window.request_redraw();
+        slot.request_redraw();
     }
 
     fn hide_window_slot(slot: &mut WinitWindowSlot) {
@@ -508,6 +525,8 @@ impl WinitAppHandler {
         slot.window_focused = false;
         slot.last_focus_lost_at = None;
         slot.resumed_from_hidden = true;
+        slot.dt_remainder_us = 0;
+        slot.redraw_queued = false;
         slot.frame_trace.reset_chain();
         #[cfg(feature = "gpu")]
         {
@@ -519,7 +538,7 @@ impl WinitAppHandler {
     /// 将跨窗口共享 `Signal<T>` 产生的脏标与异步任务状态传播至所有存活窗口。
     ///
     /// 仅负责传播脏状态，不直接调用 `request_redraw()`；统一交由 `about_to_wait` 按
-    /// 8ms（GPU）/ 16ms（软光栅）帧率调度、最小化/遮挡暂停与交换链退避策略决定重绘时机。
+    /// GPU VSync 单时钟 / 软光栅刷新周期节流、最小化/遮挡暂停与交换链退避策略决定重绘时机。
     fn sync_cross_window_signals(&mut self) {
         for slot in self.slots.values_mut() {
             slot.core.flush_signal_dirty_pods();
@@ -667,6 +686,8 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppHandler {
 
             if minimized || occluded {
                 slot.resumed_from_hidden = true;
+                slot.dt_remainder_us = 0;
+                slot.redraw_queued = false;
                 slot.frame_trace.reset_chain();
                 #[cfg(feature = "gpu")]
                 {
@@ -699,7 +720,9 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppHandler {
             }
 
             if slot.pending_resize.is_some() {
-                slot.window.request_redraw();
+                if !slot.redraw_queued {
+                    slot.request_redraw();
+                }
                 continue;
             }
 
@@ -707,7 +730,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppHandler {
             if let Some(retry_at) = slot.gpu_retry_not_before {
                 if now >= retry_at {
                     slot.gpu_retry_not_before = None;
-                    slot.window.request_redraw();
+                    slot.request_redraw();
                     let next = now + Duration::from_millis(50);
                     earliest_deadline = Some(match earliest_deadline {
                         Some(cur) => cur.min(next),
@@ -728,22 +751,31 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppHandler {
                 continue;
             }
 
-            let frame_interval = Duration::from_millis(if slot.driver.backend().is_gpu() {
-                8
-            } else {
-                16
-            });
-            let next_frame = slot.last_tick + frame_interval;
-            let deadline = if now >= next_frame {
-                slot.window.request_redraw();
-                now + frame_interval
-            } else {
-                next_frame
-            };
-            earliest_deadline = Some(match earliest_deadline {
-                Some(cur) => cur.min(deadline),
-                None => deadline,
-            });
+            match plan_active_redraw_schedule(
+                slot.uses_gpu_vsync(),
+                slot.redraw_queued,
+                slot.last_tick,
+                slot.target_pacing_period_us(),
+                now,
+            ) {
+                RedrawScheduleAction::AlreadyQueued => {}
+                RedrawScheduleAction::RequestImmediately => {
+                    slot.request_redraw();
+                }
+                RedrawScheduleAction::RequestAndWaitUntil(deadline) => {
+                    slot.request_redraw();
+                    earliest_deadline = Some(match earliest_deadline {
+                        Some(cur) => cur.min(deadline),
+                        None => deadline,
+                    });
+                }
+                RedrawScheduleAction::WaitUntil(deadline) => {
+                    earliest_deadline = Some(match earliest_deadline {
+                        Some(cur) => cur.min(deadline),
+                        None => deadline,
+                    });
+                }
+            }
         }
 
         match earliest_deadline {

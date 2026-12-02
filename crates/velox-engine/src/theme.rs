@@ -44,38 +44,38 @@ pub struct CoreTheme {
 pub type Theme = CoreTheme;
 
 impl CoreTheme {
-    /// 默认暗色主题（Shadcn Zinc Dark 现代中性暗色色板）。
+    /// 默认暗色主题（低眩光高级炭灰暗色色板，告别纯黑高反差眩光，久看通透舒适）。
     pub const fn dark() -> Self {
         Self {
-            background: Color::rgb(9, 9, 11),           // Zinc 950 (#09090B)
-            foreground: Color::rgb(250, 250, 250),      // Zinc 50  (#FAFAFA)
-            card: Color::rgb(20, 20, 23),               // Zinc 925 (#141417)
-            card_foreground: Color::rgb(250, 250, 250), // Zinc 50
-            popover: Color::rgb(24, 24, 27),            // Zinc 900 (#18181B)
-            popover_foreground: Color::rgb(250, 250, 250),
-            primary: Color::rgb(59, 130, 246),          // Blue 500 (#3B82F6)
+            background: Color::rgb(17, 18, 21),              // Deep Charcoal (#111215)
+            foreground: Color::rgb(232, 234, 239),           // Soft Off-White (#E8EAEF)
+            card: Color::rgb(27, 28, 33),                    // Elevated Slate (#1B1C21)
+            card_foreground: Color::rgb(232, 234, 239),      // #E8EAEF
+            popover: Color::rgb(31, 33, 39),                 // Popover Surface (#1F2127)
+            popover_foreground: Color::rgb(232, 234, 239),
+            primary: Color::rgb(59, 130, 246),               // Blue 500 (#3B82F6)
             primary_foreground: Color::rgb(255, 255, 255),
-            secondary: Color::rgb(39, 39, 42),          // Zinc 800 (#27272A)
-            secondary_foreground: Color::rgb(244, 244, 245), // Zinc 100
-            muted: Color::rgb(28, 28, 32),              // Zinc 875 (#1C1C20)
-            muted_foreground: Color::rgb(161, 161, 170), // Zinc 400 (#A1A1AA)
-            accent: Color::rgb(39, 39, 42),             // Zinc 800 (#27272A)
-            accent_foreground: Color::rgb(250, 250, 250),
-            danger: Color::rgb(239, 68, 68),            // Red 500  (#EF4444)
+            secondary: Color::rgb(42, 44, 52),               // #2A2C34
+            secondary_foreground: Color::rgb(226, 228, 233), // #E2E4E9
+            muted: Color::rgb(35, 37, 44),                   // #23252C
+            muted_foreground: Color::rgb(154, 159, 170),     // #9A9FAA
+            accent: Color::rgb(42, 44, 52),                  // #2A2C34
+            accent_foreground: Color::rgb(232, 234, 239),
+            danger: Color::rgb(239, 68, 68),                 // Red 500  (#EF4444)
             danger_foreground: Color::rgb(255, 255, 255),
-            success: Color::rgb(34, 197, 94),           // Green 500 (#22C55E)
+            success: Color::rgb(34, 197, 94),                // Green 500 (#22C55E)
             success_foreground: Color::rgb(255, 255, 255),
-            warning: Color::rgb(245, 158, 11),          // Amber 500 (#F59E0B)
+            warning: Color::rgb(245, 158, 11),               // Amber 500 (#F59E0B)
             warning_foreground: Color::rgb(24, 24, 27),
-            info: Color::rgb(59, 130, 246),             // Blue 500 (#3B82F6)
+            info: Color::rgb(59, 130, 246),                  // Blue 500 (#3B82F6)
             info_foreground: Color::rgb(255, 255, 255),
-            border: Color::rgb(39, 39, 42),             // Zinc 800 (#27272A)
-            input: Color::rgb(63, 63, 70),              // Zinc 700 (#3F3F46)
-            ring: Color::rgb(91, 139, 217),             // 柔和低饱和钢蓝焦环（与暗色 Zinc 表面自然融合）
-            sidebar: Color::rgb(15, 15, 18),            // Zinc 940 (#0F0F12)
-            sidebar_foreground: Color::rgb(228, 228, 231), // Zinc 200
-            list_hover: Color::rgb(34, 34, 38),         // Zinc 825
-            list_active: Color::rgb(46, 46, 52),        // Zinc 775
+            border: Color::rgb(49, 51, 60),                  // #31333C
+            input: Color::rgb(68, 71, 82),                   // #444752
+            ring: Color::rgb(91, 139, 217),                  // 柔和低饱和钢蓝焦环
+            sidebar: Color::rgb(22, 23, 27),                 // Sidebar Charcoal (#16171B)
+            sidebar_foreground: Color::rgb(212, 215, 222),   // #D4D7DE
+            list_hover: Color::rgb(36, 38, 45),              // #24262D
+            list_active: Color::rgb(47, 50, 60),             // #2F323C
         }
     }
 

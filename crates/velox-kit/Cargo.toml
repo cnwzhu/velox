@@ -10,7 +10,7 @@ categories.workspace = true
 description = "The one crate applications depend on — unified facade re-exporting velox-engine, velox-base, and velox-component"
 
 [features]
-default = ["gpu", "winit", "component", "canvas"]
+default = ["gpu", "winit", "swash", "component", "canvas"]
 
 # 运行时与窗口（纯 Rust 平台桥接 wayland / android / ios / harmony / web 随 std 自动可用）
 std = ["velox-engine/std", "velox-base?/std", "velox-component?/std"]

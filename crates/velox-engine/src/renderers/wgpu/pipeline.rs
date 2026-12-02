@@ -32,7 +32,7 @@ use crate::renderers::software::{ops_have_layers_or_blend, snap_bounds_region_sc
 
 const SDF_WGSL: &str = include_str!("shader.wgsl");
 const INITIAL_INSTANCE_CAPACITY: usize = 512;
-const MAX_TEXT_LAYOUT_CACHE_ENTRIES: usize = 512;
+const MAX_TEXT_LAYOUT_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 struct TextLayoutKey {
@@ -50,6 +50,7 @@ struct ShapedGlyphPos {
     ch: char,
     rel_x: i16,
     rel_y: i16,
+    subpx_x: u8,
 }
 
 struct CachedTextLayout {
@@ -276,6 +277,7 @@ pub struct WgpuRenderer {
     /// 单 Pass 路径的 Z-order 交错分段：`(prim_start, prim_end, slug_start, slug_end)`（无 Slug 文本时为空，零开销）。
     ui_slug_segments: Vec<(u32, u32, u32, u32)>,
     pipeline_cache: Option<Arc<super::pso_cache::DiskPipelineCache>>,
+    bg_slug_rx: Option<std::sync::mpsc::Receiver<super::slug_glyph::SlugTextEngine>>,
     bg_effects_rx: Option<std::sync::mpsc::Receiver<GpuEffectsEngine>>,
     bg_canvas_rx: Option<std::sync::mpsc::Receiver<super::canvas_pipeline::CanvasGpuEngine>>,
     external_textures: HashMap<ExternalTextureId, ExternalTextureEntry>,
@@ -290,28 +292,77 @@ pub struct WgpuRenderer {
     sprite_scratch: Vec<Rgba8888>,
     #[cfg(not(target_endian = "little"))]
     sprite_bytes_scratch: Vec<u8>,
-    text_layout_cache: HashMap<TextLayoutKey, Arc<CachedTextLayout>>,
+    text_layout_cache: HashMap<TextLayoutKey, (u64, Arc<CachedTextLayout>)>,
+    text_layout_epoch: u64,
     text_layout_hits: u64,
     target_is_srgb: bool,
+    lcd_subpixel: bool,
 }
 
 impl WgpuRenderer {
     /// 基于已有 `wgpu::Device` 与目标表面像素格式创建 2D SDF 渲染管线。
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        Self::new_with_cache(device, target_format, None)
+        Self::new_with_options(device, target_format, None, false)
     }
 
-    /// 基于已有 `wgpu::Device`、目标表面像素格式与可选持久化磁盘 `PipelineCache` 创建 2D SDF 渲染管线。
+    /// 基于已有 `wgpu::Device`、目标表面像素格式与可选持久化磁盘 `PipelineCache` 创建 2D SDF 渲染管线（默认单源灰度抗锯齿）。
     pub(crate) fn new_with_cache(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
         pipeline_cache: Option<Arc<super::pso_cache::DiskPipelineCache>>,
     ) -> Self {
+        Self::new_with_options(device, target_format, pipeline_cache, false)
+    }
+
+    /// 面向桌面窗口创建启用硬件 ClearType LCD RGB 亚像素抗锯齿（`DUAL_SOURCE_BLENDING`）的 2D SDF 渲染管线；
+    /// 若硬件或特性不支持则自动零感回退至单源灰度抗锯齿。
+    pub(crate) fn new_window_with_cache(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        pipeline_cache: Option<Arc<super::pso_cache::DiskPipelineCache>>,
+    ) -> Self {
+        Self::new_with_options(device, target_format, pipeline_cache, true)
+    }
+
+    pub(crate) fn new_with_options(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        pipeline_cache: Option<Arc<super::pso_cache::DiskPipelineCache>>,
+        request_lcd_subpixel: bool,
+    ) -> Self {
         let trace = std::env::var_os("VELOX_STARTUP_TRACE").is_some();
         let t0 = std::time::Instant::now();
+        let lcd_subpixel = request_lcd_subpixel
+            && cfg!(feature = "swash")
+            && device
+                .features()
+                .contains(wgpu::Features::DUAL_SOURCE_BLENDING)
+            && std::env::var("VELOX_DISABLE_LCD_TEXT")
+                .map(|v| v == "0" || v.is_empty())
+                .unwrap_or(true);
+        let shader_src = if lcd_subpixel {
+            let mut s = String::with_capacity(SDF_WGSL.len() + 256);
+            s.push_str("enable dual_source_blending;\n");
+            s.push_str(SDF_WGSL);
+            s.push_str(
+                "\nstruct DualFragOut {\n    @location(0) @blend_src(0) color: vec4<f32>,\n    @location(0) @blend_src(1) blend: vec4<f32>,\n};\n@fragment\nfn fs_main(in: VsOut) -> DualFragOut {\n    let r = fs_eval(in);\n    return DualFragOut(r.color, r.mask);\n}\n",
+            );
+            s
+        } else {
+            let mut s = String::with_capacity(SDF_WGSL.len() + 128);
+            s.push_str(SDF_WGSL);
+            s.push_str(
+                "\n@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n    return fs_eval(in).color;\n}\n",
+            );
+            s
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("velox_wgpu_2d_shader"),
-            source: wgpu::ShaderSource::Wgsl(SDF_WGSL.into()),
+            label: Some(if lcd_subpixel {
+                "velox_wgpu_2d_shader_lcd"
+            } else {
+                "velox_wgpu_2d_shader"
+            }),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
         let t_shader = t0.elapsed();
 
@@ -391,8 +442,29 @@ impl WgpuRenderer {
             immediate_size: 0,
         });
 
+        let blend_state = if lcd_subpixel {
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrc1Alpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }
+        } else {
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+        };
+
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("velox_wgpu_2d_pipeline"),
+            label: Some(if lcd_subpixel {
+                "velox_wgpu_2d_pipeline_lcd"
+            } else {
+                "velox_wgpu_2d_pipeline"
+            }),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -417,7 +489,7 @@ impl WgpuRenderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    blend: Some(blend_state),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -460,7 +532,7 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
-        let glyph_atlas = GlyphAtlas::new(device, GLYPH_ATLAS_INIT_SIZE);
+        let glyph_atlas = GlyphAtlas::new(device, GLYPH_ATLAS_INIT_SIZE, lcd_subpixel);
         let sprite_atlas = SpriteAtlas::new(device, 1);
         let ramp_atlas = GradientRampAtlas::new(device);
         let bind_group = Self::create_bind_group(
@@ -495,6 +567,7 @@ impl WgpuRenderer {
             slug_text_threshold_px: DEFAULT_SLUG_TEXT_THRESHOLD_PX,
             ui_slug_segments: Vec::new(),
             pipeline_cache,
+            bg_slug_rx: None,
             bg_effects_rx: None,
             bg_canvas_rx: None,
             external_textures: HashMap::new(),
@@ -509,8 +582,10 @@ impl WgpuRenderer {
             #[cfg(not(target_endian = "little"))]
             sprite_bytes_scratch: Vec::new(),
             text_layout_cache: HashMap::with_capacity(64),
+            text_layout_epoch: 0,
             text_layout_hits: 0,
             target_is_srgb: target_format.is_srgb(),
+            lcd_subpixel,
         }
     }
 
@@ -582,6 +657,12 @@ impl WgpuRenderer {
                 },
             ],
         })
+    }
+
+    /// 返回当前是否已启用硬件 ClearType LCD RGB 亚像素抗锯齿（`DUAL_SOURCE_BLENDING`）。
+    #[inline]
+    pub const fn lcd_subpixel_enabled(&self) -> bool {
+        self.lcd_subpixel
     }
 
     /// 返回最近一帧合批提交的 [`GpuPrimitive`] 实例数量。
@@ -715,12 +796,13 @@ impl WgpuRenderer {
             .is_some_and(|c| c.loaded_from_disk())
     }
 
-    /// 在低优先级后台线程异步预编译 `GpuEffectsEngine`（Dual Kawase / 混合模式）与 `CanvasGpuEngine` PSO，
-    /// 首屏不阻塞且消除首次切换至特效或交互画布页时的主线程同步编译卡顿。
+    /// 在低优先级后台线程异步预编译 `SlugTextEngine`（大字号矢量曲线文本）、`GpuEffectsEngine`（Dual Kawase / 混合模式）
+    /// 与 `CanvasGpuEngine` PSO，首屏不阻塞且消除首次切换至大标题/特效/画布页时的主线程同步编译卡顿。
     pub fn spawn_background_pipeline_warmup(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let need_slug = self.ui_slug_engine.is_none() && self.bg_slug_rx.is_none();
         let need_effects = self.effects.is_none() && self.bg_effects_rx.is_none();
         let need_canvas = self.canvas_engine.is_none() && self.bg_canvas_rx.is_none();
-        if !need_effects && !need_canvas {
+        if !need_slug && !need_effects && !need_canvas {
             return;
         }
         struct WarmupPayload {
@@ -728,6 +810,7 @@ impl WgpuRenderer {
             queue: wgpu::Queue,
             fmt: wgpu::TextureFormat,
             cache: Option<Arc<super::pso_cache::DiskPipelineCache>>,
+            slug_tx: Option<std::sync::mpsc::Sender<super::slug_glyph::SlugTextEngine>>,
             fx_tx: Option<std::sync::mpsc::Sender<GpuEffectsEngine>>,
             cv_tx: Option<std::sync::mpsc::Sender<super::canvas_pipeline::CanvasGpuEngine>>,
         }
@@ -739,6 +822,13 @@ impl WgpuRenderer {
             queue: queue.clone(),
             fmt: self.target_format,
             cache: self.pipeline_cache.clone(),
+            slug_tx: if need_slug {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.bg_slug_rx = Some(rx);
+                Some(tx)
+            } else {
+                None
+            },
             fx_tx: if need_effects {
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.bg_effects_rx = Some(rx);
@@ -763,8 +853,25 @@ impl WgpuRenderer {
                 let trace = std::env::var_os("VELOX_STARTUP_TRACE").is_some();
                 let t0 = std::time::Instant::now();
                 let raw_cache = payload.cache.as_deref().map(|c| c.wgpu_cache());
+                if let Some(tx) = payload.slug_tx {
+                    let slug = super::slug_glyph::SlugTextEngine::new(
+                        &payload.device,
+                        payload.fmt,
+                        raw_cache,
+                    );
+                    if let Some(c) = &payload.cache {
+                        c.persist();
+                    }
+                    let _ = tx.send(slug);
+                }
+                let t_slug = t0.elapsed();
                 if let Some(tx) = payload.fx_tx {
-                    let fx = GpuEffectsEngine::new(&payload.device, &payload.queue, payload.fmt, raw_cache);
+                    let fx = GpuEffectsEngine::new(
+                        &payload.device,
+                        &payload.queue,
+                        payload.fmt,
+                        raw_cache,
+                    );
                     if let Some(c) = &payload.cache {
                         c.persist();
                     }
@@ -785,8 +892,9 @@ impl WgpuRenderer {
                 if trace {
                     let t_all = t0.elapsed();
                     std::println!(
-                        "[VELOX_STARTUP_TRACE] async bg sub-pipeline warmup: effects={:.1}ms, canvas=+{:.1}ms, total={:.1}ms",
-                        t_fx.as_secs_f64() * 1000.0,
+                        "[VELOX_STARTUP_TRACE] async bg sub-pipeline warmup: slug={:.1}ms, effects=+{:.1}ms, canvas=+{:.1}ms, total={:.1}ms",
+                        t_slug.as_secs_f64() * 1000.0,
+                        (t_fx - t_slug).as_secs_f64() * 1000.0,
                         (t_all - t_fx).as_secs_f64() * 1000.0,
                         t_all.as_secs_f64() * 1000.0,
                     );
@@ -794,8 +902,22 @@ impl WgpuRenderer {
             });
     }
 
-    /// 非阻塞收割已在后台线程预热完毕的特效与画布子引擎（0.0ms）。
+    /// 非阻塞收割已在后台线程预热完毕的曲线字形、特效与画布子引擎（0.0ms）。
     pub(crate) fn poll_warmed_subengines(&mut self) {
+        if self.ui_slug_engine.is_none() {
+            if let Some(rx) = &self.bg_slug_rx {
+                match rx.try_recv() {
+                    Ok(slug) => {
+                        self.ui_slug_engine = Some(slug);
+                        self.bg_slug_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.bg_slug_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+        }
         if self.effects.is_none() {
             if let Some(rx) = &self.bg_effects_rx {
                 match rx.try_recv() {
@@ -826,8 +948,85 @@ impl WgpuRenderer {
         }
     }
 
+    /// 确保 `ui_slug_engine` 已就绪：若后台预热线程已在编译中，直接收割复用而绝不重复同步编译第二份。
+    fn ensure_ui_slug_engine(&mut self, device: &wgpu::Device) {
+        self.poll_warmed_subengines();
+        if self.ui_slug_engine.is_some() {
+            return;
+        }
+        if let Some(rx) = self.bg_slug_rx.take() {
+            if let Ok(slug) = rx.recv() {
+                self.ui_slug_engine = Some(slug);
+                return;
+            }
+        }
+        let raw_cache = self.pipeline_cache.as_deref().map(|c| c.wgpu_cache());
+        self.ui_slug_engine = Some(super::slug_glyph::SlugTextEngine::new(
+            device,
+            self.target_format,
+            raw_cache,
+        ));
+        if let Some(c) = &self.pipeline_cache {
+            c.persist();
+        }
+    }
+
+    /// 确保 `effects` 已就绪：若后台预热线程已在编译中，直接收割复用而绝不重复同步编译第二份。
+    fn ensure_effects_engine(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.poll_warmed_subengines();
+        if self.effects.is_some() {
+            return;
+        }
+        if let Some(rx) = self.bg_effects_rx.take() {
+            if let Ok(fx) = rx.recv() {
+                self.effects = Some(fx);
+                return;
+            }
+        }
+        let raw_cache = self.pipeline_cache.as_deref().map(|c| c.wgpu_cache());
+        self.effects = Some(GpuEffectsEngine::new(
+            device,
+            queue,
+            self.target_format,
+            raw_cache,
+        ));
+        if let Some(c) = &self.pipeline_cache {
+            c.persist();
+        }
+    }
+
+    /// 确保 `canvas_engine` 已就绪：若后台预热线程已在编译中，直接收割复用而绝不重复同步编译第二份。
+    fn ensure_canvas_engine(&mut self, device: &wgpu::Device) {
+        self.poll_warmed_subengines();
+        if self.canvas_engine.is_some() {
+            return;
+        }
+        if let Some(rx) = self.bg_canvas_rx.take() {
+            if let Ok(cv) = rx.recv() {
+                self.canvas_engine = Some(cv);
+                return;
+            }
+        }
+        let raw_cache = self.pipeline_cache.as_deref().map(|c| c.wgpu_cache());
+        self.canvas_engine = Some(super::canvas_pipeline::CanvasGpuEngine::new(
+            device,
+            self.target_format,
+            raw_cache,
+        ));
+        if let Some(c) = &self.pipeline_cache {
+            c.persist();
+        }
+    }
+
     /// 等待后台子管线预热线程完成并收割结果（主要用于测试基准验证或应用显式预热屏障）。
     pub fn wait_background_pipeline_warmup(&mut self) {
+        if let Some(rx) = self.bg_slug_rx.take() {
+            if let Ok(slug) = rx.recv() {
+                if self.ui_slug_engine.is_none() {
+                    self.ui_slug_engine = Some(slug);
+                }
+            }
+        }
         if let Some(rx) = self.bg_effects_rx.take() {
             if let Ok(fx) = rx.recv() {
                 if self.effects.is_none() {
@@ -1374,8 +1573,8 @@ impl WgpuRenderer {
                 let sb = Region::new(
                     sb_f[0] as i16,
                     sb_f[1] as i16,
-                    sb_f[2] as i16,
-                    sb_f[3] as i16,
+                    sb_f[2].round() as i16,
+                    sb_f[3].round() as i16,
                 );
                 let sc = Region::new(
                     sc_f[0] as i16,
@@ -1537,19 +1736,7 @@ impl WgpuRenderer {
                             && !shaped_runs.is_empty()
                             && (rt.nowrap || total_adv <= sb_f[2] + tol)
                         {
-                            if self.ui_slug_engine.is_none() {
-                                let raw_cache =
-                                    self.pipeline_cache.as_deref().map(|c| c.wgpu_cache());
-                                self.ui_slug_engine =
-                                    Some(super::slug_glyph::SlugTextEngine::new(
-                                        device,
-                                        self.target_format,
-                                        raw_cache,
-                                    ));
-                                if let Some(c) = &self.pipeline_cache {
-                                    c.persist();
-                                }
-                            }
+                            self.ensure_ui_slug_engine(device);
                             let is_srgb = self.target_is_srgb;
                             let mut slug = self.ui_slug_engine.take().unwrap();
                             let align_x = match rt.align {
@@ -2065,8 +2252,9 @@ impl WgpuRenderer {
             text_flags,
             use_ttf,
         };
-        if let Some(hit) = self.text_layout_cache.get(&key) {
+        if let Some((last_used, hit)) = self.text_layout_cache.get_mut(&key) {
             if hit.text.as_str() == text {
+                *last_used = self.text_layout_epoch;
                 self.text_layout_hits = self.text_layout_hits.wrapping_add(1);
                 return Arc::clone(hit);
             }
@@ -2155,20 +2343,24 @@ impl WgpuRenderer {
                             });
                     if need_ellipsis && pen_x + adv_f > max_x_before_dots_f + 0.01 {
                         for _ in 0..3 {
+                            let qx = (pen_x * 4.0).round() as i32;
                             glyphs.push(ShapedGlyphPos {
                                 ch: '.',
-                                rel_x: pen_x.round() as i16,
+                                rel_x: qx.div_euclid(4).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                                 rel_y,
+                                subpx_x: qx.rem_euclid(4) as u8,
                             });
                             pen_x += dot_adv_f;
                         }
                         break;
                     }
                     if ch != ' ' {
+                        let qx = (pen_x * 4.0).round() as i32;
                         glyphs.push(ShapedGlyphPos {
                             ch,
-                            rel_x: pen_x.round() as i16,
+                            rel_x: qx.div_euclid(4).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                             rel_y,
+                            subpx_x: qx.rem_euclid(4) as u8,
                         });
                     }
                     pen_x += adv_f;
@@ -2189,13 +2381,19 @@ impl WgpuRenderer {
                                 ch: '.',
                                 rel_x,
                                 rel_y,
+                                subpx_x: 0,
                             });
                             rel_x = rel_x.saturating_add(dot_w);
                         }
                         break;
                     }
                     if ch != ' ' {
-                        glyphs.push(ShapedGlyphPos { ch, rel_x, rel_y });
+                        glyphs.push(ShapedGlyphPos {
+                            ch,
+                            rel_x,
+                            rel_y,
+                            subpx_x: 0,
+                        });
                     }
                     rel_x = rel_x.saturating_add(adv);
                     prev_ch = Some(ch);
@@ -2209,9 +2407,16 @@ impl WgpuRenderer {
             glyphs,
         });
         if self.text_layout_cache.len() >= MAX_TEXT_LAYOUT_CACHE_ENTRIES {
-            self.text_layout_cache.clear();
+            let cur_epoch = self.text_layout_epoch;
+            self.text_layout_cache
+                .retain(|_, (last_used, _)| cur_epoch.saturating_sub(*last_used) <= 4);
+            if self.text_layout_cache.len() >= MAX_TEXT_LAYOUT_CACHE_ENTRIES {
+                self.text_layout_cache
+                    .retain(|_, (last_used, _)| *last_used == cur_epoch);
+            }
         }
-        self.text_layout_cache.insert(key, Arc::clone(&built));
+        self.text_layout_cache
+            .insert(key, (self.text_layout_epoch, Arc::clone(&built)));
         built
     }
 
@@ -2269,17 +2474,7 @@ impl WgpuRenderer {
                 ) {
                     let tol = (render_fs * 0.25).max(4.0);
                     if is_nowrap || run.total_advance <= (bounds.w as f32) + tol {
-                        if self.ui_slug_engine.is_none() {
-                            let raw_cache = self.pipeline_cache.as_deref().map(|c| c.wgpu_cache());
-                            self.ui_slug_engine = Some(super::slug_glyph::SlugTextEngine::new(
-                                device,
-                                self.target_format,
-                                raw_cache,
-                            ));
-                            if let Some(c) = &self.pipeline_cache {
-                                c.persist();
-                            }
-                        }
+                        self.ensure_ui_slug_engine(device);
                         let is_srgb = self.target_is_srgb;
                         let mut slug = self.ui_slug_engine.take().unwrap();
                         let line_h = (render_fs.round() as i16).max(8);
@@ -2330,22 +2525,14 @@ impl WgpuRenderer {
             .saturating_add(bounds.h.saturating_sub(layout.total_h).max(0) >> 1);
 
         if route_to_slug {
-            if self.ui_slug_engine.is_none() {
-                let raw_cache = self.pipeline_cache.as_deref().map(|c| c.wgpu_cache());
-                self.ui_slug_engine = Some(super::slug_glyph::SlugTextEngine::new(
-                    device,
-                    self.target_format,
-                    raw_cache,
-                ));
-                if let Some(c) = &self.pipeline_cache {
-                    c.persist();
-                }
-            }
+            self.ensure_ui_slug_engine(device);
             let is_srgb = self.target_is_srgb;
             let mut slug = self.ui_slug_engine.take().unwrap();
             let mut ok = true;
             for g in &layout.glyphs {
-                let pen_x = (bounds.x.saturating_add(g.rel_x) as f32) + slug_offset_x;
+                let pen_x = (bounds.x.saturating_add(g.rel_x) as f32)
+                    + (g.subpx_x as f32) * 0.25
+                    + slug_offset_x;
                 let baseline_y = (top_y.saturating_add(g.rel_y) as f32) + slug_offset_y;
                 if !slug.push_ui_glyph(
                     g.ch,
@@ -2359,10 +2546,13 @@ impl WgpuRenderer {
                     is_srgb,
                 ) {
                     // 无 TTF 矢量轮廓字符（例如彩色 Emoji）自动回退单字到位图字形图集，绝不丢字
-                    let Some(entry) = self
-                        .glyph_atlas
-                        .get_or_insert(queue, g.ch, font_size_q4, use_ttf)
-                    else {
+                    let Some(entry) = self.glyph_atlas.get_or_insert_subpx(
+                        queue,
+                        g.ch,
+                        font_size_q4,
+                        g.subpx_x,
+                        use_ttf,
+                    ) else {
                         ok = false;
                         break;
                     };
@@ -2405,10 +2595,13 @@ impl WgpuRenderer {
         }
 
         for g in &layout.glyphs {
-            let Some(entry) = self
-                .glyph_atlas
-                .get_or_insert(queue, g.ch, font_size_q4, use_ttf)
-            else {
+            let Some(entry) = self.glyph_atlas.get_or_insert_subpx(
+                queue,
+                g.ch,
+                font_size_q4,
+                g.subpx_x,
+                use_ttf,
+            ) else {
                 return false;
             };
             if entry.width > 0 && entry.height > 0 {
@@ -2519,6 +2712,8 @@ impl WgpuRenderer {
         clear_color: wgpu::Color,
         damage_hints: Option<&[Region]>,
     ) {
+        self.text_layout_epoch = self.text_layout_epoch.wrapping_add(1);
+        self.poll_warmed_subengines();
         if ops_have_layers_or_blend(ops) && !viewport.is_empty() {
             self.render_to_view_multi_pass(
                 device,
@@ -2595,7 +2790,7 @@ impl WgpuRenderer {
             uniform: ViewportUniform {
                 size: [phys_width.max(1) as f32, phys_height.max(1) as f32],
                 is_srgb: if self.target_is_srgb { 1.0 } else { 0.0 },
-                _pad: 0.0,
+                lcd_glyph: if self.lcd_subpixel { 1.0 } else { 0.0 },
             },
             _pad: [0u8; 256 - core::mem::size_of::<ViewportUniform>()],
         };
@@ -2703,6 +2898,7 @@ impl WgpuRenderer {
         clear_color: wgpu::Color,
         post_copy: Option<(&wgpu::Texture, &wgpu::Texture)>,
     ) -> bool {
+        self.text_layout_epoch = self.text_layout_epoch.wrapping_add(1);
         let pw = phys_width.max(1);
         let ph = phys_height.max(1);
         let submit_copy_only = |src_tex: &wgpu::Texture, dst_tex: &wgpu::Texture| {
@@ -2872,7 +3068,7 @@ impl WgpuRenderer {
             uniform: ViewportUniform {
                 size: [pw as f32, ph as f32],
                 is_srgb: if self.target_is_srgb { 1.0 } else { 0.0 },
-                _pad: 0.0,
+                lcd_glyph: if self.lcd_subpixel { 1.0 } else { 0.0 },
             },
             _pad: [0u8; 256 - core::mem::size_of::<ViewportUniform>()],
         };
@@ -2969,18 +3165,13 @@ impl WgpuRenderer {
         let use_ttf = crate::display::ttf_atlas::has_system_font();
         let is_srgb = self.target_is_srgb;
 
-        self.poll_warmed_subengines();
-        if self.effects.is_none() {
-            let raw_cache = self.pipeline_cache.as_deref().map(|c| c.wgpu_cache());
-            self.effects = Some(GpuEffectsEngine::new(
-                device,
-                queue,
-                self.target_format,
-                raw_cache,
-            ));
-            if let Some(c) = &self.pipeline_cache {
-                c.persist();
-            }
+        self.ensure_effects_engine(device, queue);
+        if ops
+            .iter()
+            .any(|op| matches!(op.payload, DrawPayload::SceneCanvas(_)))
+        {
+            self.ensure_canvas_engine(device);
+            self.ensure_ui_slug_engine(device);
         }
 
         let mut bind_group_dirty = false;
@@ -3117,7 +3308,7 @@ impl WgpuRenderer {
             uniform: ViewportUniform {
                 size: [root_tex_sz.0 as f32, root_tex_sz.1 as f32],
                 is_srgb: if is_srgb { 1.0 } else { 0.0 },
-                _pad: 0.0,
+                lcd_glyph: if self.lcd_subpixel { 1.0 } else { 0.0 },
             },
             _pad: [0u8; 256 - core::mem::size_of::<ViewportUniform>()],
         });
@@ -3368,7 +3559,7 @@ impl WgpuRenderer {
                             uniform: ViewportUniform {
                                 size: [ltex_sz.0 as f32, ltex_sz.1 as f32],
                                 is_srgb: if is_srgb { 1.0 } else { 0.0 },
-                                _pad: 0.0,
+                                lcd_glyph: if self.lcd_subpixel { 1.0 } else { 0.0 },
                             },
                             _pad: [0u8; 256 - core::mem::size_of::<ViewportUniform>()],
                         });
@@ -3706,7 +3897,7 @@ impl WgpuRenderer {
                             uniform: ViewportUniform {
                                 size: [tmp_sz.0 as f32, tmp_sz.1 as f32],
                                 is_srgb: if is_srgb { 1.0 } else { 0.0 },
-                                _pad: 0.0,
+                                lcd_glyph: if self.lcd_subpixel { 1.0 } else { 0.0 },
                             },
                             _pad: [0u8; 256 - core::mem::size_of::<ViewportUniform>()],
                         });
@@ -4219,7 +4410,7 @@ impl WgpuRenderer {
             uniform: ViewportUniform {
                 size: [pw as f32, ph as f32],
                 is_srgb: if self.target_is_srgb { 1.0 } else { 0.0 },
-                _pad: 0.0,
+                lcd_glyph: if self.lcd_subpixel { 1.0 } else { 0.0 },
             },
             _pad: [0u8; 256 - core::mem::size_of::<ViewportUniform>()],
         };
@@ -4232,17 +4423,9 @@ impl WgpuRenderer {
 
         let mut cleared = false;
         let is_srgb = self.target_is_srgb;
-        self.poll_warmed_subengines();
-        let raw_cache = self.pipeline_cache.as_deref().map(|c| c.wgpu_cache());
-        let had_canvas = self.canvas_engine.is_some();
-        let mut canvas_eng = self.canvas_engine.take().unwrap_or_else(|| {
-            super::canvas_pipeline::CanvasGpuEngine::new(device, self.target_format, raw_cache)
-        });
-        if !had_canvas {
-            if let Some(c) = &self.pipeline_cache {
-                c.persist();
-            }
-        }
+        self.ensure_canvas_engine(device);
+        self.ensure_ui_slug_engine(device);
+        let mut canvas_eng = self.canvas_engine.take().unwrap();
 
         for step in &steps {
             match *step {
@@ -4328,13 +4511,7 @@ impl WgpuRenderer {
                         });
                     }
                     if let DrawPayload::SceneCanvas(spec) = ops[op_idx].payload {
-                        let slug_eng = self.ui_slug_engine.get_or_insert_with(|| {
-                            super::slug_glyph::SlugTextEngine::new(
-                                device,
-                                self.target_format,
-                                raw_cache,
-                            )
-                        });
+                        let slug_eng = self.ui_slug_engine.as_mut().unwrap();
                         canvas_eng.render_canvas(
                             device,
                             queue,

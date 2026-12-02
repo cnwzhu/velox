@@ -14,7 +14,7 @@ use winit::window::{CursorIcon, ResizeDirection, Theme as WinitTheme};
 
 #[cfg(feature = "winit")]
 use super::policy::{
-    coalesce_pending_resize, compute_animation_dt_ms, physical_to_logical_coord,
+    advance_animation_dt_ms, coalesce_pending_resize, physical_to_logical_coord,
     should_skip_redraw, to_winit_cursor,
 };
 #[cfg(feature = "winit")]
@@ -80,12 +80,16 @@ impl WinitWindowSlot {
                     self.last_focus_lost_at = Some(Instant::now());
                 }
             }
+            WindowEvent::Moved(_) => {
+                self.refresh_monitor_period();
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                // 立即更新指针/触控输入换算倍率，防止在合并重绘前到达的 CursorMoved/MouseInput
-                // 仍按旧 DPI 换算导致自定义标题栏按钮与拖拽命中偏移。
+                // 立即更新指针/触控输入换算倍率与显示器刷新周期，防止在合并重绘前到达的
+                // CursorMoved/MouseInput 仍按旧 DPI 换算导致自定义标题栏按钮与拖拽命中偏移。
                 if !self.dpi_scale_explicit {
                     self.input_scale_factor = (scale_factor as f32).clamp(0.5, 4.0);
                 }
+                self.refresh_monitor_period();
                 let inner = self.window.inner_size();
                 let target_w = if inner.width > 0 {
                     inner.width
@@ -103,7 +107,7 @@ impl WinitWindowSlot {
                     target_h,
                     Some(scale_factor),
                 );
-                self.window.request_redraw();
+                self.request_redraw();
             }
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
@@ -126,7 +130,7 @@ impl WinitWindowSlot {
                 }
                 // 仅合并记录目标尺寸，推迟到 RedrawRequested 绘制前一次性执行 sync_window_dimensions / surface.configure()
                 coalesce_pending_resize(&mut self.pending_resize, size.width, size.height, None);
-                self.window.request_redraw();
+                self.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let px = physical_to_logical_coord(position.x, self.input_scale_factor);
@@ -144,7 +148,7 @@ impl WinitWindowSlot {
                         self.sync_cursor_shape();
                     }
                     if self.mouse_down || self.core.needs_redraw() {
-                        self.window.request_redraw();
+                        self.request_redraw();
                     }
                 }
             }
@@ -153,7 +157,7 @@ impl WinitWindowSlot {
                 let changed = self.core.dispatch_pointer_leave();
                 self.sync_cursor_shape();
                 if changed {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
             }
             WindowEvent::MouseInput {
@@ -202,7 +206,7 @@ impl WinitWindowSlot {
                 }
                 self.sync_cursor_shape();
                 if self.core.needs_redraw() {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
                 self.sync_ime_cursor_area();
             }
@@ -228,7 +232,7 @@ impl WinitWindowSlot {
                     }
                 }
                 if self.core.needs_redraw() {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
                 self.sync_ime_cursor_area();
             }
@@ -248,7 +252,7 @@ impl WinitWindowSlot {
                             && py >= 0
                             && py < self.csd_titlebar_height;
                         if self.core.needs_redraw() {
-                            self.window.request_redraw();
+                            self.request_redraw();
                         }
                     }
                     ElementState::Released => {
@@ -285,7 +289,7 @@ impl WinitWindowSlot {
                         }
                     }
                     if self.core.needs_redraw() {
-                        self.window.request_redraw();
+                        self.request_redraw();
                     }
                 }
             }
@@ -390,7 +394,7 @@ impl WinitWindowSlot {
                     _ => {}
                 }
                 if self.core.needs_redraw() {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
                 self.sync_ime_cursor_area();
             }
@@ -406,31 +410,31 @@ impl WinitWindowSlot {
                 };
                 self.sync_ime_cursor_area();
                 if changed || self.core.needs_redraw() {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
             }
             WindowEvent::ThemeChanged(theme) => {
                 let dark = matches!(theme, WinitTheme::Dark);
                 if self.core.dispatch_event(InputEvent::SystemThemeChanged { dark }) {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
             }
             WindowEvent::HoveredFile(_) => {
                 let (x, y) = self.cursor_pos;
                 if self.core.dispatch_file_hover(x, y) {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
             }
             WindowEvent::HoveredFileCancelled => {
                 if self.core.dispatch_file_hover_cancelled() {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
             }
             WindowEvent::DroppedFile(path) => {
                 // 缓冲同批次拖入的多个文件，待本轮 OS 事件批末合并为单次原子 `FileDropEvent` 派发
                 self.pending_drop_pos = self.cursor_pos;
                 self.pending_dropped_files.push(path);
-                self.window.request_redraw();
+                self.request_redraw();
             }
             WindowEvent::PinchGesture { delta, .. } => {
                 let (x, y) = self.cursor_pos;
@@ -442,7 +446,7 @@ impl WinitWindowSlot {
                     y,
                     delta_scale_x1000: d,
                 }) {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
             }
             WindowEvent::RotationGesture { delta, .. } => {
@@ -455,7 +459,7 @@ impl WinitWindowSlot {
                     y,
                     delta_deg10: d,
                 }) {
-                    self.window.request_redraw();
+                    self.request_redraw();
                 }
             }
             WindowEvent::Occluded(occ) => {
@@ -478,7 +482,7 @@ impl WinitWindowSlot {
                             || !self.pending_gpu_damage.is_empty()
                             || self.core.needs_redraw()
                         {
-                            self.window.request_redraw();
+                            self.request_redraw();
                         }
                     }
                 }
@@ -486,6 +490,7 @@ impl WinitWindowSlot {
                 let _ = occ;
             }
             WindowEvent::RedrawRequested => {
+                self.redraw_queued = false;
                 // 若存在刚刚到达的文件拖放批次，先原子派发再渲染本帧
                 let _ = self.flush_pending_file_drops();
                 let inner = self.window.inner_size();
@@ -496,6 +501,7 @@ impl WinitWindowSlot {
                         self.pending_resize = None;
                     }
                     self.resumed_from_hidden = true;
+                    self.dt_remainder_us = 0;
                     self.frame_trace.reset_chain();
                     #[cfg(feature = "gpu")]
                     {
@@ -518,27 +524,41 @@ impl WinitWindowSlot {
                 }
 
                 let now = Instant::now();
-                let raw_dt = now.duration_since(self.last_tick).as_millis();
-                let nominal_dt: u16 = if self.driver.backend().is_gpu() { 8 } else { 16 };
+                let elapsed_us = now.duration_since(self.last_tick).as_micros();
                 let is_continuous_active_frame = self.was_animating && !self.resumed_from_hidden;
-                let dt_ms = compute_animation_dt_ms(
-                    raw_dt,
-                    nominal_dt,
+                let dt_ms = advance_animation_dt_ms(
+                    elapsed_us,
+                    self.target_pacing_period_us(),
                     self.was_animating,
                     self.resumed_from_hidden,
+                    &mut self.dt_remainder_us,
                 );
                 self.last_tick = now;
                 self.resumed_from_hidden = false;
 
                 let force = self.force_present_once;
                 self.force_present_once = false;
-                let _ = self.render_and_present_frame(
+                let presented = self.render_and_present_frame(
                     dt_ms,
                     false,
                     force,
                     is_continuous_active_frame,
                 );
                 self.was_animating = self.core.needs_redraw();
+                if !self.was_animating {
+                    self.dt_remainder_us = 0;
+                } else if presented && self.uses_gpu_vsync() {
+                    // GPU 硬件加速路径以 AutoVsync 垂直同步作为唯一节拍时钟：
+                    // 本帧提交后直接请求下一帧，彻底消除 8ms 软件定时器与 60/120Hz VSync 互相打拍子。
+                    #[cfg(feature = "gpu")]
+                    let can_continue =
+                        !self.window_occluded && self.gpu_retry_not_before.is_none();
+                    #[cfg(not(feature = "gpu"))]
+                    let can_continue = false;
+                    if can_continue {
+                        self.request_redraw();
+                    }
+                }
             }
             _ => {}
         }

@@ -6,12 +6,235 @@
 //! - **性能监控 HUD**：展示布局求解次数、L2 局部重排命中次数、Pass-4 快径次数、
 //!   `SubView` 缓存命中、Arena 峰值字节数与 `DrawOp`/`HitRegion` 数量。
 
+use crate::arena::{ScratchArena, SmallVec};
 use crate::element::{div, text, Element, IntoElement};
-use crate::engine::VeloxEngine;
+use crate::engine::{VeloxEngine, MAX_DRAW_OPS};
 use crate::fmt;
+use crate::motion::{DrawOp, DrawPayload};
 use crate::pod::FrameScope;
 use crate::solver::Region;
 use crate::style::{Color, Styled};
+
+/// 跨平台实时帧率与分阶段渲染耗时快照（100% `#![no_std]` 零堆 POD，由平台宿主管线每帧更新）。
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub struct FramePerfSnapshot {
+    /// 平滑实时帧率 × 10（例如 `600` = `60.0 FPS`，`0` 表示尚未采集到有效间隔）。
+    pub fps_x10: u16,
+    /// 当前显示器标称刷新率（Hz，例如 `60` / `120` / `144`）。
+    pub refresh_hz: u16,
+    /// 最近两帧呈现真实间隔（微秒）。
+    pub present_gap_us: u32,
+    /// 连续活跃帧呈现间隔 P95（微秒）。
+    pub p95_gap_us: u32,
+    /// 连续活跃帧呈现间隔峰值 Max（微秒）。
+    pub max_gap_us: u32,
+    /// 最近一帧引擎 `step_frame_dt`（视图/布局/指令/脏区）耗时（微秒）。
+    pub step_us: u32,
+    /// 最近一帧渲染后端提交总耗时（微秒，GPU 路径含 `acquire + encode + submit + present`）。
+    pub gpu_us: u32,
+    /// 最近一帧交换链取帧 `get_current_texture()` 耗时（微秒，反映 VSync / 交换链等待）。
+    pub acquire_us: u32,
+    /// 最近一帧 `surface.configure()` 耗时（微秒）。
+    pub configure_us: u32,
+    /// 最近一次非零 `surface.configure()` 耗时（微秒，用于最大化/缩放后持续观察停顿峰值）。
+    pub last_configure_us: u32,
+    /// 累计成功呈现帧数。
+    pub presented_frames: u32,
+    /// 最近一帧是否命中局部脏区增量重绘（`true` = Partial，`false` = Full）。
+    pub partial_repaint: bool,
+    /// 当前是否运行在 GPU 硬件后端（`true` = GPU，`false` = SW）。
+    pub is_gpu_backend: bool,
+}
+
+impl FramePerfSnapshot {
+    /// 全零初始快照（`const fn`，可用于 `#![no_std]` 静态初始化）。
+    pub const ZERO: Self = Self {
+        fps_x10: 0,
+        refresh_hz: 60,
+        present_gap_us: 0,
+        p95_gap_us: 0,
+        max_gap_us: 0,
+        step_us: 0,
+        gpu_us: 0,
+        acquire_us: 0,
+        configure_us: 0,
+        last_configure_us: 0,
+        presented_frames: 0,
+        partial_repaint: false,
+        is_gpu_backend: false,
+    };
+}
+
+/// 在已生成的本帧 `DrawOp` 列表末尾零侵入追加右下角实时帧率与耗时诊断浮层。
+///
+/// 该路径不触发布局重算、不破坏 `Pass-4` 极速快径与 `SubView` 局部缓存，也不产生命中区拦截鼠标点击。
+pub(crate) fn append_perf_hud_ops<'a>(
+    arena: &'a ScratchArena,
+    viewport: Region,
+    perf: &FramePerfSnapshot,
+    frame_path: u8,
+    op_count: usize,
+    out_ops: &mut SmallVec<DrawOp<'a>, MAX_DRAW_OPS>,
+) {
+    if viewport.w < 160 || viewport.h < 60 {
+        return;
+    }
+
+    let path_label = match frame_path {
+        1 => "Pass4",
+        2 => "L2",
+        3 => "Full",
+        _ => "Idle",
+    };
+    let backend_label = if perf.is_gpu_backend { "GPU" } else { "SW" };
+    let repaint_label = if perf.partial_repaint { "Partial" } else { "Full" };
+    let refresh_hz = if perf.refresh_hz > 0 { perf.refresh_hz } else { 60 };
+    let target_us = 1_000_000u32 / (refresh_hz as u32).max(30);
+
+    let (accent_col, border_col) = if perf.configure_us > 0
+        || perf.present_gap_us > (target_us.saturating_mul(18) / 10)
+    {
+        (Color::rgb(248, 113, 113), Color::rgba(248, 113, 113, 210))
+    } else if perf.present_gap_us > (target_us.saturating_mul(125) / 100) {
+        (Color::rgb(251, 191, 36), Color::rgba(251, 191, 36, 200))
+    } else if perf.fps_x10 > 0 {
+        (Color::rgb(74, 222, 128), Color::rgba(74, 222, 128, 185))
+    } else {
+        (Color::rgb(125, 211, 252), Color::rgba(99, 102, 241, 185))
+    };
+
+    let gap_ms_i = perf.present_gap_us / 1_000;
+    let gap_ms_f = (perf.present_gap_us % 1_000) / 100;
+    let p95_ms_i = perf.p95_gap_us / 1_000;
+    let p95_ms_f = (perf.p95_gap_us % 1_000) / 100;
+    let max_ms_i = perf.max_gap_us / 1_000;
+    let max_ms_f = (perf.max_gap_us % 1_000) / 100;
+
+    let line1 = if perf.fps_x10 > 0 {
+        arena.alloc_fmt(format_args!(
+            "{}.{} FPS / {}Hz | gap {}.{}ms | P95 {}.{} max {}.{}ms | {} {} {}",
+            perf.fps_x10 / 10,
+            perf.fps_x10 % 10,
+            refresh_hz,
+            gap_ms_i,
+            gap_ms_f,
+            p95_ms_i,
+            p95_ms_f,
+            max_ms_i,
+            max_ms_f,
+            backend_label,
+            path_label,
+            repaint_label,
+        ))
+    } else {
+        arena.alloc_fmt(format_args!(
+            "--.- FPS / {}Hz | gap {}.{}ms | P95 {}.{} max {}.{}ms | {} {} {}",
+            refresh_hz,
+            gap_ms_i,
+            gap_ms_f,
+            p95_ms_i,
+            p95_ms_f,
+            max_ms_i,
+            max_ms_f,
+            backend_label,
+            path_label,
+            repaint_label,
+        ))
+    };
+
+    let step_i = perf.step_us / 1_000;
+    let step_f = (perf.step_us % 1_000) / 10;
+    let gpu_i = perf.gpu_us / 1_000;
+    let gpu_f = (perf.gpu_us % 1_000) / 10;
+    let acq_i = perf.acquire_us / 1_000;
+    let acq_f = (perf.acquire_us % 1_000) / 10;
+    let cfg_show = if perf.configure_us > 0 {
+        perf.configure_us
+    } else {
+        perf.last_configure_us
+    };
+    let cfg_i = cfg_show / 1_000;
+    let cfg_f = (cfg_show % 1_000) / 100;
+
+    let line2 = if perf.configure_us == 0 && perf.last_configure_us > 0 {
+        arena.alloc_fmt(format_args!(
+            "step {}.{:02}ms | gpu {}.{:02}ms (acq {}.{:02}ms) | lastCfg {}.{}ms | ops {} | #{}",
+            step_i,
+            step_f,
+            gpu_i,
+            gpu_f,
+            acq_i,
+            acq_f,
+            cfg_i,
+            cfg_f,
+            op_count,
+            perf.presented_frames,
+        ))
+    } else {
+        arena.alloc_fmt(format_args!(
+            "step {}.{:02}ms | gpu {}.{:02}ms (acq {}.{:02}ms) | cfg {}.{}ms | ops {} | #{}",
+            step_i,
+            step_f,
+            gpu_i,
+            gpu_f,
+            acq_i,
+            acq_f,
+            cfg_i,
+            cfg_f,
+            op_count,
+            perf.presented_frames,
+        ))
+    };
+
+    let box_w: i16 = 424i16.min(viewport.w.saturating_sub(16)).max(144);
+    let box_h: i16 = 44;
+    let box_x = viewport.x.saturating_add(viewport.w.saturating_sub(box_w + 12));
+    let box_y = viewport.y.saturating_add(viewport.h.saturating_sub(box_h + 36));
+    let bg_rect = Region::new(box_x, box_y, box_w, box_h);
+    let text_x = box_x.saturating_add(10);
+    let text_w = box_w.saturating_sub(20).max(40);
+
+    let _ = out_ops.push(DrawOp {
+        id: None,
+        bounds: bg_rect,
+        clip: viewport,
+        clip_radius: 0,
+        subpx_q4: 0,
+        payload: DrawPayload::Quad {
+            bg: Color::rgba(14, 17, 24, 234),
+            bg_grad: Color::rgba(14, 17, 24, 234),
+            border_color: border_col,
+            rounded: 6,
+            border_width: 1,
+        },
+    });
+    let _ = out_ops.push(DrawOp {
+        id: None,
+        bounds: Region::new(text_x, box_y.saturating_add(6), text_w, 15),
+        clip: bg_rect,
+        clip_radius: 0,
+        subpx_q4: 0,
+        payload: DrawPayload::TextRun {
+            text: line1,
+            color: accent_col,
+            font_size: 11,
+            text_flags: 0x08, // Left + nowrap
+        },
+    });
+    let _ = out_ops.push(DrawOp {
+        id: None,
+        bounds: Region::new(text_x, box_y.saturating_add(23), text_w, 15),
+        clip: bg_rect,
+        clip_radius: 0,
+        subpx_q4: 0,
+        payload: DrawPayload::TextRun {
+            text: line2,
+            color: Color::rgb(214, 222, 235),
+            font_size: 11,
+            text_flags: 0x08, // Left + nowrap
+        },
+    });
+}
 
 /// DevTools Inspector 开关配置。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

@@ -13,6 +13,35 @@ use crate::style::Color;
 use super::pipeline::WgpuRenderer;
 use super::{block_on, create_wgpu_instance};
 
+/// 为桌面窗口选择低延迟、零撕裂的 Swapchain 呈现模式：
+/// - 支持通过 `VELOX_PRESENT_MODE`（`mailbox` / `fifo` / `fifo_relaxed` / `immediate`）显式覆盖；
+/// - 默认优先选择 `PresentMode::Mailbox`（Windows DX12 `FLIP_DISCARD` / Vulkan 三缓冲零撕裂），
+///   彻底避免 `Fifo` 在混合刷新率多屏或 DWM 合成波动时阻塞 `get_current_texture()` 导致帧率腰斩；
+/// - 若表面不支持 `Mailbox`，依次回退至 `FifoRelaxed` 与 `AutoVsync`。
+fn select_surface_present_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+    if let Ok(raw) = std::env::var("VELOX_PRESENT_MODE") {
+        let wanted = match raw.trim().to_ascii_lowercase().as_str() {
+            "mailbox" => Some(wgpu::PresentMode::Mailbox),
+            "fifo" | "vsync" => Some(wgpu::PresentMode::Fifo),
+            "fifo_relaxed" | "relaxed" => Some(wgpu::PresentMode::FifoRelaxed),
+            "immediate" | "novsync" => Some(wgpu::PresentMode::Immediate),
+            _ => None,
+        };
+        if let Some(mode) = wanted {
+            if caps.present_modes.contains(&mode) {
+                return mode;
+            }
+        }
+    }
+    if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else if caps.present_modes.contains(&wgpu::PresentMode::FifoRelaxed) {
+        wgpu::PresentMode::FifoRelaxed
+    } else {
+        wgpu::PresentMode::AutoVsync
+    }
+}
+
 /// 后台线程无头预初始化的 `wgpu` 设备与预编译 2D SDF 渲染管线上下文（可跨线程 `Send` 移交主线程）。
 ///
 /// 用于实现「秒开首屏 + 异步后台 GPU 无缝热升舱」：
@@ -51,8 +80,11 @@ impl PreparedWgpuContext {
             ))
             .ok()?
         } else {
+            // 使用 `PowerPreference::None` 遵循 OS/DXGI 主显示器原生 GPU 路由，
+            // 避免双显卡笔记本在独显直连主屏上强选核显引发跨 PCIe 拷贝与 4K 帧率腰斩；
+            // 需要手动指定核显或独显时可通过 `WGPU_POWER_PREFERENCE=low/high` 覆盖。
             block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
+                power_preference: wgpu::PowerPreference::None,
                 compatible_surface: None,
                 force_fallback_adapter: false,
                 ..Default::default()
@@ -82,9 +114,11 @@ impl PreparedWgpuContext {
             eprintln!("[velox::gpu] WGPU uncaptured error: {err:?}");
         }));
 
-        // 桌面端（Windows DX12 / macOS Metal / Linux Vulkan）首选 `Bgra8Unorm`，后台预先完成 WGSL 编译与 PSO 构建
-        let preferred_fmt = wgpu::TextureFormat::Bgra8Unorm;
-        let mut renderer = WgpuRenderer::new_with_cache(&device, preferred_fmt, pso_cache.clone());
+        // 桌面端（Windows DX12 / macOS Metal / Linux Vulkan）首选 `Bgra8UnormSrgb` 以启用物理线性光抗锯齿混合，
+        // 消除非 sRGB 表面上文字与细线边缘的灰暗发虚与洇墨晕散；后台预先完成 WGSL 编译与 PSO 构建。
+        let preferred_fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mut renderer =
+            WgpuRenderer::new_window_with_cache(&device, preferred_fmt, pso_cache.clone());
         // 首屏主 SDF 管线就绪后立即触发 Effects / Canvas 管线的独立后台预热，消除首次切页同步编译停顿
         renderer.spawn_background_pipeline_warmup(&device, &queue);
         let t_ren = t0.elapsed();
@@ -269,11 +303,16 @@ impl PreparedWgpuContext {
         self.device_uuid
     }
 
-    /// 取出预编译的 `WgpuRenderer`（若格式一致）或按指定像素格式即时构建（保留磁盘 PSO 缓存）。
+    /// 取出预编译的 `WgpuRenderer`（若格式一致）或按指定像素格式即时构建（保留磁盘 PSO 缓存并异步预热子管线）。
     pub fn take_or_create_renderer(&mut self, format: wgpu::TextureFormat) -> WgpuRenderer {
         match self.precompiled_renderer.take() {
             Some((fmt, r)) if fmt == format => r,
-            _ => WgpuRenderer::new_with_cache(&self.device, format, self.pso_cache.clone()),
+            _ => {
+                let mut r =
+                    WgpuRenderer::new_window_with_cache(&self.device, format, self.pso_cache.clone());
+                r.spawn_background_pipeline_warmup(&self.device, &self.queue);
+                r
+            }
         }
     }
 
@@ -298,6 +337,8 @@ impl PreparedWgpuContext {
             return None;
         }
         let format = [
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,
         ]
@@ -319,13 +360,14 @@ impl PreparedWgpuContext {
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
         };
+        let present_mode = select_surface_present_mode(&caps);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: surface_usage,
             format,
             width: w,
             height: h,
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 1,
+            present_mode,
+            desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: Vec::new(),
             color_space: wgpu::SurfaceColorSpace::Auto,
@@ -340,7 +382,7 @@ impl PreparedWgpuContext {
                     self.precompiled_renderer = other;
                 }
                 let mut r =
-                    WgpuRenderer::new_with_cache(&self.device, format, self.pso_cache.clone());
+                    WgpuRenderer::new_window_with_cache(&self.device, format, self.pso_cache.clone());
                 r.spawn_background_pipeline_warmup(&self.device, &self.queue);
                 r
             }
@@ -436,10 +478,10 @@ impl WgpuWindowRenderer {
             ))
             .ok()?
         } else {
-            // 桌面 2D SDF UI 优先选择低功耗常驻核显，避免双显卡设备唤醒休眠独显导致 0.8~1.8s 冷启动停顿；
-            // 需要指定独显时可通过 `WGPU_POWER_PREFERENCE=high` 覆盖。
+            // 遵循 OS/DXGI 主显示器原生 GPU 路由，避免双显卡设备跨 PCIe 拷贝；
+            // 需要手动指定时可通过 `WGPU_POWER_PREFERENCE=low/high` 覆盖。
             block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
+                power_preference: wgpu::PowerPreference::None,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
                 ..Default::default()
@@ -455,6 +497,8 @@ impl WgpuWindowRenderer {
 
         let caps = surface.get_capabilities(&adapter);
         let format = [
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,
         ]
@@ -492,13 +536,14 @@ impl WgpuWindowRenderer {
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
         };
+        let present_mode = select_surface_present_mode(&caps);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: surface_usage,
             format,
             width: w,
             height: h,
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 1,
+            present_mode,
+            desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: Vec::new(),
             color_space: wgpu::SurfaceColorSpace::Auto,
@@ -506,7 +551,7 @@ impl WgpuWindowRenderer {
         surface.configure(&device, &surface_config);
         let t_cfg = t0.elapsed();
 
-        let mut renderer = WgpuRenderer::new_with_cache(&device, format, pso_cache);
+        let mut renderer = WgpuRenderer::new_window_with_cache(&device, format, pso_cache);
         renderer.spawn_background_pipeline_warmup(&device, &queue);
         let t_ren = t0.elapsed();
         if trace {
@@ -581,6 +626,8 @@ impl WgpuWindowRenderer {
             return None;
         }
         let format = [
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,
         ]
@@ -602,13 +649,14 @@ impl WgpuWindowRenderer {
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
         };
+        let present_mode = select_surface_present_mode(&caps);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: surface_usage,
             format,
             width: w,
             height: h,
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 1,
+            present_mode,
+            desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: Vec::new(),
             color_space: wgpu::SurfaceColorSpace::Auto,
@@ -618,7 +666,7 @@ impl WgpuWindowRenderer {
         let renderer = match precompiled_renderer {
             Some((fmt, r)) if fmt == format => r,
             _ => {
-                let mut r = WgpuRenderer::new_with_cache(&device, format, pso_cache);
+                let mut r = WgpuRenderer::new_window_with_cache(&device, format, pso_cache);
                 r.spawn_background_pipeline_warmup(&device, &queue);
                 r
             }
@@ -684,6 +732,32 @@ impl WgpuWindowRenderer {
     #[inline]
     pub const fn backend_name(&self) -> &'static str {
         self.backend_name
+    }
+
+    /// 返回当前 Swapchain 激活的呈现模式（如 `Mailbox` / `Fifo` / `AutoVsync`）。
+    #[inline]
+    pub const fn present_mode(&self) -> wgpu::PresentMode {
+        self.surface_config.present_mode
+    }
+
+    /// 当前窗口是否已激活硬件 ClearType LCD RGB 亚像素抗锯齿（`DUAL_SOURCE_BLENDING`）。
+    #[inline]
+    pub const fn lcd_subpixel_enabled(&self) -> bool {
+        self.renderer.lcd_subpixel_enabled()
+    }
+
+    /// 当前 Swapchain 的呈现模式是否依赖驱动级阻塞 VSync 作为帧节拍（`Fifo` / `FifoRelaxed` / `AutoVsync`）。
+    ///
+    /// 返回 `false`（例如 `Mailbox` / `Immediate` 非阻塞三缓冲）时，事件循环将通过亚毫秒高精度定时器
+    /// 按目标帧率节拍调度，既彻底避免 `get_current_texture()` 被 VSync 锁死掉帧，又防止无节流空跑烧卡。
+    #[inline]
+    pub const fn uses_vsync_blocking_present(&self) -> bool {
+        matches!(
+            self.surface_config.present_mode,
+            wgpu::PresentMode::Fifo
+                | wgpu::PresentMode::FifoRelaxed
+                | wgpu::PresentMode::AutoVsync
+        )
     }
 
     /// 返回最近一帧合批渲染的图元总数。

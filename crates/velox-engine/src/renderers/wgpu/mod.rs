@@ -90,7 +90,7 @@ pub(crate) const IDENTITY_XFORM: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 pub(crate) struct ViewportUniform {
     pub(crate) size: [f32; 2],
     pub(crate) is_srgb: f32,
-    pub(crate) _pad: f32,
+    pub(crate) lcd_glyph: f32,
 }
 
 #[inline]
@@ -340,13 +340,42 @@ pub(crate) fn snap_clip(r: Region, scale: f32) -> [f32; 4] {
     ]
 }
 
-/// 创建低内存配置的 `wgpu::Instance`（Windows 默认使用系统 FXC、默认不加载体积庞大的 SDK 验证层，
-/// 需要调试底层图形 API 校验错误时仍可通过 `WGPU_VALIDATION=1` 按需开启）。
+#[cfg(target_os = "windows")]
+fn detect_windows_dxc_path() -> Option<std::string::String> {
+    let mut dirs = std::vec::Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        dirs.push(std::path::PathBuf::from(sys_root).join("System32"));
+    }
+    for dir in dirs {
+        let dxc = dir.join("dxcompiler.dll");
+        let dxil = dir.join("dxil.dll");
+        if dxc.is_file() && dxil.is_file() {
+            if let Some(s) = dxc.to_str() {
+                return Some(std::string::String::from(s));
+            }
+        }
+    }
+    None
+}
+
+/// 创建低内存配置的 `wgpu::Instance`（Windows 优先使用环境变量 `WGPU_DX12_COMPILER` 指定的编译器，
+/// 其次自动探测程序目录/系统目录的 `dxcompiler.dll` + `dxil.dll` 以启用高速 DXC，缺失时安全回退至系统 FXC；
+/// 默认不加载体积庞大的 SDK 验证层，需要调试底层图形 API 校验错误时仍可通过 `WGPU_VALIDATION=1` 按需开启）。
 pub(crate) fn create_wgpu_instance(backends: ::wgpu::Backends) -> ::wgpu::Instance {
     let mut backend_options = ::wgpu::BackendOptions::from_env_or_default();
     #[cfg(target_os = "windows")]
     if ::wgpu::Dx12Compiler::from_env().is_none() {
-        backend_options.dx12.shader_compiler = ::wgpu::Dx12Compiler::Fxc;
+        backend_options.dx12.shader_compiler =
+            if let Some(dxc_path) = detect_windows_dxc_path() {
+                ::wgpu::Dx12Compiler::DynamicDxc { dxc_path }
+            } else {
+                ::wgpu::Dx12Compiler::Fxc
+            };
     }
     ::wgpu::Instance::new(::wgpu::InstanceDescriptor {
         backends,

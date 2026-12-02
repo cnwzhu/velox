@@ -30,7 +30,10 @@ use super::super::shm_driver::{SoftwareSurfaceDriver, WlSurface};
 #[cfg(all(feature = "winit", feature = "gpu"))]
 use super::policy::frame_trace_enabled;
 #[cfg(feature = "winit")]
-use super::policy::{infer_scene_bg, is_color_dark, to_winit_cursor, FrameTraceStats};
+use super::policy::{
+    compute_pacing_period_us, infer_scene_bg, is_color_dark, refresh_period_us_from_millihertz,
+    target_fps_override_period_us, to_winit_cursor, FrameTraceStats,
+};
 #[cfg(feature = "winit")]
 use crate::app::AppWindowId;
 #[cfg(feature = "winit")]
@@ -80,6 +83,12 @@ pub(super) struct WinitWindowSlot {
     pub(super) cursor_pos: (i16, i16),
     pub(super) mouse_down: bool,
     pub(super) last_tick: Instant,
+    /// 亚毫秒帧间隔微秒余数累加器（0..1000），消除 `as_millis()` 截断导致的 60Hz 时钟漂移与抖动。
+    pub(super) dt_remainder_us: u32,
+    /// 当前显示器真实刷新周期（微秒，默认 60Hz = 16_667us），跨屏拖动时动态刷新。
+    pub(super) refresh_period_us: u32,
+    /// 是否已向 OS 提交尚未消费的 `RedrawRequested`，避免重复入队与与 VSync 争拍。
+    pub(super) redraw_queued: bool,
     pub(super) was_animating: bool,
     pub(super) resumed_from_hidden: bool,
     /// 同轮事件批中合并后的待应用尺寸/缩放，推迟到 `RedrawRequested` 绘制前一次性应用。
@@ -102,6 +111,63 @@ pub(super) struct WinitWindowSlot {
 
 #[cfg(feature = "winit")]
 impl WinitWindowSlot {
+    /// 统一请求下一次重绘并标记排队状态。
+    #[inline]
+    pub(super) fn request_redraw(&mut self) {
+        self.redraw_queued = true;
+        self.window.request_redraw();
+    }
+
+    /// 当前窗口是否已绑定依赖硬件阻塞 VSync（`Fifo` / `AutoVsync`）节拍的 GPU Swapchain。
+    #[inline]
+    pub(super) fn uses_gpu_vsync(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_surface
+                .as_ref()
+                .is_some_and(|s| s.uses_vsync_blocking_present())
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
+    /// 当前窗口是否处于 GPU 非阻塞三缓冲（`Mailbox` / `Immediate`）高刷呈现路径。
+    #[inline]
+    pub(super) fn uses_gpu_mailbox(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_surface
+                .as_ref()
+                .is_some_and(|s| !s.uses_vsync_blocking_present())
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
+    /// 返回当前窗口活跃动画的目标帧节拍周期（微秒）。
+    #[inline]
+    pub(super) fn target_pacing_period_us(&self) -> u32 {
+        compute_pacing_period_us(
+            self.refresh_period_us,
+            self.uses_gpu_mailbox(),
+            target_fps_override_period_us(),
+        )
+    }
+
+    /// 刷新当前所在显示器的真实刷新周期（微秒）。
+    #[inline]
+    pub(super) fn refresh_monitor_period(&mut self) {
+        let mhz = self
+            .window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz());
+        self.refresh_period_us = refresh_period_us_from_millihertz(mhz);
+    }
+
     /// 初始化 `softbuffer` 软件呈现表面（仅耗时 ~5ms，用于首屏秒开或无 GPU 回退）。
     pub(super) fn attach_softbuffer_surface(&mut self) {
         self.driver.resize(self.phys_w.max(1), self.phys_h.max(1));
@@ -162,10 +228,16 @@ impl WinitWindowSlot {
             }
 
             println!(
-                "[Velox Winit + wgpu Backend] 窗口 #{:?} 硬件加速已就绪 ({} / {}, scale={:.2}x, 逻辑 {}x{}, 物理 HiDPI {}x{})",
+                "[Velox Winit + wgpu Backend] 窗口 #{} 硬件加速已就绪 ({} / {} / {:?} / {}, scale={:.2}x, 逻辑 {}x{}, 物理 HiDPI {}x{})",
                 self.app_id.0,
                 gpu_surf.adapter_name(),
                 gpu_surf.backend_name(),
+                gpu_surf.present_mode(),
+                if gpu_surf.lcd_subpixel_enabled() {
+                    "ClearType-LCD"
+                } else {
+                    "Grayscale-AA"
+                },
                 self.scale_factor,
                 self.logical_w,
                 self.logical_h,
@@ -178,7 +250,7 @@ impl WinitWindowSlot {
         } else {
             self.attach_softbuffer_surface();
             self.force_present_once = true;
-            self.window.request_redraw();
+            self.request_redraw();
         }
     }
 
@@ -190,7 +262,7 @@ impl WinitWindowSlot {
         let paths = core::mem::take(&mut self.pending_dropped_files);
         let (x, y) = self.pending_drop_pos;
         let _ = self.core.dispatch_file_drop(paths, x, y);
-        self.window.request_redraw();
+        self.request_redraw();
         true
     }
 
@@ -218,14 +290,11 @@ impl WinitWindowSlot {
         #[cfg(feature = "gpu")]
         if let Some(gpu_surf) = &mut self.gpu_surface {
             let trace = frame_trace_enabled();
+            let hud_active = self.core.perf_hud_enabled();
             let viewport = self.core.viewport_region();
             let t_step = Instant::now();
             let curr_damage: Vec<Region> = self.core.step_frame_dt(dt_ms.max(1)).to_vec();
-            let step_us = if trace {
-                t_step.elapsed().as_micros() as u64
-            } else {
-                0
-            };
+            let step_us = t_step.elapsed().as_micros().min(u32::MAX as u128) as u64;
             for r in curr_damage {
                 let clipped = r.intersect(viewport);
                 if clipped.is_empty() {
@@ -275,21 +344,9 @@ impl WinitWindowSlot {
                 scene_bg,
                 submit_damage,
             );
-            let gpu_total_us = if trace {
-                t_gpu.elapsed().as_micros() as u64
-            } else {
-                0
-            };
-            let configure_us = if trace {
-                gpu_surf.take_last_configure_us()
-            } else {
-                0
-            };
-            let acquire_us = if trace {
-                gpu_surf.last_acquire_us()
-            } else {
-                0
-            };
+            let gpu_total_us = t_gpu.elapsed().as_micros().min(u32::MAX as u128) as u64;
+            let configure_us = gpu_surf.take_last_configure_us();
+            let acquire_us = gpu_surf.last_acquire_us();
             let partial = gpu_surf.last_frame_used_partial_repaint();
             let presented = match outcome {
                 crate::renderers::wgpu::SurfacePresentOutcome::Presented => {
@@ -305,13 +362,39 @@ impl WinitWindowSlot {
                     self.window_occluded = false;
                     self.hidden_since = None;
                     self.gpu_memory_trimmed = false;
+                    self.frame_trace
+                        .record_configure_us(configure_us.min(u32::MAX as u64) as u32);
+                    let (gap_ms, periodic) = self
+                        .frame_trace
+                        .record_present(Instant::now(), is_continuous_active_frame);
+                    let need_p95 = hud_active || self.core.perf_hud_enabled() || trace;
+                    let (p95, max_gap) = if need_p95 {
+                        self.frame_trace.p95_max()
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let refresh_hz = ((1_000_000u32 + self.refresh_period_us / 2)
+                        / self.refresh_period_us.max(2_000))
+                    .clamp(30, 500) as u16;
+                    self.core.set_frame_perf(crate::devtools::FramePerfSnapshot {
+                        fps_x10: self.frame_trace.smooth_fps_x10(),
+                        refresh_hz,
+                        present_gap_us: self.frame_trace.last_gap_us(),
+                        p95_gap_us: (p95 * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
+                        max_gap_us: (max_gap * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
+                        step_us: step_us.min(u32::MAX as u64) as u32,
+                        gpu_us: gpu_total_us.min(u32::MAX as u64) as u32,
+                        acquire_us: acquire_us.min(u32::MAX as u64) as u32,
+                        configure_us: configure_us.min(u32::MAX as u64) as u32,
+                        last_configure_us: self.frame_trace.last_nonzero_configure_us,
+                        presented_frames: self.frame_trace.presented_frames.min(u32::MAX as u64)
+                            as u32,
+                        partial_repaint: partial,
+                        is_gpu_backend: true,
+                    });
                     if trace {
-                        let (gap_ms, periodic) = self
-                            .frame_trace
-                            .record_present(Instant::now(), is_continuous_active_frame);
                         let total_ms = (configure_us + step_us + gpu_total_us) as f32 / 1000.0;
                         if configure_us > 0 || total_ms >= 8.0 || periodic {
-                            let (p95, max_gap) = self.frame_trace.p95_max();
                             eprintln!(
                                 "[Velox FrameTrace] win=#{} frame=#{} dt={}ms partial={} | configure={:.2}ms step_frame={:.2}ms acquire={:.2}ms gpu_total={:.2}ms | gap={:.2}ms (active_P95={:.2}ms max={:.2}ms)",
                                 self.app_id.0,
@@ -348,7 +431,7 @@ impl WinitWindowSlot {
                     self.gpu_present_retry_streak = streak;
                     if streak <= 2 {
                         self.gpu_retry_not_before = None;
-                        self.window.request_redraw();
+                        self.request_redraw();
                     } else {
                         let backoff_ms = match streak {
                             3 => 50,
@@ -371,15 +454,18 @@ impl WinitWindowSlot {
         if let Some(old_id) = self.wl_surface.attached_buffer_id {
             self.driver.release_buffer(old_id);
         }
+        let t_sw_step = Instant::now();
         let updated =
             self.driver
                 .flush_frame_dt(&mut self.core, &mut self.wl_surface, dt_ms.max(1));
+        let sw_step_us = t_sw_step.elapsed().as_micros().min(u32::MAX as u128) as u32;
         let scene_bg = infer_scene_bg(self.core.cached_draw_ops(), self.core.theme().background);
         self.sync_window_theme(scene_bg);
         self.sync_ime_cursor_area();
         self.sync_cursor_shape();
 
         if let Some(surf) = &mut self.surface {
+            let t_sw_present = Instant::now();
             if let Ok(mut buffer) = surf.buffer_mut() {
                 let dst_stride = buffer.width().get() as usize;
                 let dst_h = buffer.height().get() as usize;
@@ -471,6 +557,33 @@ impl WinitWindowSlot {
                 } else {
                     let _ = buffer.present();
                 }
+                let sw_present_us = t_sw_present.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                let _ = self
+                    .frame_trace
+                    .record_present(Instant::now(), is_continuous_active_frame);
+                let (p95, max_gap) = if self.core.perf_hud_enabled() {
+                    self.frame_trace.p95_max()
+                } else {
+                    (0.0, 0.0)
+                };
+                let refresh_hz = ((1_000_000u32 + self.refresh_period_us / 2)
+                    / self.refresh_period_us.max(2_000))
+                .clamp(30, 500) as u16;
+                self.core.set_frame_perf(crate::devtools::FramePerfSnapshot {
+                    fps_x10: self.frame_trace.smooth_fps_x10(),
+                    refresh_hz,
+                    present_gap_us: self.frame_trace.last_gap_us(),
+                    p95_gap_us: (p95 * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
+                    max_gap_us: (max_gap * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
+                    step_us: sw_step_us,
+                    gpu_us: sw_present_us,
+                    acquire_us: 0,
+                    configure_us: 0,
+                    last_configure_us: 0,
+                    presented_frames: self.frame_trace.presented_frames.min(u32::MAX as u64) as u32,
+                    partial_repaint: copied_partial,
+                    is_gpu_backend: false,
+                });
                 return true;
             }
         }

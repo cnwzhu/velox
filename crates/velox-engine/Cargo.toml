@@ -10,7 +10,7 @@ categories.workspace = true
 description = "Velox core UI engine: arena, pod state, 1D fixed-point layout solver, damage tracker, SDF scanline rasterizer, and cross-platform GPU/software backends"
 
 [features]
-default = ["std", "gpu"]
+default = ["std", "gpu", "swash"]
 
 # 标准库运行时（公开版固定启用 `std`，保留 `std` feature 名用于兼容下游配置）
 std = []

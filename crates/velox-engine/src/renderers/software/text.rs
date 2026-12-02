@@ -369,7 +369,7 @@ fn rasterize_text_ttf_q4<P: PixelFormat>(
     target: &mut [P],
 ) {
     use crate::display::ttf_atlas::{
-        get_cached_glyph_q4, get_font_ascent_f32, measure_ttf_char_advance_f32,
+        get_cached_glyph_q4_subpx, get_font_ascent_f32, measure_ttf_char_advance_f32,
         measure_ttf_kerning_f32,
     };
 
@@ -444,11 +444,14 @@ fn rasterize_text_ttf_q4<P: PixelFormat>(
                 .map(|a| a * scale_ratio)
                 .unwrap_or_else(|| (measure_char_advance(ch, logical_fs) as f32) * scale_ratio);
             if need_ellipsis && pen_x + adv_f > max_x_before_dots_f + 0.01 {
-                if let Some(dot_g) = get_cached_glyph_q4('.', q4) {
-                    for _ in 0..3 {
+                for _ in 0..3 {
+                    let qx = (pen_x * 4.0).round() as i32;
+                    let rel_x = qx.div_euclid(4).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    let phase = qx.rem_euclid(4) as u8;
+                    if let Some(dot_g) = get_cached_glyph_q4_subpx('.', q4, phase) {
                         draw_ttf_glyph(
                             &dot_g,
-                            bounds.x.saturating_add(pen_x.round() as i16),
+                            bounds.x.saturating_add(rel_x),
                             base_y,
                             clip,
                             color,
@@ -457,16 +460,19 @@ fn rasterize_text_ttf_q4<P: PixelFormat>(
                             stride,
                             target,
                         );
-                        pen_x += dot_adv_f;
                     }
+                    pen_x += dot_adv_f;
                 }
                 break;
             }
             if ch != ' ' {
-                if let Some(g) = get_cached_glyph_q4(ch, q4) {
+                let qx = (pen_x * 4.0).round() as i32;
+                let rel_x = qx.div_euclid(4).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                let phase = qx.rem_euclid(4) as u8;
+                if let Some(g) = get_cached_glyph_q4_subpx(ch, q4, phase) {
                     draw_ttf_glyph(
                         &g,
-                        bounds.x.saturating_add(pen_x.round() as i16),
+                        bounds.x.saturating_add(rel_x),
                         base_y,
                         clip,
                         color,

@@ -911,4 +911,239 @@ mod std_effects_tests {
             );
         }
     }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn test_wgpu_dual_source_lcd_cleartype_pipeline_compiles_and_renders() {
+        use velox_engine::renderers::wgpu::{wgpu, PreparedWgpuContext};
+
+        let Some(mut ctx) = PreparedWgpuContext::init_headless() else {
+            return;
+        };
+        let fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let device = ctx.device().clone();
+        let queue = ctx.queue().clone();
+        let mut renderer = ctx.take_or_create_renderer(fmt);
+        let has_dual_src = device
+            .features()
+            .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+        if cfg!(feature = "swash") && has_dual_src {
+            assert!(
+                renderer.lcd_subpixel_enabled(),
+                "window renderer must enable ClearType LCD subpixel blending when DUAL_SOURCE_BLENDING + swash are available"
+            );
+        }
+
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("velox_test_lcd_rt"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let cx = FrameScope::new();
+        let root = div()
+            .w(256)
+            .h(64)
+            .bg(Color::WHITE)
+            .p(8)
+            .child(
+                &cx,
+                text("llll TextInput")
+                    .size(13)
+                    .color(Color::rgb(9, 9, 11)),
+            )
+            .into_element(&cx);
+
+        let mut ops: SmallVec<DrawOp<'_>, MAX_DRAW_OPS> = SmallVec::new();
+        let mut hits: SmallVec<HitRegion<'_>, MAX_HIT_REGIONS> = SmallVec::new();
+        let mut motion = MotionCache::new();
+        let vp = Region::new(0, 0, 256, 64);
+        solve_and_flatten(cx.arena(), &root, vp, &mut motion, &mut ops, &mut hits);
+        renderer.render_to_view(
+            &device,
+            &queue,
+            ops.as_slice(),
+            vp,
+            1.0,
+            &view,
+            256,
+            64,
+            wgpu::Color::WHITE,
+        );
+
+        // 回读真实 GPU Bgra8UnormSrgb 像素，验证：(1) 纯竖笔 "llll" 核心达到深黑；(2) RGB 亚像素左暖(R>B)右冷(B>R)与 Windows ClearType 一致
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("velox_test_lcd_readback"),
+            size: (256 * 4 * 64) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("velox_test_lcd_copy"),
+        });
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256 * 4),
+                    rows_per_image: Some(64),
+                },
+            },
+            wgpu::Extent3d {
+                width: 256,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+
+        let mut min_stem_g = 255u8;
+        let mut left_warm_hits = 0usize;
+        let mut right_cool_hits = 0usize;
+        let mut left_wrong_cool = 0usize;
+        let mut right_wrong_warm = 0usize;
+        for y in 11..18usize {
+            for x in 1..255usize {
+                let off = (y * 256 + x) * 4;
+                // Bgra8UnormSrgb 字节序为 [B, G, R, A]
+                let g = data[off + 1];
+                // 仅在纯竖笔 "llll" 区域（x = 8..24）检测竖笔核心黑度，避免被横笔掩盖
+                if (8..24).contains(&x) && g < min_stem_g {
+                    min_stem_g = g;
+                }
+                if g < 90 {
+                    let loff = (y * 256 + (x - 1)) * 4;
+                    let lb = data[loff];
+                    let lg = data[loff + 1];
+                    let lr = data[loff + 2];
+                    if (lr as i16 - lb as i16).abs() >= 10 && lg > 80 {
+                        if lr > lb {
+                            left_warm_hits += 1;
+                        } else {
+                            left_wrong_cool += 1;
+                        }
+                    }
+                    let roff = (y * 256 + (x + 1)) * 4;
+                    let rb = data[roff];
+                    let rg = data[roff + 1];
+                    let rr = data[roff + 2];
+                    if (rb as i16 - rr as i16).abs() >= 10 && rg > 80 {
+                        if rb > rr {
+                            right_cool_hits += 1;
+                        } else {
+                            right_wrong_warm += 1;
+                        }
+                    }
+                }
+            }
+        }
+        drop(data);
+        readback.unmap();
+
+        assert!(
+            min_stem_g < 35,
+            "13px pure vertical stem ('llll') core must reach deep black (<35), got min_stem_g={min_stem_g}"
+        );
+        if renderer.lcd_subpixel_enabled() {
+            assert!(
+                left_warm_hits > left_wrong_cool && right_cool_hits > right_wrong_warm,
+                "RGB ClearType fringes must be warm-left (R>B) and cool-right (B>R): left_warm={left_warm_hits} vs wrong={left_wrong_cool}, right_cool={right_cool_hits} vs wrong={right_wrong_warm}"
+            );
+        }
+        assert!(renderer.last_primitive_count() >= 8);
+
+        // 验证 1.75x HiDPI 下 12px 文本（'e' 横笔）严格对齐物理像素网格：横笔核心达实心前景色，上方紧邻行保持纯背景无纵向模糊
+        {
+            let cx2 = FrameScope::new();
+            let root2 = div()
+                .w(160)
+                .h(40)
+                .bg(Color::rgb(250, 250, 250))
+                .p(4)
+                .child(&cx2, text("Settings").size(12).color(Color::rgb(39, 39, 42)))
+                .into_element(&cx2);
+            let mut ops2: SmallVec<DrawOp<'_>, MAX_DRAW_OPS> = SmallVec::new();
+            let mut hits2: SmallVec<HitRegion<'_>, MAX_HIT_REGIONS> = SmallVec::new();
+            let mut motion2 = MotionCache::new();
+            let vp2 = Region::new(0, 0, 160, 40);
+            solve_and_flatten(cx2.arena(), &root2, vp2, &mut motion2, &mut ops2, &mut hits2);
+            renderer.render_to_view(
+                &device,
+                &queue,
+                ops2.as_slice(),
+                vp2,
+                1.75,
+                &view,
+                256,
+                64,
+                wgpu::Color::WHITE,
+            );
+            let mut enc2 =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            enc2.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256 * 4),
+                        rows_per_image: Some(64),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 256,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([enc2.finish()]);
+            let sl2 = readback.slice(..);
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            sl2.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx2.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx2.recv().unwrap().unwrap();
+            let d2 = sl2.get_mapped_range().unwrap();
+            let mut found_crisp_crossbar = false;
+            for y in 12..26usize {
+                for x in 18..28usize {
+                    let g_mid = d2[(y * 256 + x) * 4 + 1];
+                    let g_mid2 = d2[(y * 256 + x + 1) * 4 + 1];
+                    let g_mid3 = d2[(y * 256 + x + 2) * 4 + 1];
+                    let g_above = d2[((y - 1) * 256 + x + 1) * 4 + 1];
+                    if g_mid <= 42 && g_mid2 <= 42 && g_mid3 <= 42 && g_above >= 248 {
+                        found_crisp_crossbar = true;
+                        break;
+                    }
+                }
+            }
+            drop(d2);
+            readback.unmap();
+            assert!(
+                found_crisp_crossbar,
+                "1.75x 12px hinted 'e' horizontal crossbar must snap crisply to physical pixel row"
+            );
+        }
+    }
 }

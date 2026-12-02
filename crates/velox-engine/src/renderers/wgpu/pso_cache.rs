@@ -157,18 +157,20 @@ impl DiskPipelineCache {
     }
 }
 
-/// 请求 `wgpu::Device` 并在适配器支持时自动开启 `Features::PIPELINE_CACHE` 且加载磁盘缓存。
+/// 请求 `wgpu::Device` 并在适配器支持时自动开启 `Features::PIPELINE_CACHE` 与 `Features::DUAL_SOURCE_BLENDING`（用于硬件 ClearType LCD 亚像素抗锯齿）。
 pub(crate) fn request_device_with_pso_cache(
     adapter: &wgpu::Adapter,
     label: &'static str,
     required_limits: wgpu::Limits,
 ) -> Option<(wgpu::Device, wgpu::Queue, Option<Arc<DiskPipelineCache>>)> {
-    let want_cache = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
-    let required_features = if want_cache {
-        wgpu::Features::PIPELINE_CACHE
-    } else {
-        wgpu::Features::empty()
-    };
+    let avail = adapter.features();
+    let mut required_features = wgpu::Features::empty();
+    if avail.contains(wgpu::Features::PIPELINE_CACHE) {
+        required_features |= wgpu::Features::PIPELINE_CACHE;
+    }
+    if avail.contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+        required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
+    }
     let (device, queue) = super::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some(label),
         required_features,

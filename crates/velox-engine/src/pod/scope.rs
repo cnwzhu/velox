@@ -49,6 +49,8 @@ pub struct FrameScope {
     pub(crate) locale_override: Cell<Option<Locale>>,
     pub(crate) catalog_override: Cell<Option<&'static StaticCatalog>>,
     pub(crate) file_drop_hover: Option<(i16, i16)>,
+    pub(crate) frame_perf: crate::devtools::FramePerfSnapshot,
+    pub(crate) perf_hud_override: Cell<Option<bool>>,
 }
 
 impl Default for FrameScope {
@@ -85,7 +87,21 @@ impl FrameScope {
             locale_override: Cell::new(None),
             catalog_override: Cell::new(None),
             file_drop_hover: None,
+            frame_perf: crate::devtools::FramePerfSnapshot::ZERO,
+            perf_hud_override: Cell::new(None),
         }
+    }
+
+    /// 读取平台宿主最近一次提交的实时帧率与分阶段渲染耗时快照。
+    #[inline(always)]
+    pub const fn frame_perf(&self) -> crate::devtools::FramePerfSnapshot {
+        self.frame_perf
+    }
+
+    /// 声明开启或关闭引擎内置的右下角零污染实时帧率与耗时诊断浮层（Pass-4 快径下仍逐帧实时刷新）。
+    #[inline(always)]
+    pub fn set_perf_hud(&self, enabled: bool) {
+        self.perf_hud_override.set(Some(enabled));
     }
 
     /// 获取当前正在组合输入的 IME 预编辑字符串（无预编辑内容时返回 `None`）。

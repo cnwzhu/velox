@@ -118,24 +118,32 @@ pub(crate) struct GlyphAtlasEntry {
     pub(crate) advance: i16,
 }
 
-/// 紧凑动态 `R8Unorm` 字形图集（初始 `512×512 = 256 KB`，Guillotine 二维装箱，零 CPU 影子副本，满格倍增至 `2048×2048`）。
+/// 紧凑动态字形图集（初始 `1024×1024`，支持 4 相位水平亚像素字形、Guillotine 二维装箱，满格倍增至 `2048×2048`）：
+/// - `lcd_subpixel = true` 时使用 `Rgba8Unorm` 存放 ClearType LCD RGB 三通道亚像素覆盖率（配合 `DUAL_SOURCE_BLENDING`）；
+/// - `lcd_subpixel = false` 时使用 `R8Unorm` 存放单通道灰度抗锯齿覆盖率。
 pub(crate) struct GlyphAtlas {
     texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
     pub(crate) width: u32,
     height: u32,
+    lcd_subpixel: bool,
     packer: GuillotinePacker,
-    entries: HashMap<(char, u16), GlyphAtlasEntry>,
+    entries: HashMap<(char, u16, u8), GlyphAtlasEntry>,
     /// ASCII `0x20..=0x7E`（95 字符）`O(1)` 快速查表缓存（16px 与 32px 两档离散基准字号，专供画布 Zoom Font Lock 通道）。
     ascii_16: [Option<GlyphAtlasEntry>; 95],
     ascii_32: [Option<GlyphAtlasEntry>; 95],
 }
 
-pub(crate) const GLYPH_ATLAS_INIT_SIZE: u32 = 512;
+pub(crate) const GLYPH_ATLAS_INIT_SIZE: u32 = 1024;
 const GLYPH_ATLAS_MAX_SIZE: u32 = 2048;
 
 impl GlyphAtlas {
-    pub(crate) fn new(device: &wgpu::Device, size: u32) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, size: u32, lcd_subpixel: bool) -> Self {
+        let format = if lcd_subpixel {
+            wgpu::TextureFormat::Rgba8Unorm
+        } else {
+            wgpu::TextureFormat::R8Unorm
+        };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("velox_glyph_atlas"),
             size: wgpu::Extent3d {
@@ -146,7 +154,7 @@ impl GlyphAtlas {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -156,6 +164,7 @@ impl GlyphAtlas {
             view,
             width: size,
             height: size,
+            lcd_subpixel,
             packer: GuillotinePacker::new(size, size),
             entries: HashMap::with_capacity(256),
             ascii_16: [None; 95],
@@ -169,7 +178,7 @@ impl GlyphAtlas {
         self.ascii_16 = [None; 95];
         self.ascii_32 = [None; 95];
         if next_size > self.width {
-            *self = Self::new(device, next_size);
+            *self = Self::new(device, next_size, self.lcd_subpixel);
             true
         } else {
             self.packer.reset(self.width, self.height);
@@ -179,7 +188,10 @@ impl GlyphAtlas {
 
     #[inline]
     pub(crate) fn gpu_bytes(&self) -> usize {
-        (self.width as usize).saturating_mul(self.height as usize)
+        let bpp = if self.lcd_subpixel { 4 } else { 1 };
+        (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(bpp)
     }
 
     #[inline]
@@ -222,7 +234,9 @@ impl GlyphAtlas {
         Some(entry)
     }
 
-    /// 查找或光栅化并上传字形（按 0.25px 量化字号 `font_size_q4` 精确光栅化）；若图集已满返回 `None` 触发扩容并重编本帧。
+    /// 查找或光栅化并上传字形（按 0.25px 量化字号 `font_size_q4` 与 4 相位水平亚像素 `subpx_phase` 精确光栅化）；
+    /// 若图集已满返回 `None` 触发扩容并重编本帧。
+    #[inline]
     pub(crate) fn get_or_insert(
         &mut self,
         queue: &wgpu::Queue,
@@ -230,14 +244,41 @@ impl GlyphAtlas {
         font_size_q4: u16,
         use_ttf: bool,
     ) -> Option<GlyphAtlasEntry> {
+        self.get_or_insert_subpx(queue, ch, font_size_q4, 0, use_ttf)
+    }
+
+    /// 查找或光栅化并上传指定 4 相位水平亚像素（`subpx_phase: 0..=3` → `0 / 0.25 / 0.5 / 0.75px`）的字形。
+    pub(crate) fn get_or_insert_subpx(
+        &mut self,
+        queue: &wgpu::Queue,
+        ch: char,
+        font_size_q4: u16,
+        subpx_phase: u8,
+        use_ttf: bool,
+    ) -> Option<GlyphAtlasEntry> {
         let q4 = font_size_q4.clamp(32, 1020);
-        if let Some(&entry) = self.entries.get(&(ch, q4)) {
+        let phase = if use_ttf { subpx_phase & 3 } else { 0 };
+        let key = (ch, q4, phase);
+        if let Some(&entry) = self.entries.get(&key) {
             return Some(entry);
         }
 
         let font_size_u8 = ((q4 + 2) >> 2).clamp(8, 255) as u8;
         if use_ttf {
-            let Some(g) = crate::display::ttf_atlas::get_cached_glyph_q4(ch, q4) else {
+            let glyph_opt = if self.lcd_subpixel {
+                #[cfg(feature = "swash")]
+                {
+                    crate::display::ttf_atlas::get_cached_glyph_q4_subpx_lcd(ch, q4, phase)
+                        .or_else(|| crate::display::ttf_atlas::get_cached_glyph_q4_subpx(ch, q4, phase))
+                }
+                #[cfg(not(feature = "swash"))]
+                {
+                    crate::display::ttf_atlas::get_cached_glyph_q4_subpx(ch, q4, phase)
+                }
+            } else {
+                crate::display::ttf_atlas::get_cached_glyph_q4_subpx(ch, q4, phase)
+            };
+            let Some(g) = glyph_opt else {
                 let empty = GlyphAtlasEntry {
                     uv: [0.0; 4],
                     width: 0,
@@ -246,7 +287,7 @@ impl GlyphAtlas {
                     ymin: 0,
                     advance: measure_char_advance(ch, font_size_u8),
                 };
-                self.entries.insert((ch, q4), empty);
+                self.entries.insert(key, empty);
                 return Some(empty);
             };
             if g.width == 0 || g.height == 0 {
@@ -258,31 +299,65 @@ impl GlyphAtlas {
                     ymin: g.ymin as i16,
                     advance: g.advance_width,
                 };
-                self.entries.insert((ch, q4), empty);
+                self.entries.insert(key, empty);
                 return Some(empty);
             }
             let gw = g.width as u32;
             let gh = g.height as u32;
             let (ax, ay) = self.packer.alloc(gw, gh)?;
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x: ax, y: ay, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &g.bitmap,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(gw),
-                    rows_per_image: Some(gh),
-                },
-                wgpu::Extent3d {
-                    width: gw,
-                    height: gh,
-                    depth_or_array_layers: 1,
-                },
-            );
+            if self.lcd_subpixel {
+                let expected = (gw as usize).saturating_mul(gh as usize).saturating_mul(4);
+                let rgba_fallback;
+                let upload_slice: &[u8] = if g.bitmap.len() >= expected {
+                    &g.bitmap[..expected]
+                } else {
+                    rgba_fallback = g
+                        .bitmap
+                        .iter()
+                        .flat_map(|&c| [c, c, c, c])
+                        .collect::<Vec<u8>>();
+                    &rgba_fallback
+                };
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: ax, y: ay, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    upload_slice,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(gw * 4),
+                        rows_per_image: Some(gh),
+                    },
+                    wgpu::Extent3d {
+                        width: gw,
+                        height: gh,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            } else {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: ax, y: ay, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &g.bitmap,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(gw),
+                        rows_per_image: Some(gh),
+                    },
+                    wgpu::Extent3d {
+                        width: gw,
+                        height: gh,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
             let inv_w = 1.0 / (self.width as f32);
             let inv_h = 1.0 / (self.height as f32);
             let entry = GlyphAtlasEntry {
@@ -298,7 +373,7 @@ impl GlyphAtlas {
                 ymin: g.ymin as i16,
                 advance: g.advance_width,
             };
-            self.entries.insert((ch, q4), entry);
+            self.entries.insert(key, entry);
             Some(entry)
         } else {
             // 无系统 TTF 字体时回退到 Velox 内建 SDF/点阵字形覆盖率采样
@@ -326,29 +401,53 @@ impl GlyphAtlas {
                     ymin: 0,
                     advance: adv,
                 };
-                self.entries.insert((ch, q4), empty);
+                self.entries.insert(key, empty);
                 return Some(empty);
             }
             let (ax, ay) = self.packer.alloc(gw, gh)?;
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x: ax, y: ay, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &bitmap,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(gw),
-                    rows_per_image: Some(gh),
-                },
-                wgpu::Extent3d {
-                    width: gw,
-                    height: gh,
-                    depth_or_array_layers: 1,
-                },
-            );
+            if self.lcd_subpixel {
+                let rgba_fallback: Vec<u8> =
+                    bitmap.iter().flat_map(|&c| [c, c, c, c]).collect();
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: ax, y: ay, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &rgba_fallback,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(gw * 4),
+                        rows_per_image: Some(gh),
+                    },
+                    wgpu::Extent3d {
+                        width: gw,
+                        height: gh,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            } else {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: ax, y: ay, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &bitmap,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(gw),
+                        rows_per_image: Some(gh),
+                    },
+                    wgpu::Extent3d {
+                        width: gw,
+                        height: gh,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
             let inv_w = 1.0 / (self.width as f32);
             let inv_h = 1.0 / (self.height as f32);
             let entry = GlyphAtlasEntry {
@@ -364,7 +463,7 @@ impl GlyphAtlas {
                 ymin: 0,
                 advance: adv,
             };
-            self.entries.insert((ch, q4), entry);
+            self.entries.insert(key, entry);
             Some(entry)
         }
     }

@@ -41,7 +41,7 @@ pub const DEFAULT_DESKTOP_HEIGHT: i16 = 820;
 
 /// Velox 原生多色矢量 Logo SVG。
 pub(crate) const VELOX_LOGO_SVG: &str = r##"<svg viewBox="0 0 24 24">
-  <rect x="1" y="1" width="22" height="22" rx="6" fill="#09090B" stroke="#3B82F6" stroke-width="1.5"/>
+  <rect x="1" y="1" width="22" height="22" rx="6" fill="#111215" stroke="#3B82F6" stroke-width="1.5"/>
   <path d="M5.5 7.2L12 18.2L18.5 7.2" fill="none" stroke="#3B82F6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M9.4 7.2L12 12.2L14.6 7.2Z" fill="#60A5FA"/>
   <circle cx="12" cy="5.2" r="1.2" fill="#FAFAFA"/>
@@ -557,6 +557,12 @@ impl GalleryApp {
         self
     }
 
+    /// 指定是否默认开启 DevTools 调试与实时帧率 HUD 浮层。
+    pub fn with_inspector(mut self, enabled: bool) -> Self {
+        self.inspector_enabled = enabled;
+        self
+    }
+
     /// 读取当前实时 CPU 负载百分比（来自细粒度响应式信号，不建立额外订阅）。
     #[inline]
     pub fn current_cpu_load_pct(&self) -> u8 {
@@ -579,6 +585,7 @@ impl View for GalleryApp {
         cx.override_theme(theme);
         cx.override_locale(self.locale);
         cx.override_i18n_catalog(&DESKTOP_CATALOG);
+        cx.set_perf_hud(self.inspector_enabled);
 
         // 顶部工具栏回调
         let on_cycle_locale = cx.listener(|this, _: ClickEvent, _acx| {

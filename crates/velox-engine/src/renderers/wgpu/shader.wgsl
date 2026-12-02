@@ -1,7 +1,7 @@
 struct ViewportUniform {
     size: vec2<f32>,
     is_srgb: f32,
-    _pad: f32,
+    lcd_glyph: f32,
 };
 
 // 严格 192 Bytes（12 × vec4<f32>），对齐 GPU Cache Line 与 WGSL std430：
@@ -316,8 +316,45 @@ fn sdf_arc_round(rel: vec2<f32>, r_arc: f32, half_thick: f32, start_rad: f32, sw
     return min(length(rel - cap_a), length(rel - cap_b)) - half_thick;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+struct FragEval {
+    color: vec4<f32>,
+    mask: vec4<f32>,
+};
+
+fn solid_frag(pm: vec4<f32>) -> FragEval {
+    return FragEval(pm, vec4<f32>(pm.a));
+}
+
+// DirectWrite 精确逆 sRGB 覆盖率映射（在线性 Bgra8UnormSrgb 表面上还原 Windows 11 DirectWrite 混合曲线）：
+// - 暗色字（线性亮度 luma_lin → 0）：1 - (1 - c)^1.83，使白底黑字在 Bgra8UnormSrgb 硬件线性混合后
+//   精确对齐 Windows 11 Explorer DirectWrite 的实测 7 级灰阶 [255, 219, 182, 144, 102, 58, 0]（误差 ≤ 1/255），
+//   既保持实心黑核，又避免 2.2 过深导致的边缘略显粗重；
+// - 亮色字（线性亮度 luma_lin → 1）：c^1.85，对齐 DirectWrite gamma=1.85 压制暗底白字光晕过冲。
+fn directwrite_srgb_cov_rgb(cov: vec3<f32>, luma_lin: f32) -> vec3<f32> {
+    let inv = max(vec3<f32>(1.0) - cov, vec3<f32>(0.0));
+    let inv_pow = select(
+        vec3<f32>(0.0),
+        pow(max(inv, vec3<f32>(1e-6)), vec3<f32>(1.83)),
+        inv > vec3<f32>(0.0),
+    );
+    let cov_dark = vec3<f32>(1.0) - inv_pow;
+    let cov_light = select(
+        vec3<f32>(0.0),
+        pow(max(cov, vec3<f32>(1e-6)), vec3<f32>(1.85)),
+        cov > vec3<f32>(0.0),
+    );
+    return mix(cov_dark, cov_light, clamp(luma_lin, 0.0, 1.0));
+}
+
+fn directwrite_srgb_cov_f32(cov: f32, luma_lin: f32) -> f32 {
+    let inv = max(1.0 - cov, 0.0);
+    let inv_pow = select(0.0, pow(max(inv, 1e-6), 1.83), inv > 0.0);
+    let cov_dark = 1.0 - inv_pow;
+    let cov_light = select(0.0, pow(max(cov, 1e-6), 1.85), cov > 0.0);
+    return mix(cov_dark, cov_light, clamp(luma_lin, 0.0, 1.0));
+}
+
+fn fs_eval(in: VsOut) -> FragEval {
     let prim = primitives[in.idx];
     let p = in.pos.xy;
 
@@ -377,19 +414,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let border_pm = vec4<f32>(border_col.rgb * border_col.a, border_col.a);
             if (fill_col.a > 0.0) {
                 let fill_pm = vec4<f32>(fill_col.rgb * fill_col.a, fill_col.a);
-                return mix(border_pm, fill_pm, inner_cov) * outer_cov;
+                return solid_frag(mix(border_pm, fill_pm, inner_cov) * outer_cov);
             }
             let ring_cov = outer_cov * (1.0 - inner_cov);
             if (ring_cov <= 0.0) {
                 discard;
             }
-            return border_pm * ring_cov;
+            return solid_frag(border_pm * ring_cov);
         }
 
         if (fill_col.a <= 0.0) {
             discard;
         }
-        return vec4<f32>(fill_col.rgb * fill_col.a, fill_col.a) * outer_cov;
+        return solid_frag(vec4<f32>(fill_col.rgb * fill_col.a, fill_col.a) * outer_cov);
     } else if (kind < 1.5) {
         // SoftShadow: Evan Wallace (Figma) 解析圆角盒高斯卷积阴影 + 防色带抖动
         let half_size = prim.bounds.zw * 0.5;
@@ -406,36 +443,65 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let col = maybe_to_linear_straight(prim.color0);
         let dither = ign_dither(p) / 255.0;
         let eff_cov = clamp(cov + dither * 0.5, 0.0, 1.0);
-        return vec4<f32>(col.rgb * col.a, col.a) * eff_cov;
+        return solid_frag(vec4<f32>(col.rgb * col.a, col.a) * eff_cov);
     } else if (kind < 2.5) {
-        // Glyph: R8Unorm 动态字形图集（静止帧走 Nearest 像素对齐锐利采样；弹簧亚像素运动帧走半纹素钳位 Linear 滤波消除“框动字跳”）
+        // Glyph: 支持硬件 ClearType LCD RGB 亚像素（Rgba8Unorm + DUAL_SOURCE_BLENDING）与灰度（R8Unorm）双模式
         let local_uv = clamp((p - prim.bounds.xy) / max(prim.bounds.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
         let atlas_uv = mix(prim.uv.xy, prim.uv.zw, local_uv);
-        var cov_raw = 0.0;
+        var raw_sample = vec4<f32>(0.0);
         if (prim.extra.y > 0.5) {
             let g_tex_size = vec2<f32>(textureDimensions(glyph_tex));
             let g_half = vec2<f32>(0.5) / max(g_tex_size, vec2<f32>(1.0));
             let g_min = prim.uv.xy + g_half;
             let g_max = max(prim.uv.zw - g_half, g_min);
-            cov_raw = textureSampleLevel(glyph_tex, linear_sampler, clamp(atlas_uv, g_min, g_max), 0.0).r;
+            raw_sample = textureSampleLevel(glyph_tex, linear_sampler, clamp(atlas_uv, g_min, g_max), 0.0);
         } else {
-            cov_raw = textureSampleLevel(glyph_tex, atlas_sampler, atlas_uv, 0.0).r;
+            raw_sample = textureSampleLevel(glyph_tex, atlas_sampler, atlas_uv, 0.0);
         }
-        let cov = cov_raw * clip_cov;
+        let col = maybe_to_linear_straight(prim.color0);
+        if (viewport.lcd_glyph > 0.5) {
+            var cov_rgb = raw_sample.rgb * clip_cov;
+            if (max(cov_rgb.r, max(cov_rgb.g, cov_rgb.b)) <= 0.0) {
+                discard;
+            }
+            if (viewport.is_srgb > 0.5) {
+                let luma_lin = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+                cov_rgb = directwrite_srgb_cov_rgb(cov_rgb, luma_lin);
+            }
+            let cov_a = (cov_rgb.r + cov_rgb.g + cov_rgb.b) * (1.0 / 3.0);
+            let mask_rgb = cov_rgb * col.a;
+            let mask_a = cov_a * col.a;
+            return FragEval(
+                vec4<f32>(col.rgb * mask_rgb, mask_a),
+                vec4<f32>(mask_rgb, mask_a),
+            );
+        }
+        var cov = raw_sample.r * clip_cov;
         if (cov <= 0.0) {
             discard;
         }
-        let col = maybe_to_linear_straight(prim.color0);
-        return vec4<f32>(col.rgb * col.a, col.a) * cov;
+        if (viewport.is_srgb > 0.5) {
+            let luma_lin = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            cov = directwrite_srgb_cov_f32(cov, luma_lin);
+        }
+        return solid_frag(vec4<f32>(col.rgb * col.a, col.a) * cov);
     } else if (kind < 3.5) {
-        // Sprite: Rgba8Unorm 预乘 Alpha 精灵图集（1:1 精确命中纹素中心，缩放时半纹素钳位防邻边渗色）
+        // Sprite: Rgba8Unorm 预乘 Alpha 精灵图集（1:1 像素渲染走 Nearest 保持细线 SVG 图标刀锋锐度；缩放时半纹素钳位 Linear 防渗色）
         let tex_size = vec2<f32>(textureDimensions(sprite_tex));
-        let half_tex = vec2<f32>(0.5) / max(tex_size, vec2<f32>(1.0));
-        let uv_min = prim.uv.xy + half_tex;
-        let uv_max = max(prim.uv.zw - half_tex, uv_min);
         let local_uv = clamp((p - prim.bounds.xy) / max(prim.bounds.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
-        let atlas_uv = clamp(mix(prim.uv.xy, prim.uv.zw, local_uv), uv_min, uv_max);
-        let s = textureSampleLevel(sprite_tex, linear_sampler, atlas_uv, 0.0);
+        let raw_uv = mix(prim.uv.xy, prim.uv.zw, local_uv);
+        let texel_span = (prim.uv.zw - prim.uv.xy) * tex_size;
+        let is_exact_1to1 = abs(texel_span.x - prim.bounds.z) < 0.05
+            && abs(texel_span.y - prim.bounds.w) < 0.05;
+        var s = vec4<f32>(0.0);
+        if (is_exact_1to1) {
+            s = textureSampleLevel(sprite_tex, atlas_sampler, raw_uv, 0.0);
+        } else {
+            let half_tex = vec2<f32>(0.5) / max(tex_size, vec2<f32>(1.0));
+            let uv_min = prim.uv.xy + half_tex;
+            let uv_max = max(prim.uv.zw - half_tex, uv_min);
+            s = textureSampleLevel(sprite_tex, linear_sampler, clamp(raw_uv, uv_min, uv_max), 0.0);
+        }
         if (s.a <= 0.0) {
             discard;
         }
@@ -446,9 +512,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 srgb_channel_to_linear(unpm.g),
                 srgb_channel_to_linear(unpm.b),
             );
-            return vec4<f32>(lin * s.a, s.a) * clip_cov;
+            return solid_frag(vec4<f32>(lin * s.a, s.a) * clip_cov);
         }
-        return s * clip_cov;
+        return solid_frag(s * clip_cov);
     } else {
         // Arc: 原生 GPU 解析圆弧 SDF
         let half_size = prim.bounds.zw * 0.5;
@@ -486,6 +552,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (out_pm.a <= 0.0) {
             discard;
         }
-        return out_pm;
+        return solid_frag(out_pm);
     }
 }

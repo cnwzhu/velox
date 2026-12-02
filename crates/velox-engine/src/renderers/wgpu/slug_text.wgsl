@@ -263,12 +263,6 @@ fn fs_slug(in: VsOut) -> @location(0) vec4<f32> {
         let boost = clamp((18.0 - font_px) / 18.0, 0.0, 1.0) * 0.25;
         coverage = mix(coverage, sqrt(coverage), boost);
     }
-
-    let alpha = coverage * inst.color.a;
-    if (alpha <= 0.002) {
-        discard;
-    }
-
     var rgb = inst.color.rgb;
     if (inst.xform_row1.w > 0.5) {
         rgb = vec3<f32>(
@@ -276,6 +270,18 @@ fn fs_slug(in: VsOut) -> @location(0) vec4<f32> {
             srgb_to_linear_channel(rgb.g),
             srgb_to_linear_channel(rgb.b),
         );
+        if (coverage > 0.0) {
+            let luma_lin = clamp(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            let inv = max(1.0 - coverage, 0.0);
+            let cov_dark = 1.0 - select(0.0, pow(max(inv, 1e-6), 1.83), inv > 0.0);
+            let cov_light = pow(max(coverage, 1e-6), 1.85);
+            coverage = mix(cov_dark, cov_light, luma_lin);
+        }
+    }
+
+    let alpha = coverage * inst.color.a;
+    if (alpha <= 0.002) {
+        discard;
     }
     return vec4<f32>(rgb * alpha, alpha);
 }

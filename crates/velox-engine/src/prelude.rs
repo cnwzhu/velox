@@ -29,7 +29,8 @@ pub use crate::automation::{
 pub use crate::damage::DamageTracker;
 pub use crate::devtools::{
     build_inspector_overlay, build_live_devtools_panel, capture_telemetry, FrameBudgetRing,
-    FrameTelemetry, InspectorConfig, LiveInspectorState, LiveStyleOverrides, StyleOverride,
+    FramePerfSnapshot, FrameTelemetry, InspectorConfig, LiveInspectorState, LiveStyleOverrides,
+    StyleOverride,
 };
 pub use crate::display::{DisplaySurface, PixelFormat, Rgb565, Rgba8888, SpriteFormat, Xrgb8888};
 pub use crate::element::{

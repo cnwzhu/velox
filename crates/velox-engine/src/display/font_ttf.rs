@@ -279,15 +279,24 @@ static WASM_SUBSET_TTF_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 #[cfg(target_arch = "wasm32")]
 static WASM_FONT: OnceLock<Option<LoadedFont>> = OnceLock::new();
 
-static GLYPH_CACHE: OnceLock<RwLock<HashMap<(char, u16), Arc<CachedGlyph>>>> = OnceLock::new();
+static GLYPH_CACHE: OnceLock<RwLock<HashMap<(char, u16, u8), Arc<CachedGlyph>>>> = OnceLock::new();
+
+#[cfg(feature = "swash")]
+static GLYPH_LCD_CACHE: OnceLock<RwLock<HashMap<(char, u16, u8), Arc<CachedGlyph>>>> =
+    OnceLock::new();
 
 const TLS_SLOT_COUNT: usize = 256;
-const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+const MAX_GLYPH_CACHE_ENTRIES: usize = 8192;
 
 std::thread_local! {
-    /// 线程本地直接映射字形位图缓存（键为 `(char, font_size_q4)`，支持 0.25px 亚像素精度字号）。
-    static TLS_GLYPHS: RefCell<[Option<(char, u16, Arc<CachedGlyph>)>; TLS_SLOT_COUNT]> =
+    /// 线程本地直接映射字形位图缓存（键为 `(char, font_size_q4, subpx_phase)`，支持 0.25px 亚像素字号与 4 相位水平亚像素定位）。
+    static TLS_GLYPHS: RefCell<[Option<(char, u16, u8, Arc<CachedGlyph>)>; TLS_SLOT_COUNT]> =
         RefCell::new([const { None }; TLS_SLOT_COUNT]);
+
+    /// 线程本地 `swash` 字体缩放与 TrueType Hinting 上下文（避免每字重复分配轮廓缓冲）。
+    #[cfg(feature = "swash")]
+    static TLS_SWASH_SCALE_CTX: RefCell<swash::scale::ScaleContext> =
+        RefCell::new(swash::scale::ScaleContext::new());
 
     /// 线程本地高精度浮点步进宽度缓存：文本布局测宽、折行与字形排布共享同一真源，零位图光栅化开销。
     static TLS_ADVANCES: RefCell<[Option<(char, u8, f32)>; TLS_SLOT_COUNT]> =
@@ -668,6 +677,7 @@ struct EdgeSegment {
 
 struct ScaledOutlineCollector {
     scale: f32,
+    subpx_x: f32,
     subpath_start: Option<(f32, f32)>,
     current: (f32, f32),
     edges: Vec<EdgeSegment>,
@@ -678,9 +688,10 @@ struct ScaledOutlineCollector {
 }
 
 impl ScaledOutlineCollector {
-    fn new(scale: f32) -> Self {
+    fn new(scale: f32, subpx_x: f32) -> Self {
         Self {
             scale,
+            subpx_x,
             subpath_start: None,
             current: (0.0, 0.0),
             edges: Vec::with_capacity(32),
@@ -693,7 +704,7 @@ impl ScaledOutlineCollector {
 
     #[inline]
     fn to_screen(&self, x: f32, y: f32) -> (f32, f32) {
-        (x * self.scale, -y * self.scale)
+        (x * self.scale + self.subpx_x, -y * self.scale)
     }
 
     #[inline]
@@ -819,15 +830,24 @@ impl OutlineBuilder for ScaledOutlineCollector {
     }
 }
 
-/// 使用非零缠绕解析梯形有向面积积分光栅化单个字符轮廓为 `A8` 抗锯齿位图（支持 0.25px 亚像素精度字号）。
+/// 使用非零缠绕解析梯形有向面积积分光栅化单个字符轮廓为 `A8` 抗锯齿位图（支持 0.25px 亚像素字号与水平亚像素相位）。
 fn rasterize_glyph_outline(face: &Face<'_>, gid: GlyphId, fs: f32) -> CachedGlyph {
+    rasterize_glyph_outline_subpx(face, gid, fs, 0.0)
+}
+
+fn rasterize_glyph_outline_subpx(
+    face: &Face<'_>,
+    gid: GlyphId,
+    fs: f32,
+    subpx_x: f32,
+) -> CachedGlyph {
     let fs = fs.max(8.0);
     let upem = face.units_per_em().max(1) as f32;
     let raw_adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32;
     let adv = (((raw_adv * fs) / upem).max(1.0) + 0.5) as i16;
     let scale = fs / upem;
 
-    let mut collector = ScaledOutlineCollector::new(scale);
+    let mut collector = ScaledOutlineCollector::new(scale, subpx_x);
     let outlined = face.outline_glyph(gid, &mut collector).is_some();
     collector.finish_subpath();
 
@@ -1575,16 +1595,179 @@ pub fn get_cached_glyph_styled_q4(
     Some(entry)
 }
 
-/// 从 `GlyphAtlas` 缓存中获取指定字符与 0.25px 量化字号（`font_size_q4 = round(fs * 4)`）的抗锯齿光栅化字形
-/// （线程本地缓存 -> 全局读写锁 -> 按需轮廓光栅化），在 125% / 150% / 175% 等分数 DPI 下达到 0.00px 字体尺寸误差。
-pub fn get_cached_glyph_q4(ch: char, font_size_q4: u16) -> Option<Arc<CachedGlyph>> {
+/// 使用 `swash` 启用 TrueType Hinting（网格微调）与 4 相位水平亚像素偏移光栅化单个字形，
+/// 彻底消除小字号（12~16px）竖笔忽粗忽细、发糊与字母间距不均问题。
+#[cfg(feature = "swash")]
+fn rasterize_glyph_swash_hinted(
+    font_bytes: &[u8],
+    face: &Face<'_>,
+    gid: GlyphId,
+    fs: f32,
+    subpx_x: f32,
+) -> Option<CachedGlyph> {
+    use swash::scale::{Render, Source};
+    use swash::zeno::{Format, Vector};
+
+    let swash_font = swash::FontRef::from_index(font_bytes, 0)?;
+    let fs = fs.clamp(8.0, 255.0);
+    let upem = face.units_per_em().max(1) as f32;
+    let raw_adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32;
+    let adv = (((raw_adv * fs) / upem).max(1.0) + 0.5) as i16;
+
+    TLS_SWASH_SCALE_CTX.with(|cell| {
+        let mut ctx = cell.borrow_mut();
+        let mut scaler = ctx.builder(swash_font).size(fs).hint(true).build();
+        let image = Render::new(&[Source::Outline])
+            .format(Format::Alpha)
+            .offset(Vector::new(subpx_x, 0.0))
+            .render(&mut scaler, gid.0)?;
+        let width = image.placement.width as usize;
+        let height = image.placement.height as usize;
+        if width == 0 || height == 0 || width > 512 || height > 512 {
+            return Some(CachedGlyph {
+                width: 0,
+                height: 0,
+                xmin: 0,
+                ymin: 0,
+                advance_width: adv,
+                bitmap: Vec::new(),
+                color_rgba: None,
+            });
+        }
+        let xmin = image.placement.left;
+        // swash placement.top 为基线到顶边向上距离，转换为 CachedGlyph 的基线到底边偏移 ymin
+        let ymin = image.placement.top - height as i32;
+        Some(CachedGlyph {
+            width,
+            height,
+            xmin,
+            ymin,
+            advance_width: adv,
+            bitmap: image.data,
+            color_rgba: None,
+        })
+    })
+}
+
+/// 使用 `swash` 启用 TrueType Hinting + 正向 RGB ClearType LCD 3× 亚像素光栅化。
+///
+/// 原理说明：
+/// 1. `zeno::Format::CustomSubpixel([+1/3, 0, -1/3])` 对 R/G/B 三个通道分别执行**完整 1.0px（3 个子像素）宽度的精确解析盒积分**，
+///    其数学本质已等价于「3× 水平超采样 + DirectWrite / FreeType `LIGHT` 3-tap `[1/3, 1/3, 1/3]` 盒式消色散滤波」；
+///    切不可再叠加第二层 5-tap 卷积（否则总卷积核宽达 7 个子像素 = 2.33px，会把 100% DPI 下的 1px 竖笔糊成 3~4px 宽的灰雾）。
+/// 2. `zeno::Format::Subpixel` 默认偏移 `[-0.3, 0, +0.3]` 对应 BGR 屏幕顺序；标准 RGB 液晶屏（R=左 `-1/3`, G=中 `0`, B=右 `+1/3`）
+///    需将轮廓偏移 `[+1/3, 0, -1/3]`，使白底黑字竖笔呈左暖 (`R>B`)、核心纯黑 (`G=0`)、右冷 (`B>R`)，与 Windows DirectWrite ClearType 一致。
+#[cfg(feature = "swash")]
+fn rasterize_glyph_swash_lcd(
+    font_bytes: &[u8],
+    face: &Face<'_>,
+    gid: GlyphId,
+    fs: f32,
+    subpx_x: f32,
+) -> Option<CachedGlyph> {
+    use swash::scale::{Render, Source};
+    use swash::zeno::{Format, Vector};
+
+    let swash_font = swash::FontRef::from_index(font_bytes, 0)?;
+    let fs = fs.clamp(8.0, 255.0);
+    let upem = face.units_per_em().max(1) as f32;
+    let raw_adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32;
+    let adv = (((raw_adv * fs) / upem).max(1.0) + 0.5) as i16;
+
+    TLS_SWASH_SCALE_CTX.with(|cell| {
+        let mut ctx = cell.borrow_mut();
+        let mut scaler = ctx.builder(swash_font).size(fs).hint(true).build();
+        let mut image = Render::new(&[Source::Outline])
+            .format(Format::CustomSubpixel([1.0 / 3.0, 0.0, -1.0 / 3.0]))
+            .offset(Vector::new(subpx_x, 0.0))
+            .render(&mut scaler, gid.0)?;
+        let width = image.placement.width as usize;
+        let height = image.placement.height as usize;
+        if width == 0
+            || height == 0
+            || width > 512
+            || height > 512
+            || image.data.len() < width * height * 4
+        {
+            return Some(CachedGlyph {
+                width: 0,
+                height: 0,
+                xmin: 0,
+                ymin: 0,
+                advance_width: adv,
+                bitmap: Vec::new(),
+                color_rgba: None,
+            });
+        }
+        // 补齐 A 通道为 RGB 覆盖率均值，便于调试与回退采样
+        for px in image.data[..(width * height * 4)].chunks_exact_mut(4) {
+            px[3] = ((px[0] as u16 + px[1] as u16 + px[2] as u16 + 1) / 3) as u8;
+        }
+        let xmin = image.placement.left;
+        let ymin = image.placement.top - height as i32;
+        Some(CachedGlyph {
+            width,
+            height,
+            xmin,
+            ymin,
+            advance_width: adv,
+            bitmap: image.data,
+            color_rgba: None,
+        })
+    })
+}
+
+/// 获取指定字符、0.25px 量化字号与 4 相位水平亚像素的 ClearType LCD RGB 字形位图（`width * height * 4` 字节 `[R, G, B, A]`）。
+#[cfg(feature = "swash")]
+pub fn get_cached_glyph_q4_subpx_lcd(
+    ch: char,
+    font_size_q4: u16,
+    subpx_phase: u8,
+) -> Option<Arc<CachedGlyph>> {
     let q4 = font_size_q4.clamp(32, 1020);
-    let slot_idx =
-        (((ch as usize).wrapping_mul(2654435761)) ^ (q4 as usize)) & (TLS_SLOT_COUNT - 1);
+    let phase = subpx_phase & 3;
+    let (font, gid) = select_font_and_glyph(ch)?;
+    let cache = GLYPH_LCD_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (ch, q4, phase);
+    if let Ok(read_guard) = cache.read() {
+        if let Some(g) = read_guard.get(&key) {
+            return Some(Arc::clone(g));
+        }
+    }
+    if let Ok(mut write_guard) = cache.write() {
+        if let Some(g) = write_guard.get(&key) {
+            return Some(Arc::clone(g));
+        }
+        if write_guard.len() >= MAX_GLYPH_CACHE_ENTRIES {
+            write_guard.clear();
+        }
+        let fs = (q4 as f32) * 0.25;
+        let subpx_x = (phase as f32) * 0.25;
+        let glyph = rasterize_glyph_swash_lcd(font.bytes, &font.face, gid, fs, subpx_x)?;
+        let entry = Arc::new(glyph);
+        write_guard.insert(key, Arc::clone(&entry));
+        return Some(entry);
+    }
+    None
+}
+
+/// 从 `GlyphAtlas` 缓存中获取指定字符、0.25px 量化字号与 4 相位水平亚像素（`subpx_phase: 0..=3` → `0 / 0.25 / 0.5 / 0.75px`）
+/// 的抗锯齿光栅化字形；启用 `swash` 时自动开启 TrueType Hinting 对齐像素网格。
+pub fn get_cached_glyph_q4_subpx(
+    ch: char,
+    font_size_q4: u16,
+    subpx_phase: u8,
+) -> Option<Arc<CachedGlyph>> {
+    let q4 = font_size_q4.clamp(32, 1020);
+    let phase = subpx_phase & 3;
+    let slot_idx = (((ch as usize).wrapping_mul(2654435761))
+        ^ ((q4 as usize) << 2)
+        ^ (phase as usize))
+        & (TLS_SLOT_COUNT - 1);
     if let Some(hit) = TLS_GLYPHS.with(|tls| {
         let borrow = tls.borrow();
         match &borrow[slot_idx] {
-            Some((c, fs, g)) if *c == ch && *fs == q4 => Some(Arc::clone(g)),
+            Some((c, fs, p, g)) if *c == ch && *fs == q4 && *p == phase => Some(Arc::clone(g)),
             _ => None,
         }
     }) {
@@ -1593,34 +1776,49 @@ pub fn get_cached_glyph_q4(ch: char, font_size_q4: u16) -> Option<Arc<CachedGlyp
 
     let (font, gid) = select_font_and_glyph(ch)?;
     let cache = GLYPH_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (ch, q4, phase);
     if let Ok(read_guard) = cache.read() {
-        if let Some(g) = read_guard.get(&(ch, q4)) {
+        if let Some(g) = read_guard.get(&key) {
             let cloned = Arc::clone(g);
             TLS_GLYPHS.with(|tls| {
-                tls.borrow_mut()[slot_idx] = Some((ch, q4, Arc::clone(&cloned)));
+                tls.borrow_mut()[slot_idx] = Some((ch, q4, phase, Arc::clone(&cloned)));
             });
             return Some(cloned);
         }
     }
     if let Ok(mut write_guard) = cache.write() {
-        if let Some(g) = write_guard.get(&(ch, q4)) {
+        if let Some(g) = write_guard.get(&key) {
             let cloned = Arc::clone(g);
             TLS_GLYPHS.with(|tls| {
-                tls.borrow_mut()[slot_idx] = Some((ch, q4, Arc::clone(&cloned)));
+                tls.borrow_mut()[slot_idx] = Some((ch, q4, phase, Arc::clone(&cloned)));
             });
             return Some(cloned);
         }
         if write_guard.len() >= MAX_GLYPH_CACHE_ENTRIES {
             write_guard.clear();
         }
-        let entry = Arc::new(rasterize_glyph_outline(&font.face, gid, (q4 as f32) * 0.25));
-        write_guard.insert((ch, q4), Arc::clone(&entry));
+        let fs = (q4 as f32) * 0.25;
+        let subpx_x = (phase as f32) * 0.25;
+        #[cfg(feature = "swash")]
+        let glyph = rasterize_glyph_swash_hinted(font.bytes, &font.face, gid, fs, subpx_x)
+            .unwrap_or_else(|| rasterize_glyph_outline_subpx(&font.face, gid, fs, subpx_x));
+        #[cfg(not(feature = "swash"))]
+        let glyph = rasterize_glyph_outline_subpx(&font.face, gid, fs, subpx_x);
+        let entry = Arc::new(glyph);
+        write_guard.insert(key, Arc::clone(&entry));
         TLS_GLYPHS.with(|tls| {
-            tls.borrow_mut()[slot_idx] = Some((ch, q4, Arc::clone(&entry)));
+            tls.borrow_mut()[slot_idx] = Some((ch, q4, phase, Arc::clone(&entry)));
         });
         return Some(entry);
     }
     None
+}
+
+/// 从 `GlyphAtlas` 缓存中获取指定字符与 0.25px 量化字号（`font_size_q4 = round(fs * 4)`）的抗锯齿光栅化字形
+/// （线程本地缓存 -> 全局读写锁 -> 按需轮廓光栅化），在 125% / 150% / 175% 等分数 DPI 下达到 0.00px 字体尺寸误差。
+#[inline]
+pub fn get_cached_glyph_q4(ch: char, font_size_q4: u16) -> Option<Arc<CachedGlyph>> {
+    get_cached_glyph_q4_subpx(ch, font_size_q4, 0)
 }
 
 /// 从 `GlyphAtlas` 缓存中获取指定字符与整数字号的抗锯齿光栅化字形（线程本地缓存 -> 全局读写锁 -> 按需轮廓光栅化）。

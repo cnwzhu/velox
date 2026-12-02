@@ -31,6 +31,8 @@ fn main() {
     let async_demo = args.iter().any(|a| a == "--async-demo");
     let use_native_scheduler = args.iter().any(|a| a == "--native-scheduler");
     let use_software = args.iter().any(|a| a == "--software");
+    let force_hud = args.iter().any(|a| a == "--hud");
+    let disable_hud = args.iter().any(|a| a == "--no-hud");
     let explicit_http_url = args
         .iter()
         .position(|a| a == "--http-url")
@@ -100,6 +102,9 @@ fn main() {
 
     if let Some(pos) = args.iter().position(|a| a == "--save-png") {
         if let Some(path) = args.get(pos + 1) {
+            if force_hud {
+                app_state = app_state.with_inspector(true);
+            }
             let mut engine = VeloxEngine::new(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
             if !use_native_scheduler {
                 engine.use_tokio();
@@ -242,6 +247,11 @@ fn main() {
             );
         }
         return;
+    }
+
+    // 桌面交互窗口默认开启调试 HUD 与实时帧率/耗时诊断浮层（可通过 `--no-hud` 或顶栏 HUD 按钮随时开关）
+    if !disable_hud {
+        app_state = app_state.with_inspector(true);
     }
 
     // 精简桌面应用启动（含原生系统托盘：左键单击智能唤起/隐藏、双击稳定唤起主窗、右键明确菜单操作）

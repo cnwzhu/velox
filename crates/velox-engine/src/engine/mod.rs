@@ -136,12 +136,18 @@ pub struct VeloxEngine {
     window_id: crate::app::AppWindowId,
     window_cmds: Option<crate::app::WindowCommandQueue>,
     keymap: crate::keymap::Keymap<ENGINE_KEYMAP_CAP>,
+    perf_hud_enabled: bool,
+    last_frame_path: u8,
+    frame_perf: crate::devtools::FramePerfSnapshot,
 }
 
 impl VeloxEngine {
 
     /// 创建指定屏幕宽高 `(width, height)` 的 Velox 核心引擎实例。
     pub fn new(width: i16, height: i16) -> Self {
+        let env_perf_hud = std::env::var("VELOX_PERF_HUD")
+            .map(|v| v != "0" && !v.is_empty() && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
         Self {
             pool: PodPool::new(),
             frame_scope: FrameScope::new(),
@@ -201,7 +207,38 @@ impl VeloxEngine {
             window_id: crate::app::AppWindowId(1),
             window_cmds: None,
             keymap: crate::keymap::Keymap::new(),
+            perf_hud_enabled: env_perf_hud,
+            last_frame_path: 0,
+            frame_perf: crate::devtools::FramePerfSnapshot::ZERO,
         }
+    }
+
+    /// 开启或关闭内置的右下角实时帧率与分阶段渲染耗时诊断 HUD 浮层（零布局开销、不干扰 Pass-4 快径与 0% CPU 空闲）。
+    #[inline]
+    pub fn set_perf_hud_enabled(&mut self, enabled: bool) {
+        if self.perf_hud_enabled != enabled {
+            self.perf_hud_enabled = enabled;
+            self.interaction_dirty = true;
+        }
+    }
+
+    /// 查询当前是否开启内置实时帧率与耗时诊断 HUD 浮层。
+    #[inline(always)]
+    pub const fn perf_hud_enabled(&self) -> bool {
+        self.perf_hud_enabled
+    }
+
+    /// 由平台宿主管线在呈现完成后写入最新一帧的真实帧率与分阶段耗时快照（不触发额外脏区，绝不破坏 0% CPU 空闲）。
+    #[inline(always)]
+    pub fn set_frame_perf(&mut self, perf: crate::devtools::FramePerfSnapshot) {
+        self.frame_perf = perf;
+        self.frame_scope.frame_perf = perf;
+    }
+
+    /// 获取平台宿主最近一次提交的实时帧率与分阶段耗时快照。
+    #[inline(always)]
+    pub const fn frame_perf(&self) -> crate::devtools::FramePerfSnapshot {
+        self.frame_perf
     }
 
     /// 显式设置指针捕获目标元素 ID（拖拽或滑块期间锁定后续指针事件不脱靶）。
