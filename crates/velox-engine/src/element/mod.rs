@@ -19,8 +19,8 @@ pub use div_node::{
     DivInteractivity, DivNode, DivRareHandlers, DivVisual, EnterFrom, ExitTo, TransitionSpec,
 };
 pub use image::{
-    img, img_arc, img_rotated_rgb565, img_shader, svg, svg_a4, svg_icon, svg_path, svg_str, Img,
-    SpriteSource,
+    img, img_arc, img_arc_spinning, img_rotated_rgb565, img_shader, svg, svg_a4, svg_icon,
+    svg_path, svg_str, Img, SpriteSource,
 };
 pub use text::{text, Text};
 

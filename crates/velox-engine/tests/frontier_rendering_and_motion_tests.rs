@@ -615,7 +615,9 @@ fn test_wgpu_dirty_scissor_filtered_with_copy_matches_full_frame_exact() {
         (t, v)
     };
     let (persistent_tex, persistent_view) = mk_tex(
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
     );
     let (swap_tex, _swap_view) = mk_tex(
         wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -726,7 +728,9 @@ fn test_wgpu_dirty_scissor_filtered_with_copy_matches_full_frame_exact() {
         (t, v)
     };
     let (p2_tex, p2_view) = mk_tex2(
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
     );
     let (s2_tex, _) = mk_tex2(
         wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -961,8 +965,11 @@ fn test_wgpu_dirty_scissor_filtered_with_copy_matches_full_frame_exact() {
             let v = t.create_view(&wgpu::TextureViewDescriptor::default());
             (t, v)
         };
-        let (ps_tex, ps_view) =
-            mk_tex_s(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let (ps_tex, ps_view) = mk_tex_s(
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
         let (ss_tex, _) = mk_tex_s(
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST
@@ -1238,8 +1245,11 @@ fn test_wgpu_dirty_scissor_filtered_with_copy_matches_full_frame_exact() {
             let v = t.create_view(&wgpu::TextureViewDescriptor::default());
             (t, v)
         };
-        let (ph_tex, ph_view) =
-            mk_tex_hi(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let (ph_tex, ph_view) = mk_tex_hi(
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
         let (sh_tex, _) = mk_tex_hi(
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST

@@ -10,6 +10,7 @@ pub struct Spinner {
     pub thickness: i16,
     pub angle_deg: u16,
     pub arc_len_deg: u16,
+    pub spin_period_ms: u16,
     pub color: Option<Color>,
     pub track_color: Option<Color>,
     pub style: Style,
@@ -26,6 +27,7 @@ impl Spinner {
             thickness: 4,
             angle_deg: angle_deg % 360,
             arc_len_deg: 100,
+            spin_period_ms: 0,
             color: None,
             track_color: None,
             style: Style::DEFAULT,
@@ -57,10 +59,8 @@ impl Spinner {
     ///
     /// 无需在外部维护 ngle_deg 状态或定时器：Spinner::new(id, 32, 0).spinning(cx, 1000)。
     #[inline]
-    pub fn spinning(mut self, cx: &FrameScope, period_ms: u32) -> Self {
-        let period = period_ms.max(1);
-        self.angle_deg = (((cx.now_ms() % period) as u64 * 360) / period as u64) as u16;
-        cx.request_frame();
+    pub fn spinning(mut self, _cx: &FrameScope, period_ms: u32) -> Self {
+        self.spin_period_ms = period_ms.clamp(1, u16::MAX as u32) as u16;
         self
     }
 
@@ -89,6 +89,7 @@ impl<'a> Widget<'a> for Spinner {
         let mut gauge = ArcGauge::new(self.id, self.diameter, 100)
             .thickness(self.thickness)
             .angles(self.angle_deg, self.arc_len_deg)
+            .spin_period_ms(self.spin_period_ms)
             .color(color)
             .track_color(track_color);
         gauge.style = self.style;

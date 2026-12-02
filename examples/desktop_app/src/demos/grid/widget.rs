@@ -176,7 +176,10 @@ impl<'s, 'a> Widget<'a> for SheetGrid<'s, 'a> {
             for &(col, x, cw) in &vis_cols {
                 let in_sel = m.selection.contains(row, col);
                 let is_focus = m.selection.focus == CellCoord::new(row, col);
-                let cell_bg = if is_frozen_row {
+                let editing_here = is_focus && m.editing_buffer.is_some();
+                let cell_bg = if editing_here {
+                    theme.background
+                } else if is_frozen_row {
                     theme.secondary.scale_alpha(200)
                 } else if in_sel {
                     theme.primary.scale_alpha(38)
@@ -185,7 +188,6 @@ impl<'s, 'a> Widget<'a> for SheetGrid<'s, 'a> {
                 } else {
                     theme.background
                 };
-                let editing_here = is_focus && m.editing_buffer.is_some();
                 let val_owned = if editing_here {
                     format!("{}|", m.editing_buffer.as_deref().unwrap_or(""))
                 } else {
@@ -194,7 +196,7 @@ impl<'s, 'a> Widget<'a> for SheetGrid<'s, 'a> {
                 let val_str = arena.alloc_str(&val_owned).as_str();
                 let is_formula = matches!(m.get_raw(row, col), Some(CellValue::Formula(_)));
                 let txt_col = if editing_here {
-                    Color::rgb(250, 204, 21)
+                    theme.foreground
                 } else if is_frozen_row {
                     theme.foreground
                 } else if is_formula {

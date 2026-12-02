@@ -218,18 +218,21 @@ impl<'a> Widget<'a> for Collapsible<'a> {
                 .into_element(cx)
         };
 
+        let wrap_bg = if self.content_bg.a() > 0 {
+            self.content_bg
+        } else {
+            self.header_bg
+        };
         let mut wrap = div()
             .id(crate::scoped_child_id(self.id, 0x75C4_E819, 1))
             .flex_col()
             .w(eff_w)
+            .bg(wrap_bg)
             .rounded(self.rounded)
             .overflow_hidden()
             .child(cx, header_el);
         if self.animated {
             wrap = wrap.spring_bounds(Duration::from_millis(200));
-        }
-        if self.border_color.a() > 0 {
-            wrap = wrap.border(1, self.border_color);
         }
 
         if self.open {
@@ -247,10 +250,11 @@ impl<'a> Widget<'a> for Collapsible<'a> {
                         .bg(self.content_bg)
                         .child(cx, body);
                     if self.animated {
+                        // 高度展开/折叠由外层 `wrap.spring_bounds + overflow_hidden` 统一裁剪驱动；
+                        // 内部正文仅做零位移纯透明渐显，避免旧 `dy = -6` 与离场幽灵在切换瞬间露出底部缝隙或边框白线。
                         body_div = body_div
-                            .enter_from(255, 0, -6, Duration::from_millis(180))
-                            .ease(Easing::EaseOut)
-                            .exit_to(0, 0, -6, Duration::from_millis(150));
+                            .enter_from(0, 0, 0, Duration::from_millis(160))
+                            .ease(Easing::EaseOut);
                     }
                     wrap = wrap.child(cx, body_div);
                 }

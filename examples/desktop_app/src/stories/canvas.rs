@@ -6,7 +6,7 @@
 //! - 开启 `--features custom-shader` 时自动挂载自定义 WGSL 声波/聚光灯背景着色器（`--software` 自动降级软件绘制）。
 
 use super::{state_pill, story_header};
-use crate::demos::grid::{col_index_to_label, CellRange, SheetGrid, SheetGridModel};
+use crate::demos::grid::{col_index_to_label, SheetGrid, SheetGridModel};
 use crate::demos::node_graph::{NodeGraphStore, NodeGraphView};
 use crate::demos::plot::{RealtimePlot, RealtimePlotState};
 use crate::GalleryApp;
@@ -14,7 +14,7 @@ use velox_kit::canvas::{
     world_to_overlay_anchor, CanvasDragMode, InteractiveCanvas, LodPolicy, Minimap,
     PolygonBackdrop, SceneStore, ViewportController,
 };
-use velox_kit::component::{liquid_glass_panel, Button};
+use velox_kit::component::{liquid_glass_panel, Button, TextInput};
 use velox_kit::prelude::*;
 
 /// Pro Suite 画布引擎模式切换。
@@ -254,6 +254,8 @@ pub struct CanvasDemoState {
     pub graph_controller: ViewportController,
     pub graph_status: String,
     pub sheet_model: SheetGridModel,
+    pub sheet_fx_edit: EditableText<64>,
+    pub sheet_fx_focused: bool,
     pub plot_state: RealtimePlotState,
     pub plot_candles: bool,
     pub plot_live_stream: bool,
@@ -292,6 +294,11 @@ impl CanvasDemoState {
             24.0,
         );
 
+        let sheet_model = SheetGridModel::demo_million_rows();
+        let initial_fx = sheet_model.raw_formula_or_text(
+            sheet_model.selection.focus.row,
+            sheet_model.selection.focus.col,
+        );
         let mut s = Self {
             suite_mode: CanvasSuiteMode::Scene2D,
             preset: CanvasPreset::Stadium,
@@ -301,7 +308,9 @@ impl CanvasDemoState {
             node_graph,
             graph_controller,
             graph_status: String::from("Drag node to move · Drag output dot to wire · Right-click to collapse/delete"),
-            sheet_model: SheetGridModel::demo_million_rows(),
+            sheet_model,
+            sheet_fx_edit: EditableText::from_str(&initial_fx),
+            sheet_fx_focused: false,
             plot_state: RealtimePlotState::demo_100k_telemetry(),
             plot_candles: false,
             plot_live_stream: false,
@@ -317,6 +326,12 @@ impl CanvasDemoState {
         };
         s.load_preset(CanvasPreset::Stadium);
         s
+    }
+
+    pub fn sync_sheet_fx_from_model(&mut self) {
+        let f = self.sheet_model.selection.focus;
+        let raw = self.sheet_model.raw_formula_or_text(f.row, f.col);
+        self.sheet_fx_edit = EditableText::from_str(&raw);
     }
 
     pub fn load_preset(&mut self, preset: CanvasPreset) {
@@ -477,20 +492,35 @@ impl CanvasDemoState {
                 };
             }
             CanvasPreset::ShipBay => {
-                // 集装箱船船舱横剖面梯形底图
+                // 集装箱船舯部双壳体横剖面外船壳（甲板 y=-14 以下：垂直舷侧 + 舭部折角 + 平底龙骨，甲板上方保持露天通透）
                 backdrops.push(PolygonBackdrop {
                     id: 3,
                     points: vec![
-                        [-320.0, -160.0],
-                        [320.0, -160.0],
-                        [290.0, 150.0],
-                        [-290.0, 150.0],
+                        [-326.0, -14.0],
+                        [326.0, -14.0],
+                        [326.0, 92.0],
+                        [306.0, 130.0],
+                        [272.0, 152.0],
+                        [-272.0, 152.0],
+                        [-306.0, 130.0],
+                        [-326.0, 92.0],
                     ],
-                    color: Color::rgba(15, 23, 42, 150),
+                    color: Color::rgba(30, 41, 59, 135),
+                });
+                // 双壳体内部货舱凹槽（紧贴舱内 14 列 × 6 层集装箱区，突出左右压载边舱与双层底结构）
+                backdrops.push(PolygonBackdrop {
+                    id: 4,
+                    points: vec![
+                        [-236.0, -4.0],
+                        [236.0, -4.0],
+                        [236.0, 138.0],
+                        [-236.0, 138.0],
+                    ],
+                    color: Color::rgba(15, 23, 42, 115),
                 });
                 let mut id_counter = 1u32;
                 // 舱盖甲板分隔胶囊线框
-                geoms.push(CanvasStaticGeom::capsule(-330.0, -10.0, 330.0, -10.0, 5.0));
+                geoms.push(CanvasStaticGeom::capsule(-322.0, -10.0, 322.0, -10.0, 5.0));
                 states.push(CanvasItemState::new(6).with_flags(CANVAS_STATE_DISABLED));
                 labels.push(String::new());
                 ids.push(id_counter);
@@ -635,31 +665,39 @@ impl GalleryApp {
             .items_center()
             .child(
                 cx,
-                Button::new(7120, "2D Scene (OBB)")
-                    .small()
-                    .selected(self.canvas_demo.suite_mode == CanvasSuiteMode::Scene2D)
-                    .on_click(on_suite_scene),
+                if self.canvas_demo.suite_mode == CanvasSuiteMode::Scene2D {
+                    Button::new(7120, "2D Scene (OBB)").primary().small().selected(true)
+                } else {
+                    Button::new(7120, "2D Scene (OBB)").outline().small()
+                }
+                .on_click(on_suite_scene),
             )
             .child(
                 cx,
-                Button::new(7121, "AI NodeGraph")
-                    .small()
-                    .selected(self.canvas_demo.suite_mode == CanvasSuiteMode::NodeGraph)
-                    .on_click(on_suite_graph),
+                if self.canvas_demo.suite_mode == CanvasSuiteMode::NodeGraph {
+                    Button::new(7121, "AI NodeGraph").primary().small().selected(true)
+                } else {
+                    Button::new(7121, "AI NodeGraph").outline().small()
+                }
+                .on_click(on_suite_graph),
             )
             .child(
                 cx,
-                Button::new(7122, "1M SheetGrid")
-                    .small()
-                    .selected(self.canvas_demo.suite_mode == CanvasSuiteMode::SheetGrid)
-                    .on_click(on_suite_sheet),
+                if self.canvas_demo.suite_mode == CanvasSuiteMode::SheetGrid {
+                    Button::new(7122, "1M SheetGrid").primary().small().selected(true)
+                } else {
+                    Button::new(7122, "1M SheetGrid").outline().small()
+                }
+                .on_click(on_suite_sheet),
             )
             .child(
                 cx,
-                Button::new(7123, "100k LTTB Plot")
-                    .small()
-                    .selected(self.canvas_demo.suite_mode == CanvasSuiteMode::RealtimePlot)
-                    .on_click(on_suite_plot),
+                if self.canvas_demo.suite_mode == CanvasSuiteMode::RealtimePlot {
+                    Button::new(7123, "100k LTTB Plot").primary().small().selected(true)
+                } else {
+                    Button::new(7123, "100k LTTB Plot").outline().small()
+                }
+                .on_click(on_suite_plot),
             )
     }
 
@@ -684,10 +722,13 @@ impl GalleryApp {
         let on_mode_pan = cx.listener(|this, _: ClickEvent, _acx| {
             this.canvas_demo.controller.drag_mode = CanvasDragMode::Pan;
             this.canvas_demo.controller.marquee = None;
+            this.canvas_demo.last_picked_label = String::from("Mode: Pan (drag to move canvas)");
             this.event_count = this.event_count.saturating_add(1);
         });
         let on_mode_marquee = cx.listener(|this, _: ClickEvent, _acx| {
             this.canvas_demo.controller.drag_mode = CanvasDragMode::Marquee;
+            this.canvas_demo.controller.marquee = None;
+            this.canvas_demo.last_picked_label = String::from("Mode: Marquee (drag to box-select)");
             this.event_count = this.event_count.saturating_add(1);
         });
         let on_zoom_in = cx.listener(|this, _: ClickEvent, acx| {
@@ -762,7 +803,7 @@ impl GalleryApp {
                         let vp = this.canvas_demo.controller.viewport;
                         let (wx0, wy0) = vp.local_to_world(x0.min(x1), y0.min(y1));
                         let (wx1, wy1) = vp.local_to_world(x0.max(x1), y0.max(y1));
-                        let mut picked: SmallVec<u32, 64> = SmallVec::new();
+                        let mut picked: SmallVec<u32, 2048> = SmallVec::new();
                         this.canvas_demo.store.rtree.query_marquee(
                             &this.canvas_demo.store.geoms,
                             [wx0, wy0, wx1, wy1],
@@ -779,6 +820,7 @@ impl GalleryApp {
             this.event_count = this.event_count.saturating_add(1);
         });
         let on_ptr_move = cx.listener(|this, ev: DragEvent, _acx| {
+            let cleared_marquee = this.canvas_demo.controller.marquee.take().is_some();
             let (wx, wy) = this
                 .canvas_demo
                 .controller
@@ -789,7 +831,7 @@ impl GalleryApp {
                 .store
                 .rtree
                 .hit_test(&this.canvas_demo.store.geoms, wx, wy);
-            if !this.canvas_demo.store.set_hovered(hit) {
+            if !this.canvas_demo.store.set_hovered(hit) && !cleared_marquee {
                 _acx.skip_notify();
             }
         });
@@ -1039,42 +1081,52 @@ impl GalleryApp {
             .items_center()
             .child(
                 cx,
-                Button::new(7101, "Stadium Arc")
-                    .small()
-                    .selected(self.canvas_demo.preset == CanvasPreset::Stadium)
-                    .on_click(on_preset_stadium),
+                if self.canvas_demo.preset == CanvasPreset::Stadium {
+                    Button::new(7101, "Stadium Arc").primary().small().selected(true)
+                } else {
+                    Button::new(7101, "Stadium Arc").outline().small()
+                }
+                .on_click(on_preset_stadium),
             )
             .child(
                 cx,
-                Button::new(7102, "Herringbone Cabin")
-                    .small()
-                    .selected(self.canvas_demo.preset == CanvasPreset::Cabin)
-                    .on_click(on_preset_cabin),
+                if self.canvas_demo.preset == CanvasPreset::Cabin {
+                    Button::new(7102, "Herringbone Cabin").primary().small().selected(true)
+                } else {
+                    Button::new(7102, "Herringbone Cabin").outline().small()
+                }
+                .on_click(on_preset_cabin),
             )
             .child(
                 cx,
-                Button::new(7103, "Ship Bay")
-                    .small()
-                    .selected(self.canvas_demo.preset == CanvasPreset::ShipBay)
-                    .on_click(on_preset_ship),
+                if self.canvas_demo.preset == CanvasPreset::ShipBay {
+                    Button::new(7103, "Ship Bay").primary().small().selected(true)
+                } else {
+                    Button::new(7103, "Ship Bay").outline().small()
+                }
+                .on_click(on_preset_ship),
             )
             .child(
                 cx,
-                Button::new(7104, "Pan")
-                    .small()
-                    .selected(self.canvas_demo.controller.drag_mode == CanvasDragMode::Pan)
-                    .on_click(on_mode_pan),
+                if self.canvas_demo.controller.drag_mode == CanvasDragMode::Pan {
+                    Button::new(7104, "Pan").primary().small().selected(true)
+                } else {
+                    Button::new(7104, "Pan").outline().small()
+                }
+                .on_click(on_mode_pan),
             )
             .child(
                 cx,
-                Button::new(7105, "Marquee")
-                    .small()
-                    .selected(self.canvas_demo.controller.drag_mode == CanvasDragMode::Marquee)
-                    .on_click(on_mode_marquee),
+                if self.canvas_demo.controller.drag_mode == CanvasDragMode::Marquee {
+                    Button::new(7105, "Marquee").primary().small().selected(true)
+                } else {
+                    Button::new(7105, "Marquee").outline().small()
+                }
+                .on_click(on_mode_marquee),
             )
-            .child(cx, Button::new(7106, "+").small().on_click(on_zoom_in))
-            .child(cx, Button::new(7107, "-").small().on_click(on_zoom_out))
-            .child(cx, Button::new(7108, "Fit").small().on_click(on_fit))
+            .child(cx, Button::new(7106, "+").outline().small().on_click(on_zoom_in))
+            .child(cx, Button::new(7107, "-").outline().small().on_click(on_zoom_out))
+            .child(cx, Button::new(7108, "Fit").outline().small().on_click(on_fit))
             .child(cx, Button::new(7109, "Clear").small().ghost().on_click(on_clear_sel));
 
         let status_row = div()
@@ -1318,17 +1370,22 @@ impl GalleryApp {
         let on_sheet_jump_500k = cx.listener(|this, _: ClickEvent, _| {
             let _ = this.canvas_demo.sheet_model.commit_edit();
             this.canvas_demo.sheet_model.jump_to_row(500_000);
+            this.canvas_demo.sheet_fx_focused = false;
+            this.canvas_demo.sync_sheet_fx_from_model();
             this.event_count = this.event_count.saturating_add(1);
         });
         let on_sheet_jump_top = cx.listener(|this, _: ClickEvent, _| {
             let _ = this.canvas_demo.sheet_model.commit_edit();
             this.canvas_demo.sheet_model.jump_to_row(0);
             this.canvas_demo.sheet_model.scroll_x = 0.0;
+            this.canvas_demo.sheet_fx_focused = false;
+            this.canvas_demo.sync_sheet_fx_from_model();
             this.event_count = this.event_count.saturating_add(1);
         });
         let on_sheet_fill_down = cx.listener(|this, _: ClickEvent, _| {
             let _ = this.canvas_demo.sheet_model.commit_edit();
             let n = this.canvas_demo.sheet_model.fill_selection_down();
+            this.canvas_demo.sync_sheet_fx_from_model();
             this.canvas_demo.suite_feedback = if n > 0 {
                 format!("Sheet Fill-Down populated {n} cell(s) & recalculated formulas")
             } else {
@@ -1341,6 +1398,7 @@ impl GalleryApp {
             let f = this.canvas_demo.sheet_model.selection.focus;
             let cur = this.canvas_demo.sheet_model.eval_number(f.row, f.col).unwrap_or(0.0);
             this.canvas_demo.sheet_model.set_number(f.row, f.col, cur + 10.0);
+            this.canvas_demo.sync_sheet_fx_from_model();
             this.canvas_demo.suite_feedback = format!(
                 "Updated {}{} = {:.2} (dependent =SUM/=AVG updated live)",
                 col_index_to_label(f.col),
@@ -1370,18 +1428,22 @@ impl GalleryApp {
             this.event_count = this.event_count.saturating_add(1);
         });
         let on_sheet_drag = cx.listener(|this, ev: DragEvent, acx| {
-            let _ = this.canvas_demo.sheet_model.commit_edit();
             if let Some(cell) = this
                 .canvas_demo
                 .sheet_model
                 .hit_test_cell(ev.local_x, ev.local_y)
             {
+                this.canvas_demo.sheet_fx_focused = false;
                 let is_down = ev.delta_x == 0 && ev.delta_y == 0;
-                if is_down && !acx.modifiers().shift() {
-                    this.canvas_demo.sheet_model.selection = CellRange::single(cell);
+                if is_down {
+                    let _ = this
+                        .canvas_demo
+                        .sheet_model
+                        .click_cell(cell, acx.modifiers().shift());
                 } else {
-                    this.canvas_demo.sheet_model.selection.focus = cell;
+                    this.canvas_demo.sheet_model.extend_drag_selection(cell);
                 }
+                this.canvas_demo.sync_sheet_fx_from_model();
             }
             this.event_count = this.event_count.saturating_add(1);
         });
@@ -1398,26 +1460,99 @@ impl GalleryApp {
                 KeyCode::Right => this.canvas_demo.sheet_model.move_focus(0, 1, extend),
                 _ => return,
             }
+            this.canvas_demo.sync_sheet_fx_from_model();
             this.event_count = this.event_count.saturating_add(1);
         });
         let on_sheet_key_input = cx.listener(|this, key: KeyCode, _| {
             if this.canvas_demo.sheet_model.handle_key_input(key) {
+                this.canvas_demo.sync_sheet_fx_from_model();
                 this.event_count = this.event_count.saturating_add(1);
             }
         });
+        let on_fx_focus = cx.action(|this, acx| {
+            if !this.canvas_demo.sheet_fx_focused {
+                this.canvas_demo.sync_sheet_fx_from_model();
+            }
+            this.canvas_demo.sheet_fx_focused = true;
+            this.canvas_demo.sheet_model.begin_edit();
+            this.canvas_demo.sheet_fx_edit.reset_blink(acx.now_ms());
+            this.event_count = this.event_count.saturating_add(1);
+        });
+        let on_fx_ptr = cx.listener(
+            |this, (x, is_drag, now_ms, shift): (i16, bool, u32, bool), _acx| {
+                if !this.canvas_demo.sheet_fx_focused {
+                    this.canvas_demo.sync_sheet_fx_from_model();
+                }
+                this.canvas_demo.sheet_fx_focused = true;
+                this.canvas_demo.sheet_model.begin_edit();
+                this.canvas_demo
+                    .sheet_fx_edit
+                    .handle_pointer_action(x, is_drag, now_ms, shift, false, 12);
+                this.event_count = this.event_count.saturating_add(1);
+            },
+        );
+        let on_fx_key = cx.listener(|this, key: KeyCode, acx| {
+            this.canvas_demo.sheet_fx_focused = true;
+            let now = acx.now_ms();
+            match key {
+                KeyCode::Enter => {
+                    let raw = String::from(this.canvas_demo.sheet_fx_edit.as_str());
+                    this.canvas_demo.sheet_model.set_editing_text(&raw);
+                    let _ = this.canvas_demo.sheet_model.commit_edit();
+                    this.canvas_demo.sheet_model.move_focus(1, 0, false);
+                    this.canvas_demo.sync_sheet_fx_from_model();
+                    this.canvas_demo.sheet_fx_edit.reset_blink(now);
+                    this.event_count = this.event_count.saturating_add(1);
+                }
+                KeyCode::Escape => {
+                    let _ = this.canvas_demo.sheet_model.handle_key_input(KeyCode::Escape);
+                    this.canvas_demo.sheet_fx_focused = false;
+                    this.canvas_demo.sync_sheet_fx_from_model();
+                    this.event_count = this.event_count.saturating_add(1);
+                }
+                other => {
+                    if this
+                        .canvas_demo
+                        .sheet_fx_edit
+                        .handle_key_with_mods(other, acx.modifiers(), false, now)
+                    {
+                        let raw = String::from(this.canvas_demo.sheet_fx_edit.as_str());
+                        this.canvas_demo.sheet_model.set_editing_text(&raw);
+                        this.event_count = this.event_count.saturating_add(1);
+                    }
+                }
+            }
+        });
+        let on_fx_apply = cx.listener(|this, _: ClickEvent, _| {
+            let raw = String::from(this.canvas_demo.sheet_fx_edit.as_str());
+            this.canvas_demo.sheet_model.set_editing_text(&raw);
+            let _ = this.canvas_demo.sheet_model.commit_edit();
+            this.canvas_demo.sheet_fx_focused = false;
+            this.canvas_demo.sync_sheet_fx_from_model();
+            this.event_count = this.event_count.saturating_add(1);
+        });
 
         let focus = self.canvas_demo.sheet_model.selection.focus;
-        let fx_raw = self
-            .canvas_demo
-            .sheet_model
-            .raw_formula_or_text(focus.row, focus.col);
-        let fx_label = fmt!(
+        let cell_ref_pill = fmt!(
             cx,
-            "fx {}{}: {}",
+            "fx {}{}",
             col_index_to_label(focus.col),
             focus.row + 1,
-            fx_raw
         );
+        let fx_text_owned = if self.canvas_demo.sheet_fx_focused {
+            String::from(self.canvas_demo.sheet_fx_edit.as_str())
+        } else {
+            self.canvas_demo
+                .sheet_model
+                .raw_formula_or_text(focus.row, focus.col)
+        };
+        let fx_text_str = cx.arena().alloc_str(&fx_text_owned).as_str();
+        let edit_hint = if self.canvas_demo.sheet_model.is_editing() {
+            "Editing cell · Type value or =SUM(...) · Enter to commit · Esc to cancel"
+        } else {
+            "Click any cell to edit inline · Drag to select range"
+        };
+
         div()
             .flex_col()
             .gap(8)
@@ -1433,15 +1568,43 @@ impl GalleryApp {
                     .child(cx, Button::new(7143, "Fill Down").small().on_click(on_sheet_fill_down))
                     .child(cx, Button::new(7144, "+10 Value").small().on_click(on_sheet_bump_val))
                     .child(cx, Button::new(7145, "Cols <").small().ghost().on_click(on_sheet_scroll_left))
-                    .child(cx, Button::new(7146, "Cols >").small().ghost().on_click(on_sheet_scroll_right))
-                    .child(cx, state_pill(cx, theme, fx_label)),
+                    .child(cx, Button::new(7146, "Cols >").small().ghost().on_click(on_sheet_scroll_right)),
+            )
+            .child(
+                cx,
+                div()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(6)
+                    .items_center()
+                    .child(cx, state_pill(cx, theme, cell_ref_pill))
+                    .child(
+                        cx,
+                        TextInput::new(7147, fx_text_str, self.canvas_demo.sheet_fx_focused)
+                            .size(280, 26)
+                            .placeholder("Enter number, text, or =SUM(B2:B7)...")
+                            .cursor(self.canvas_demo.sheet_fx_edit.cursor())
+                            .selection(self.canvas_demo.sheet_fx_edit.selected_range())
+                            .blink_epoch(self.canvas_demo.sheet_fx_edit.blink_epoch_ms())
+                            .on_focus(on_fx_focus)
+                            .on_key_input(on_fx_key)
+                            .on_pointer_action(on_fx_ptr),
+                    )
+                    .child(cx, Button::new(7148, "Apply").outline().small().on_click(on_fx_apply))
+                    .child(
+                        cx,
+                        text(edit_hint)
+                            .size(11)
+                            .color(theme.muted_foreground)
+                            .nowrap(),
+                    ),
             )
             .child(
                 cx,
                 SheetGrid::new(
                     7142,
                     CANVAS_VIEW_W,
-                    CANVAS_VIEW_H - 36,
+                    CANVAS_VIEW_H - 70,
                     &self.canvas_demo.sheet_model,
                 )
                 .on_wheel(on_sheet_wheel)

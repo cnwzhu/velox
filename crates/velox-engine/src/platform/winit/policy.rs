@@ -209,7 +209,7 @@ pub(super) enum RedrawScheduleAction {
 pub(super) fn plan_active_redraw_schedule(
     uses_gpu_vsync: bool,
     redraw_queued: bool,
-    last_tick: Instant,
+    next_frame_at: &mut Option<Instant>,
     pacing_period_us: u32,
     now: Instant,
 ) -> RedrawScheduleAction {
@@ -217,15 +217,51 @@ pub(super) fn plan_active_redraw_schedule(
         return RedrawScheduleAction::AlreadyQueued;
     }
     if uses_gpu_vsync {
-        RedrawScheduleAction::RequestImmediately
-    } else {
-        let interval = Duration::from_micros(pacing_period_us.clamp(2_000, 33_333) as u64);
-        let next_frame = last_tick + interval;
-        if now >= next_frame {
-            RedrawScheduleAction::RequestAndWaitUntil(now + interval)
-        } else {
-            RedrawScheduleAction::WaitUntil(next_frame)
+        *next_frame_at = None;
+        return RedrawScheduleAction::RequestImmediately;
+    }
+    let interval = Duration::from_micros(pacing_period_us.clamp(2_000, 33_333) as u64);
+    match *next_frame_at {
+        None => {
+            // 从静止唤醒首帧：立即绘制并锚定后续相位网格，零首帧延迟
+            let next = now + interval;
+            *next_frame_at = Some(next);
+            RedrawScheduleAction::RequestAndWaitUntil(next)
         }
+        Some(deadline) if now >= deadline => {
+            // 锁相推进（deadline + interval），自动吸收 OS 定时器亚毫秒唤醒抖动，杜绝逐帧累积掉速；
+            // 若发生严重掉帧导致 deadline + interval 仍落后于 now，则重新对齐到 now + interval 防止连发追帧。
+            let mut next = deadline + interval;
+            if next <= now {
+                next = now + interval;
+            }
+            *next_frame_at = Some(next);
+            RedrawScheduleAction::RequestAndWaitUntil(next)
+        }
+        Some(deadline) => RedrawScheduleAction::WaitUntil(deadline),
+    }
+}
+
+/// 连续高频输入事件（鼠标移动 / 滚轮 / 触控拖拽）是否允许立即发出重绘请求：
+/// - 若当前处于静止唤醒（`next_frame_at == None`）或已到达下一锁相节拍（`now >= deadline`），立即放行保证零输入延迟；
+/// - 若正处于活跃动画周期内且未到下一节拍，则交由 `about_to_wait` 按显示器刷新率统一节拍，杜绝 1000Hz 鼠标回报率冲破 60/100/165Hz 上限。
+#[cfg(feature = "winit")]
+#[inline]
+pub(super) fn should_request_paced_input_redraw(
+    uses_gpu_vsync: bool,
+    redraw_queued: bool,
+    next_frame_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if redraw_queued {
+        return false;
+    }
+    if uses_gpu_vsync {
+        return true;
+    }
+    match next_frame_at {
+        None => true,
+        Some(deadline) => now >= deadline,
     }
 }
 
@@ -473,27 +509,56 @@ mod tests {
     }
 
     #[test]
-    fn test_active_redraw_schedule_uses_vsync_single_clock_for_gpu_and_throttles_software() {
+    fn test_active_redraw_schedule_uses_vsync_single_clock_and_phase_locked_pacing() {
         let t0 = Instant::now();
         let period_60 = DEFAULT_REFRESH_PERIOD_US;
+        let interval = Duration::from_micros(period_60 as u64);
 
-        // GPU VSync 路径：已排队时不叠加任何 WaitUntil 定时器；未排队时立即请求重绘
+        // 1. GPU VSync 路径：已排队时不叠加任何 WaitUntil 定时器；未排队时立即请求重绘
+        let mut next_vsync = Some(t0 + interval);
         assert_eq!(
-            plan_active_redraw_schedule(true, true, t0, period_60, t0 + Duration::from_millis(2)),
+            plan_active_redraw_schedule(true, true, &mut next_vsync, period_60, t0 + Duration::from_millis(2)),
             RedrawScheduleAction::AlreadyQueued
         );
         assert_eq!(
-            plan_active_redraw_schedule(true, false, t0, period_60, t0 + Duration::from_millis(2)),
+            plan_active_redraw_schedule(true, false, &mut next_vsync, period_60, t0 + Duration::from_millis(2)),
             RedrawScheduleAction::RequestImmediately
         );
+        assert!(next_vsync.is_none());
 
-        // 软件渲染路径（无硬件 VSync）：未满刷新周期时 WaitUntil 节流，到达后请求重绘
-        let sw_wait =
-            plan_active_redraw_schedule(false, false, t0, period_60, t0 + Duration::from_millis(5));
-        assert!(matches!(sw_wait, RedrawScheduleAction::WaitUntil(_)));
-        let sw_ready =
-            plan_active_redraw_schedule(false, false, t0, period_60, t0 + Duration::from_millis(20));
-        assert!(matches!(sw_ready, RedrawScheduleAction::RequestAndWaitUntil(_)));
+        // 2. Mailbox / 软件渲染路径：静止唤醒首帧零延迟立即绘制，并锚定锁相网格
+        let mut next_frame = None;
+        let first = plan_active_redraw_schedule(false, false, &mut next_frame, period_60, t0);
+        assert_eq!(first, RedrawScheduleAction::RequestAndWaitUntil(t0 + interval));
+        assert_eq!(next_frame, Some(t0 + interval));
+
+        // 3. 周期内高频输入不得冲破刷新率上限；未到截止时刻仅 WaitUntil
+        assert!(!should_request_paced_input_redraw(
+            false,
+            false,
+            next_frame,
+            t0 + Duration::from_millis(5)
+        ));
+        let wait_mid = plan_active_redraw_schedule(
+            false,
+            false,
+            &mut next_frame,
+            period_60,
+            t0 + Duration::from_millis(5),
+        );
+        assert_eq!(wait_mid, RedrawScheduleAction::WaitUntil(t0 + interval));
+
+        // 4. 模拟 Windows 定时器晚醒 +1.2ms：锁相网格仍精确推进到 t0 + 2*interval，零累积掉速！
+        let wake_late = t0 + interval + Duration::from_micros(1_200);
+        assert!(should_request_paced_input_redraw(false, false, next_frame, wake_late));
+        let second = plan_active_redraw_schedule(false, false, &mut next_frame, period_60, wake_late);
+        assert_eq!(second, RedrawScheduleAction::RequestAndWaitUntil(t0 + interval * 2));
+        assert_eq!(next_frame, Some(t0 + interval * 2));
+
+        // 5. 模拟严重卡顿落后 > 2 周期：自动重对齐到 now + interval，避免连发追帧
+        let stall = t0 + interval * 5;
+        let after_stall = plan_active_redraw_schedule(false, false, &mut next_frame, period_60, stall);
+        assert_eq!(after_stall, RedrawScheduleAction::RequestAndWaitUntil(stall + interval));
     }
 
     #[cfg(feature = "gpu")]

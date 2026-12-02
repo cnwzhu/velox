@@ -21,7 +21,7 @@ pub use async_demo::{
 pub use velox_kit::prelude::block_on;
 pub use velox_kit::TokioScheduler;
 use i18n::{next_demo_locale, DESKTOP_CATALOG};
-pub use stories::canvas::{CanvasDemoState, CanvasPreset};
+pub use stories::canvas::{CanvasDemoState, CanvasPreset, CanvasSuiteMode};
 pub use stories::chat::{ChatDemoState, ChatEntry, ChatStreamPhase};
 pub use stories::window_drop::{ChildCounterWindowView, DropBatchRecord, WindowDropDemoState};
 pub use reactive::{GallerySignals, OverviewPlaygroundView, StatusBarView};

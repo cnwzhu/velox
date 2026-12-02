@@ -13,7 +13,7 @@ use std::println;
 use std::string::String;
 #[cfg(feature = "winit")]
 use std::sync::Arc;
-#[cfg(all(feature = "winit", feature = "gpu"))]
+#[cfg(feature = "winit")]
 use std::time::Duration;
 #[cfg(feature = "winit")]
 use std::time::Instant;
@@ -83,6 +83,9 @@ pub(super) struct WinitWindowSlot {
     pub(super) cursor_pos: (i16, i16),
     pub(super) mouse_down: bool,
     pub(super) last_tick: Instant,
+    /// 锁相帧率起搏的下一帧截止时刻（避免 Windows 高精度定时器 ~0.8ms 唤醒抖动逐帧累积掉速，
+    /// 同时约束高频鼠标移动/滚轮不冲破当前显示器刷新率上限；进入静止休眠时清空以保证唤醒首帧零延迟）。
+    pub(super) next_frame_at: Option<Instant>,
     /// 亚毫秒帧间隔微秒余数累加器（0..1000），消除 `as_millis()` 截断导致的 60Hz 时钟漂移与抖动。
     pub(super) dt_remainder_us: u32,
     /// 当前显示器真实刷新周期（微秒，默认 60Hz = 16_667us），跨屏拖动时动态刷新。
@@ -116,6 +119,28 @@ impl WinitWindowSlot {
     pub(super) fn request_redraw(&mut self) {
         self.redraw_queued = true;
         self.window.request_redraw();
+    }
+
+    /// 面向高频连续输入（`CursorMoved` / `MouseWheel` / `Touch::Moved`）的节拍对齐重绘请求：
+    /// 静止首帧或已到锁相节拍时立即重绘（零延迟），动画节拍期内则交由 `about_to_wait` 严格按显示器刷新率合并提交。
+    #[inline]
+    pub(super) fn request_redraw_paced(&mut self) {
+        let now = Instant::now();
+        if super::policy::should_request_paced_input_redraw(
+            self.uses_gpu_vsync(),
+            self.redraw_queued,
+            self.next_frame_at,
+            now,
+        ) {
+            if !self.uses_gpu_vsync() {
+                let interval = Duration::from_micros(self.target_pacing_period_us() as u64);
+                self.next_frame_at = Some(match self.next_frame_at {
+                    Some(prev) if prev + interval > now => prev + interval,
+                    _ => now + interval,
+                });
+            }
+            self.request_redraw();
+        }
     }
 
     /// 当前窗口是否已绑定依赖硬件阻塞 VSync（`Fifo` / `AutoVsync`）节拍的 GPU Swapchain。
@@ -158,14 +183,19 @@ impl WinitWindowSlot {
         )
     }
 
-    /// 刷新当前所在显示器的真实刷新周期（微秒）。
+    /// 刷新当前所在显示器的真实刷新周期（微秒）；跨屏切换刷新率时立即重置锁相节拍与帧统计链。
     #[inline]
     pub(super) fn refresh_monitor_period(&mut self) {
         let mhz = self
             .window
             .current_monitor()
             .and_then(|m| m.refresh_rate_millihertz());
-        self.refresh_period_us = refresh_period_us_from_millihertz(mhz);
+        let next_period = refresh_period_us_from_millihertz(mhz);
+        if next_period != self.refresh_period_us {
+            self.refresh_period_us = next_period;
+            self.next_frame_at = None;
+            self.frame_trace.reset_chain();
+        }
     }
 
     /// 初始化 `softbuffer` 软件呈现表面（仅耗时 ~5ms，用于首屏秒开或无 GPU 回退）。
@@ -201,6 +231,7 @@ impl WinitWindowSlot {
             return;
         };
 
+        self.refresh_monitor_period();
         let actual_size = self.window.inner_size();
         if actual_size.width == 0 || actual_size.height == 0 {
             return;
@@ -623,6 +654,7 @@ impl WinitWindowSlot {
         if phys_w == 0 || phys_h == 0 {
             return;
         }
+        self.refresh_monitor_period();
         let new_scale = if !self.dpi_scale_explicit {
             os_scale_factor
                 .map(|sf| (sf as f32).clamp(0.5, 4.0))

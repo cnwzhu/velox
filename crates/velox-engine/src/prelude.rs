@@ -34,9 +34,9 @@ pub use crate::devtools::{
 };
 pub use crate::display::{DisplaySurface, PixelFormat, Rgb565, Rgba8888, SpriteFormat, Xrgb8888};
 pub use crate::element::{
-    div, img, img_arc, img_rotated_rgb565, img_shader, svg, svg_a4, svg_icon, svg_path, svg_str,
-    text, Div, DivInteractivity, DivNode, DivVisual, Element, ElementNode, EnterFrom, ExitTo, Img,
-    IntoElement, SpriteSource, Text, TransitionSpec, View, Widget,
+    div, img, img_arc, img_arc_spinning, img_rotated_rgb565, img_shader, svg, svg_a4, svg_icon,
+    svg_path, svg_str, text, Div, DivInteractivity, DivNode, DivVisual, Element, ElementNode,
+    EnterFrom, ExitTo, Img, IntoElement, SpriteSource, Text, TransitionSpec, View, Widget,
 };
 pub use crate::engine::{GestureConfig, VeloxEngine, MAX_DRAW_OPS, MAX_HIT_REGIONS};
 pub use crate::fmt;

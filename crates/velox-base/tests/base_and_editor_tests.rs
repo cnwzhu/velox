@@ -848,3 +848,166 @@ fn test_svg_and_vector_icon_components() {
         light_icon_px
     );
 }
+
+#[test]
+fn test_code_editor_indent_guides_never_overlap_first_character() {
+    use velox_base::input::{Metrics, RustSyntaxHighlighter, SyntaxEditor, SyntaxTheme};
+    use velox_base::CodeEditor;
+
+    struct IndentGuideView {
+        ed: SyntaxEditor,
+    }
+
+    impl View for IndentGuideView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            let mut editor = CodeEditor::from_edit(cx, 8100, &self.ed, false)
+                .size(440, 160)
+                .indent_guides(true);
+            editor.divider_color = Color::rgb(66, 70, 82);
+            div().w(460).h(180).child(cx, editor).into_element(cx)
+        }
+    }
+
+    let mut ed = SyntaxEditor::from_str(
+        Metrics::new(14.0, 22.0),
+        "pub struct Foo {\n    pub count: i32,\n        let x = 1;\n}",
+        RustSyntaxHighlighter,
+        SyntaxTheme::dark(),
+    );
+    ed.shape_as_needed(true);
+    let mut engine = VeloxEngine::new(460, 180);
+    let _ = engine.mount_root(IndentGuideView { ed });
+    let _ = engine.step_frame_dt(16);
+
+    let guide_color = Color::rgb(66, 70, 82);
+    let ops = engine.cached_draw_ops();
+
+    // 找到 "pub"（第 2 次出现，即 4 空格缩进行）与 "let"（8 空格缩进行）的文本起始 X 坐标及同行的缩进参考线
+    let mut pub_hits: Vec<(i16, i16)> = Vec::new();
+    let mut let_row: Option<(i16, i16)> = None;
+    for op in ops {
+        if let DrawPayload::TextRun { text, .. } = op.payload {
+            let trimmed = text.trim_start();
+            let leading_ws = text.len() - trimmed.len();
+            let ws_w = if leading_ws > 0 {
+                velox_engine::display::measure_line_width_f32(&text[..leading_ws], 14).round()
+                    as i16
+            } else {
+                0
+            };
+            if trimmed.starts_with("pub") {
+                pub_hits.push((op.bounds.y, op.bounds.x + ws_w));
+            } else if trimmed.starts_with("let") {
+                let_row = Some((op.bounds.y, op.bounds.x + ws_w));
+            }
+        }
+    }
+    pub_hits.sort_by_key(|&(y, _)| y);
+    assert!(
+        pub_hits.len() >= 2,
+        "expected >=2 'pub' rows, got pub_hits={pub_hits:?}; all text ops={:?}",
+        ops.iter()
+            .filter_map(|op| match op.payload {
+                DrawPayload::TextRun { text, .. } => Some((op.bounds.x, op.bounds.y, text)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    );
+    let (pub_y, pub_text_x) = pub_hits[1];
+    let (let_y, let_text_x) = let_row.expect("expected 8-space indented 'let x' row");
+
+    let pub_guides: Vec<i16> = ops
+        .iter()
+        .filter(|op| {
+            matches!(op.payload, DrawPayload::Quad { bg, .. } if bg == guide_color)
+                && op.bounds.w == 1
+                && (op.bounds.y - pub_y).abs() <= 6
+                && op.bounds.x >= 46
+        })
+        .map(|op| op.bounds.x)
+        .collect();
+    let let_guides: Vec<i16> = ops
+        .iter()
+        .filter(|op| {
+            matches!(op.payload, DrawPayload::Quad { bg, .. } if bg == guide_color)
+                && op.bounds.w == 1
+                && (op.bounds.y - let_y).abs() <= 6
+                && op.bounds.x >= 46
+        })
+        .map(|op| op.bounds.x)
+        .collect();
+
+    assert_eq!(pub_guides.len(), 1, "4-space line should draw 1 parent guide at col 0, got {pub_guides:?}");
+    assert!(
+        pub_guides[0] < pub_text_x - 2,
+        "4-space indent guide x={} must sit strictly left of 'pub' x={pub_text_x}",
+        pub_guides[0]
+    );
+    assert_eq!(let_guides.len(), 2, "8-space line should draw 2 parent guides (col 0 & col 4), got {let_guides:?}");
+    for gx in &let_guides {
+        assert!(
+            *gx < let_text_x - 2,
+            "8-space indent guide x={gx} must sit strictly left of 'let' x={let_text_x}"
+        );
+    }
+}
+
+#[test]
+fn test_collapsible_toggle_has_no_bottom_border_flash_during_transition() {
+    struct ToggleCollapsibleView {
+        open: bool,
+    }
+
+    impl View for ToggleCollapsibleView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            let mut col = Collapsible::new(8200, "Section Title", self.open)
+                .width(320)
+                .animated(true)
+                .content(cx, text("Expanded collapsible details").size(12));
+            col.header_bg = Color::rgb(27, 28, 33);
+            col.content_bg = Color::rgb(27, 28, 33);
+            col.border_color = Color::rgb(228, 228, 231);
+            col.rounded = 6;
+            div().w(360).h(200).bg(Color::rgb(17, 18, 21)).child(cx, col).into_element(cx)
+        }
+    }
+
+    let mut engine = VeloxEngine::new(360, 200);
+    let root = engine.mount_root(ToggleCollapsibleView { open: false });
+    let _ = engine.step_frame_dt(16);
+
+    // 切换展开与折叠并在动画过渡帧检查外层容器：必须有实心底色且无外围 border 露出底部白线
+    for target_open in [true, false] {
+        engine.update_view(root, |v| {
+            v.open = target_open;
+        });
+        for _ in 0..6 {
+            let _ = engine.step_frame_dt(16);
+            let mut saw_opaque_wrap = false;
+            for op in engine.cached_draw_ops() {
+                if let DrawPayload::Quad {
+                    bg,
+                    border_width,
+                    border_color,
+                    ..
+                } = op.payload
+                {
+                    if op.bounds.w == 320 && op.bounds.h >= 36 {
+                        assert_eq!(
+                            border_width & 0x7F,
+                            0,
+                            "animated collapsible wrap must not expose a border line during toggle (border_color={border_color:?})"
+                        );
+                        if bg == Color::rgb(27, 28, 33) {
+                            saw_opaque_wrap = true;
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_opaque_wrap,
+                "animated collapsible wrap must carry opaque background during spring transition"
+            );
+        }
+    }
+}

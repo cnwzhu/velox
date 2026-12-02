@@ -959,11 +959,11 @@ impl<'a> Widget<'a> for CodeEditor<'a> {
                     .items_center()
                     .overflow_hidden();
 
-                // Layer 1：缩进参考线（精准对齐制表位，绝不挤占文字排版）
+                // Layer 1：缩进参考线（精准对齐外层块级起始列 0..levels，严格位于本行首字符左侧，绝不穿字）
                 if self.show_indent_guides && run.layout_i == 0 && divider_color != Color::TRANSPARENT {
                     let indent_cols = Self::leading_indent_columns(run.line_text, tab_w);
-                    let levels = (indent_cols / tab_w).min(8);
-                    for level in 1..=levels {
+                    let levels = (indent_cols.saturating_add(tab_w - 1) / tab_w).min(8);
+                    for level in 0..levels {
                         let gx = round_f32_to_i16((level as f32) * indent_step_px);
                         content = content.child(
                             cx,
@@ -1325,8 +1325,8 @@ impl<'a> Widget<'a> for CodeEditor<'a> {
 
             if self.show_indent_guides && divider_color != Color::TRANSPARENT {
                 let indent_cols = self.tab_size.indent_count(line_str);
-                let guides = (indent_cols / ts).min(6);
-                for level in 1..=guides {
+                let guides = (indent_cols.saturating_add(ts - 1) / ts).min(6);
+                for level in 0..guides {
                     let gx = round_f32_to_i16((level as f32) * indent_step_px);
                     content = content.child(
                         cx,

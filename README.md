@@ -52,7 +52,7 @@ Add `velox-kit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-velox-kit = "0.5.2"
+velox-kit = "0.5.3"
 ```
 
 Create your first native Rust app in ~35 lines:
@@ -218,13 +218,13 @@ Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)*
 ```toml
 [dependencies]
 # Recommended all-in-one crate (GPU accelerated + 75+ widgets + multi-window + 2D canvas)
-velox-kit = "0.5.2"
+velox-kit = "0.5.3"
 
 # Optional extras: advanced OpenType shaping / variable fonts, Tokio async runtime, custom shaders
-# velox-kit = { version = "0.5.2", features = ["swash", "tokio", "custom-shader"] }
+# velox-kit = { version = "0.5.3", features = ["swash", "tokio", "custom-shader"] }
 
 # Lightweight pure-software mode (no GPU required)
-# velox-kit = { version = "0.5.2", default-features = false, features = ["winit", "component"] }
+# velox-kit = { version = "0.5.3", default-features = false, features = ["winit", "component"] }
 ```
 
 | Crate | Role |

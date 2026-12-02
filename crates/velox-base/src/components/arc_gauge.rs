@@ -10,6 +10,7 @@ pub struct ArcGauge<'a> {
     pub percentage: u8,
     pub start_deg: u16,
     pub sweep_deg: u16,
+    pub spin_period_ms: u16,
     pub fill_color: Option<Color>,
     pub track_color: Option<Color>,
     pub label_color: Color,
@@ -29,6 +30,7 @@ impl<'a> ArcGauge<'a> {
             percentage: percentage.min(100),
             start_deg: 225,
             sweep_deg: 270,
+            spin_period_ms: 0,
             fill_color: None,
             track_color: None,
             label_color: Color::TRANSPARENT,
@@ -36,6 +38,13 @@ impl<'a> ArcGauge<'a> {
             style: Style::DEFAULT,
             style_ext: StyleExt::DEFAULT,
         }
+    }
+
+    /// 设置由引擎 Pass-4 零排版快径自动驱动的顺时针旋转周期（毫秒；`0` 表示静态圆弧）。
+    #[inline(always)]
+    pub const fn spin_period_ms(mut self, period_ms: u16) -> Self {
+        self.spin_period_ms = period_ms;
+        self
     }
 
     /// 设置圆弧线条像素宽度（默认 `8px`）。
@@ -101,7 +110,7 @@ impl<'a> Widget<'a> for ArcGauge<'a> {
         let sweep_deg10 = (self.sweep_deg as u32 * 10).clamp(20, 3500) as u16;
         let fill_sweep_deg10 = ((sweep_deg10 as u32 * self.percentage as u32) / 100) as u16;
 
-        let arc_elem = img_arc(
+        let arc_elem = img_arc_spinning(
             diam,
             diam,
             thick,
@@ -110,6 +119,7 @@ impl<'a> Widget<'a> for ArcGauge<'a> {
             fill_sweep_deg10,
             track_col,
             fill_col,
+            self.spin_period_ms,
         );
 
         let mut container = div().id(self.id).w(diam).h(diam).child(cx, arc_elem);

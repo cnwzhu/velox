@@ -2470,3 +2470,429 @@ fn test_gallery_borderless_custom_titlebar_and_history_navigation() {
         "titlebar Forward button (119) must navigate forward in history"
     );
 }
+
+#[test]
+fn test_canvas_ai_pulse_ship_bay_pan_marquee_and_sheet_click_edit() {
+    use desktop_app::{CanvasPreset, CanvasSuiteMode};
+    use velox_kit::canvas::CanvasDragMode;
+
+    let (mut engine, root) = create_desktop_app(DEFAULT_DESKTOP_WIDTH, 1100);
+    engine.view_mut(root).unwrap().active_story = GalleryStory::Canvas;
+    settle_entrance(&mut engine);
+
+    // 1. 船舶贝位图（Ship Bay）：验证双壳体船身横剖面全部位于甲板线 y >= -14.0 以下（彻底消除覆盖天空的大梯形）
+    let (ship_x, ship_y) = hit_center(&engine, 7103);
+    assert!(engine.dispatch_click(ship_x, ship_y));
+    let _ = engine.step_frame_dt(16);
+    {
+        let app = engine.view(root).unwrap();
+        assert_eq!(app.canvas_demo.preset, CanvasPreset::ShipBay);
+        assert_eq!(
+            app.canvas_demo.store.mesh_verts.len(),
+            12,
+            "ShipBay hull must consist of 8-vertex outer hull + 4-vertex cargo hold recess"
+        );
+        let min_y = app
+            .canvas_demo
+            .store
+            .mesh_verts
+            .iter()
+            .map(|v| v.y)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_y >= -15.0,
+            "ShipBay hull backdrop must stay below deck line (y >= -15), got min_y={min_y}"
+        );
+    }
+
+    // 2. Pan / Marquee 按钮切换：验证按钮视觉主色/描边区分 + Marquee 拖拽框选与松手自动收起 + Pan 拖拽平移
+    let button_bg_alpha = |eng: &VeloxEngine, id: u32| -> u8 {
+        eng.cached_draw_ops()
+            .iter()
+            .rev()
+            .find_map(|op| {
+                if op.id == Some(id) {
+                    if let DrawPayload::Quad { bg, .. } = op.payload {
+                        return Some(bg.a());
+                    }
+                }
+                None
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(button_bg_alpha(&engine, 7104), 255, "Pan must be solid primary initially");
+    assert_eq!(button_bg_alpha(&engine, 7105), 0, "Marquee must be outline initially");
+
+    let (mq_x, mq_y) = hit_center(&engine, 7105);
+    assert!(engine.dispatch_click(mq_x, mq_y));
+    settle_entrance(&mut engine);
+    assert_eq!(
+        engine.view(root).unwrap().canvas_demo.controller.drag_mode,
+        CanvasDragMode::Marquee
+    );
+    assert_eq!(button_bg_alpha(&engine, 7104), 0, "Pan must switch to outline");
+    assert_eq!(button_bg_alpha(&engine, 7105), 255, "Marquee must switch to solid primary");
+
+    // 在画布中心执行左键拖拽框选
+    let canvas_bounds = engine
+        .cached_draw_ops()
+        .iter()
+        .find(|op| op.id == Some(7100))
+        .expect("expected InteractiveCanvas id=7100")
+        .bounds;
+    let cx0 = canvas_bounds.x + canvas_bounds.w / 3;
+    let cy0 = canvas_bounds.y + canvas_bounds.h / 3;
+    let cx1 = canvas_bounds.x + (canvas_bounds.w * 2) / 3;
+    let cy1 = canvas_bounds.y + (canvas_bounds.h * 2) / 3;
+    assert!(engine.dispatch_pointer_down(cx0, cy0));
+    assert!(engine.dispatch_pointer_move(cx1, cy1));
+    assert!(
+        engine.view(root).unwrap().canvas_demo.controller.marquee.is_some(),
+        "dragging in Marquee mode must display active marquee box"
+    );
+    let _ = engine.dispatch_pointer_up(cx1, cy1);
+    let _ = engine.step_frame_dt(16);
+    let selected_after_marquee = engine
+        .view(root)
+        .unwrap()
+        .canvas_demo
+        .store
+        .states
+        .as_slice()
+        .iter()
+        .filter(|s| s.is_selected())
+        .count();
+    assert!(
+        selected_after_marquee > 0,
+        "Marquee drag must select items inside box"
+    );
+    // 松手移动鼠标后自动清除残留橡皮筋选框，同时保留选中态
+    let _ = engine.dispatch_pointer_move(cx1 + 4, cy1 + 4);
+    assert!(
+        engine.view(root).unwrap().canvas_demo.controller.marquee.is_none(),
+        "moving cursor after releasing Marquee must dismiss rubber-band box"
+    );
+
+    // 切回 Pan 模式并验证拖拽平移视口
+    let (pan_x, pan_y) = hit_center(&engine, 7104);
+    assert!(engine.dispatch_click(pan_x, pan_y));
+    let _ = engine.step_frame_dt(16);
+    assert_eq!(
+        engine.view(root).unwrap().canvas_demo.controller.drag_mode,
+        CanvasDragMode::Pan
+    );
+    let ox_before = engine.view(root).unwrap().canvas_demo.controller.viewport.offset_x;
+    assert!(engine.dispatch_pointer_down(cx0, cy0));
+    assert!(engine.dispatch_pointer_move(cx0 + 40, cy0 + 20));
+    let _ = engine.dispatch_pointer_up(cx0 + 40, cy0 + 20);
+    let ox_after = engine.view(root).unwrap().canvas_demo.controller.viewport.offset_x;
+    assert!(
+        (ox_after - ox_before - 40.0).abs() < 1.0,
+        "Pan mode drag must pan viewport by dx=40 (before={ox_before}, after={ox_after})"
+    );
+
+    // 3. AI NodeGraph 流动动画：不移动指针也必须持续 request_frame 推进流光脉冲
+    let (ng_x, ng_y) = hit_center(&engine, 7121);
+    assert!(engine.dispatch_click(ng_x, ng_y));
+    let _ = engine.step_frame_dt(16);
+    assert_eq!(
+        engine.view(root).unwrap().canvas_demo.suite_mode,
+        CanvasSuiteMode::NodeGraph
+    );
+    assert!(
+        engine.needs_redraw(),
+        "AI NodeGraph with edges must keep requesting frames for pulse flow without cursor movement"
+    );
+    let _ = engine.step_frame_dt(16);
+    assert!(
+        engine.needs_redraw(),
+        "AI NodeGraph must continue advancing pulse animation on subsequent idle ticks"
+    );
+
+    // 4. 1M SheetGrid 点击编辑 + 公式栏联动 + 实时聚合公式重算
+    let (sh_x, sh_y) = hit_center(&engine, 7122);
+    assert!(engine.dispatch_click(sh_x, sh_y));
+    let _ = engine.step_frame_dt(16);
+    assert_eq!(
+        engine.view(root).unwrap().canvas_demo.suite_mode,
+        CanvasSuiteMode::SheetGrid
+    );
+    let sheet_bounds = engine
+        .cached_draw_ops()
+        .iter()
+        .find(|op| op.id == Some(7142))
+        .expect("expected SheetGrid id=7142")
+        .bounds;
+    // B2 位于第 1 行(y = header_h + row_h = 26 + 24 = 50..74)、第 1 列(x = header_w + col0_w = 62 + 118 = 180..272)
+    let b2_x = sheet_bounds.x + 62 + 118 + 30;
+    let b2_y = sheet_bounds.y + 26 + 24 + 12;
+    assert!(engine.dispatch_pointer_down(b2_x, b2_y));
+    let _ = engine.dispatch_pointer_up(b2_x, b2_y);
+    let _ = engine.step_frame_dt(16);
+    {
+        let m = &engine.view(root).unwrap().canvas_demo.sheet_model;
+        assert_eq!(m.selection.focus.row, 1);
+        assert_eq!(m.selection.focus.col, 1);
+        assert!(
+            m.is_editing(),
+            "clicking cell B2 must immediately enter inline edit mode"
+        );
+    }
+    // B2 原值为 "120" -> 退格删 '0' 再输入 '5' -> "125"，回车提交并触发 SUM(B2:B7) 实时重算 (885 -> 890)
+    assert!(engine.dispatch_key(KeyCode::Backspace));
+    assert!(engine.dispatch_key(KeyCode::Char('5')));
+    assert!(engine.dispatch_key(KeyCode::Enter));
+    let _ = engine.step_frame_dt(16);
+    {
+        let m = &engine.view(root).unwrap().canvas_demo.sheet_model;
+        assert_eq!(m.eval_number(1, 1), Some(125.0));
+        let sum_b = m.eval_number(7, 1).expect("SUM(B2:B7)");
+        assert!(
+            (sum_b - 890.0).abs() < 1e-6,
+            "editing B2 from 120 to 125 must update SUM(B2:B7) to 890, got {sum_b}"
+        );
+    }
+}
+
+#[test]
+fn test_child_window_buttons_have_no_detached_top_border_at_175_dpi() {
+    use desktop_app::{mount_desktop_app, GalleryApp};
+
+    let mut app = velox_kit::application().build_headless_multi(|cx| {
+        velox_kit::init(cx);
+        let opts = WindowOptions::new("Velox Component Gallery")
+            .size(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+        velox_kit::open_window(opts, cx, |wcx| {
+            let mut app_state = GalleryApp::new().with_story(GalleryStory::WindowDrop);
+            app_state.theme_mode = ThemeMode::Light;
+            app_state.signals.theme_mode.set(ThemeMode::Light);
+            mount_desktop_app(wcx.engine_mut(), app_state)
+        })
+        .expect("Failed to open main gallery window");
+    });
+    let main_id = app.windows()[0].id;
+    let _ = app.step_all_dt(16);
+    app.window_mut(main_id).unwrap().engine.finish_animations();
+    let _ = app.step_all_dt(0);
+
+    let (open_x, open_y) = hit_center(&app.window(main_id).unwrap().engine, 2910);
+    assert!(app.window_mut(main_id).unwrap().engine.dispatch_click(open_x, open_y));
+    app.process_window_commands();
+    let child_id = app
+        .windows()
+        .iter()
+        .map(|w| w.id)
+        .find(|&id| id != main_id)
+        .expect("spawned child window");
+    let sf = 1.75f32;
+    app.window_mut(child_id).unwrap().engine.set_scale_factor(sf);
+    let _ = app.step_all_dt(16);
+
+    let child_eng = &app.window(child_id).unwrap().engine;
+    let vp = child_eng.viewport_region();
+    let pw = ((vp.w as f32) * sf).round() as usize;
+    let ph = ((vp.h as f32) * sf).round() as usize;
+    let mut r = velox_kit::renderers::wgpu::WgpuOffscreenRenderer::new(pw, ph);
+    if !r.ensure_gpu() {
+        return;
+    }
+    assert!(r.render_draw_ops_scaled(child_eng.cached_draw_ops(), vp, sf));
+    for btn_id in [3901u32, 3902u32] {
+        let b = child_eng
+            .cached_draw_ops()
+            .iter()
+            .find(|op| op.id == Some(btn_id))
+            .expect("child button op")
+            .bounds;
+        let py0 = ((b.y as f32) * sf).round() as usize;
+        let px_mid0 = ((b.x as f32) * sf).round() as usize + 14;
+        let px_mid1 = (((b.right()) as f32) * sf).round() as usize - 14;
+        for x in px_mid0..=px_mid1 {
+            let above = ((py0 - 1) * pw + x) * 4;
+            let top = (py0 * pw + x) * 4;
+            assert_eq!(
+                &r.rgba_buffer[above..above + 3],
+                &[255, 255, 255],
+                "button {btn_id} must not leak a detached 1px line above top edge at x={x}"
+            );
+            assert_ne!(
+                &r.rgba_buffer[top..top + 3],
+                &[255, 255, 255],
+                "button {btn_id} top edge must be solid with no 1px white gap at x={x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_titlebar_caption_icons_match_win11_geometry() {
+    use desktop_app::{mount_desktop_app, GalleryApp};
+
+    let mut engine = VeloxEngine::new(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+    let _root = mount_desktop_app(&mut engine, GalleryApp::new());
+    let _ = engine.step_frame_dt(16);
+
+    let ops = engine.cached_draw_ops();
+    let btn_bounds = |id: u32| {
+        ops.iter()
+            .find(|op| op.id == Some(id))
+            .unwrap_or_else(|| panic!("missing titlebar caption button id={id}"))
+            .bounds
+    };
+    let min_b = btn_bounds(107);
+    let max_b = btn_bounds(108);
+    let close_b = btn_bounds(109);
+
+    let inside = |inner: Region, outer: Region| {
+        inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.right() <= outer.right()
+            && inner.bottom() <= outer.bottom()
+    };
+
+    // Minimize (id=107): 10x1 像素对齐横向直线，匹配 Win11 10dp 规格
+    let has_min_bar = ops.iter().any(|op| {
+        op.id.is_none()
+            && inside(op.bounds, min_b)
+            && op.bounds.w == 10
+            && op.bounds.h == 1
+            && matches!(op.payload, DrawPayload::Quad { bg, .. } if bg.a() > 0)
+    });
+    assert!(
+        has_min_bar,
+        "minimize caption button (id=107) must render a crisp 10x1 bar matching Win11 native size"
+    );
+
+    // Maximize (id=108): 10x10 等宽等高 1px 描边圆角方框（圆角 1px）
+    let has_max_box = ops.iter().any(|op| {
+        op.id.is_none()
+            && inside(op.bounds, max_b)
+            && op.bounds.w == 10
+            && op.bounds.h == 10
+            && matches!(
+                op.payload,
+                DrawPayload::Quad {
+                    rounded: 1,
+                    border_width: 1,
+                    border_color,
+                    ..
+                } if border_color.a() > 0
+            )
+    });
+    assert!(
+        has_max_box,
+        "maximize caption button (id=108) must render a square 10x10 1px-bordered Fluent box"
+    );
+
+    // Close (id=109): 12x12 对角线 SVG（20/24 跨度 ≈ 10dp，与最小化/最大化视觉等宽）
+    let has_close_x = ops.iter().any(|op| {
+        op.id.is_none()
+            && inside(op.bounds, close_b)
+            && op.bounds.w == 12
+            && op.bounds.h == 12
+            && matches!(
+                op.payload,
+                DrawPayload::Sprite(SpriteSource::Svg {
+                    stroke_width_x10,
+                    ..
+                }) if stroke_width_x10 >= 20
+            )
+    });
+    assert!(
+        has_close_x,
+        "close caption button (id=109) must render a 12x12 crisp SVG cross matching Win11 native size"
+    );
+}
+
+#[test]
+fn test_loading_button_spinner_uses_pass4_fast_path_and_tiny_damage() {
+    use desktop_app::{mount_desktop_app, GalleryApp};
+
+    let mut engine = VeloxEngine::new(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+    let root = mount_desktop_app(
+        &mut engine,
+        GalleryApp::new().with_story(GalleryStory::Buttons),
+    );
+    let _ = engine.step_frame_dt(16);
+    engine.finish_animations();
+    let _ = engine.step_frame_dt(0);
+    // 再走一帧让首次提交后的静态快照基准就位
+    let _ = engine.step_frame_dt(16);
+
+    let root_renders_before = engine.pod_render_count(root);
+    let solves_before = engine.layout_solve_count();
+    let fast_before = engine.fast_paint_pass_count();
+
+    let find_spinner_angle = |eng: &VeloxEngine| -> (u16, Region) {
+        eng.cached_draw_ops()
+            .iter()
+            .find_map(|op| match op.payload {
+                DrawPayload::Sprite(SpriteSource::Arc {
+                    start_deg10,
+                    spin_period_ms,
+                    ..
+                }) if spin_period_ms > 0 => Some((start_deg10, op.bounds)),
+                _ => None,
+            })
+            .expect("expected active spinning Arc in Submitting button")
+    };
+
+    let (angle0, spinner_bounds) = find_spinner_angle(&engine);
+
+    for step in 1..=6 {
+        assert!(
+            engine.needs_redraw(),
+            "active loading spinner must keep engine scheduling frames at step {step}"
+        );
+        let dmg = engine.step_frame_dt(16);
+        assert!(
+            !dmg.is_empty(),
+            "spinning arc must produce a localized dirty damage region at step {step}"
+        );
+        let total_dmg_area: i32 = dmg
+            .iter()
+            .map(|r| (r.w.max(0) as i32) * (r.h.max(0) as i32))
+            .sum();
+        assert!(
+            total_dmg_area <= 32 * 32,
+            "spinner damage must stay tightly bounded to the tiny arc ({spinner_bounds:?}), got {dmg:?} (area={total_dmg_area})"
+        );
+    }
+
+    let (angle1, _) = find_spinner_angle(&engine);
+    assert_ne!(
+        angle0, angle1,
+        "spinning arc start_deg10 must advance continuously across Pass-4-Only frames"
+    );
+    assert_eq!(
+        engine.pod_render_count(root),
+        root_renders_before,
+        "loading spinner must NOT re-run GalleryApp::render()"
+    );
+    assert_eq!(
+        engine.layout_solve_count(),
+        solves_before,
+        "loading spinner must NOT trigger full Flex layout solves"
+    );
+    assert_eq!(
+        engine.fast_paint_pass_count(),
+        fast_before + 6,
+        "every spinner frame must hit the zero-layout Pass-4-Only fast path"
+    );
+
+    // 点击 "Toggle Loading" (id=1116) 关闭旋转，过渡结束后应彻底回归 0% CPU 休眠
+    let (tx, ty) = hit_center(&engine, 1116);
+    assert!(engine.dispatch_click(tx, ty));
+    let mut settled = false;
+    for _ in 0..80 {
+        let _ = engine.step_frame_dt(16);
+        if !engine.needs_redraw() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(
+        settled,
+        "after toggling loading off, engine must return to 0% CPU idle sleep"
+    );
+}

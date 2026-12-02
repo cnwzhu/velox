@@ -253,11 +253,39 @@ impl WgpuMemoryStats {
 /// 大于等于该阈值的大字号标题与缩放文本自动走零图集 Slug 2.0 曲线管线，避免撑爆字形图集与触发重光栅化。
 pub const DEFAULT_SLUG_TEXT_THRESHOLD_PX: f32 = 28.0;
 
+/// 1:1 逐像素全屏三角形上屏 Blit 着色器（`textureLoad` 零采样插值）：
+/// 规避部分 GPU 驱动（如 NVIDIA RTX DX12）在两个 `RENDER_ATTACHMENT` 纹理间执行
+/// `CopyTextureRegion`（`copy_texture_to_texture`）时因硬件 DCC 压缩瓦片误解导致的 1–2px 边框断缝。
+const PRESENT_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src_tex, vec2<i32>(pos.xy), 0);
+}
+"#;
+
+struct PresentBlitPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+}
+
 /// 自研轻量级 `wgpu` 2D SDF 渲染管线核心（绑定任意目标 `TextureView` 即可渲染）。
 pub struct WgpuRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
+    present_blit: Option<PresentBlitPipeline>,
     viewport_buf: wgpu::Buffer,
     viewport_capacity: usize,
     viewport_slots: Vec<AlignedViewportSlot>,
@@ -551,6 +579,7 @@ impl WgpuRenderer {
             pipeline,
             bind_group_layout,
             bind_group,
+            present_blit: None,
             viewport_buf,
             viewport_capacity: INIT_VIEWPORT_SLOTS,
             viewport_slots: Vec::with_capacity(INIT_VIEWPORT_SLOTS),
@@ -1554,6 +1583,7 @@ impl WgpuRenderer {
                 fill_sweep_deg10,
                 track_color,
                 fill_color,
+                ..
             }) => {
                 self.primitives.push(make_arc_primitive(
                     shifted_sb,
@@ -2879,10 +2909,149 @@ impl WgpuRenderer {
         );
     }
 
-    /// 面向持久渲染目标的局部 Scissor 渲染 + 同 `CommandEncoder` 硬件纹理拷贝上屏（单次 `queue.submit`）。
+    fn ensure_present_blit(&mut self, device: &wgpu::Device) -> &PresentBlitPipeline {
+        if self.present_blit.is_none() {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("velox_present_blit_shader"),
+                source: wgpu::ShaderSource::Wgsl(PRESENT_BLIT_WGSL.into()),
+            });
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("velox_present_blit_bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("velox_present_blit_layout"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("velox_present_blit_pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.target_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: self.pipeline_cache.as_deref().map(|c| c.wgpu_cache()),
+            });
+            self.present_blit = Some(PresentBlitPipeline { pipeline, bgl });
+        }
+        self.present_blit.as_ref().unwrap()
+    }
+
+    /// 为持久离屏主纹理视图创建并缓存 1:1 全屏 `textureLoad` 上屏 Blit 用的 `BindGroup`。
+    pub(crate) fn create_present_blit_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        src_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let blit = self.ensure_present_blit(device);
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("velox_present_blit_bg"),
+            layout: &blit.bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(src_view),
+            }],
+        })
+    }
+
+    #[inline]
+    fn encode_present_blit_pass(
+        blit: &PresentBlitPipeline,
+        encoder: &mut wgpu::CommandEncoder,
+        src_bg: &wgpu::BindGroup,
+        dst_view: &wgpu::TextureView,
+    ) {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("velox_present_blit_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&blit.pipeline);
+        rpass.set_bind_group(0, src_bg, &[]);
+        rpass.draw(0..3, 0..1);
+    }
+
+    /// 面向持久渲染目标的局部 Scissor 渲染 + 同 `CommandEncoder` 1:1 全屏 `textureLoad` Blit 上屏（单次 `queue.submit`）。
     ///
+    /// 相比 `copy_texture_to_texture`，通过采样读 + 渲染目标写完成 1:1 搬运可彻底规避部分 GPU 驱动
+    /// （如 NVIDIA RTX DX12）在两个 `RENDER_ATTACHMENT` 间执行 `CopyTextureRegion` 时触发的 DCC 压缩瓦片 1px 边框错位。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_to_view_dirty_with_blit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ops: &[DrawOp<'_>],
+        viewport: Region,
+        scale_factor: f32,
+        target_view: &wgpu::TextureView,
+        phys_width: u32,
+        phys_height: u32,
+        dirty_regions: &[Region],
+        clear_color: wgpu::Color,
+        post_blit: Option<(&wgpu::BindGroup, &wgpu::TextureView)>,
+    ) -> bool {
+        self.render_to_view_dirty_inner(
+            device,
+            queue,
+            ops,
+            viewport,
+            scale_factor,
+            target_view,
+            phys_width,
+            phys_height,
+            dirty_regions,
+            clear_color,
+            None,
+            post_blit,
+        )
+    }
+
+    /// 面向持久渲染目标的局部 Scissor 渲染 + 同 `CommandEncoder` 上屏搬运（单次 `queue.submit`）。
+    ///
+    /// - 若源/目标纹理分别支持 `TEXTURE_BINDING` 与 `RENDER_ATTACHMENT`，自动走 1:1 `textureLoad` 全屏 Blit
+    ///   以规避部分驱动 `CopyTextureRegion` DCC 瓦片错位；否则退回 `copy_texture_to_texture`。
     /// - 返回 `true` 表示本次实际命中了 `LoadOp::Load + set_scissor_rect` 局部增量重绘（并跳过非脏区图元 CPU 编码）；
-    /// - 返回 `false` 表示因透明底、多 Pass 图层或 `SceneCanvas` 退化为整屏重绘（若传入 `post_copy`，同样在提交后完成拷贝上屏）。
+    /// - 返回 `false` 表示因透明底、多 Pass 图层或 `SceneCanvas` 退化为整屏重绘（若传入 `post_copy`，同样在提交后完成上屏）。
     #[allow(clippy::too_many_arguments)]
     pub fn render_to_view_dirty_with_copy(
         &mut self,
@@ -2898,24 +3067,96 @@ impl WgpuRenderer {
         clear_color: wgpu::Color,
         post_copy: Option<(&wgpu::Texture, &wgpu::Texture)>,
     ) -> bool {
+        if let Some((src_tex, dst_tex)) = post_copy {
+            if src_tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                && dst_tex.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                && dst_tex.format() == self.target_format
+            {
+                let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let src_bg = self.create_present_blit_bind_group(device, &src_view);
+                return self.render_to_view_dirty_inner(
+                    device,
+                    queue,
+                    ops,
+                    viewport,
+                    scale_factor,
+                    target_view,
+                    phys_width,
+                    phys_height,
+                    dirty_regions,
+                    clear_color,
+                    None,
+                    Some((&src_bg, &dst_view)),
+                );
+            }
+        }
+        self.render_to_view_dirty_inner(
+            device,
+            queue,
+            ops,
+            viewport,
+            scale_factor,
+            target_view,
+            phys_width,
+            phys_height,
+            dirty_regions,
+            clear_color,
+            post_copy,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_to_view_dirty_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ops: &[DrawOp<'_>],
+        viewport: Region,
+        scale_factor: f32,
+        target_view: &wgpu::TextureView,
+        phys_width: u32,
+        phys_height: u32,
+        dirty_regions: &[Region],
+        clear_color: wgpu::Color,
+        post_copy: Option<(&wgpu::Texture, &wgpu::Texture)>,
+        post_blit: Option<(&wgpu::BindGroup, &wgpu::TextureView)>,
+    ) -> bool {
         self.text_layout_epoch = self.text_layout_epoch.wrapping_add(1);
         let pw = phys_width.max(1);
         let ph = phys_height.max(1);
-        let submit_copy_only = |src_tex: &wgpu::Texture, dst_tex: &wgpu::Texture| {
-            let mut copy_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("velox_wgpu_persistent_copy_encoder"),
-            });
-            copy_enc.copy_texture_to_texture(
-                src_tex.as_image_copy(),
-                dst_tex.as_image_copy(),
-                wgpu::Extent3d {
-                    width: pw,
-                    height: ph,
-                    depth_or_array_layers: 1,
-                },
-            );
-            queue.submit([copy_enc.finish()]);
-        };
+        if post_blit.is_some() {
+            let _ = self.ensure_present_blit(device);
+        }
+        let submit_present_only =
+            |blit_pipe: Option<&PresentBlitPipeline>,
+             post_copy: Option<(&wgpu::Texture, &wgpu::Texture)>,
+             post_blit: Option<(&wgpu::BindGroup, &wgpu::TextureView)>| {
+                if let (Some(blit), Some((src_bg, dst_view))) = (blit_pipe, post_blit) {
+                    let mut blit_enc =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("velox_wgpu_persistent_blit_encoder"),
+                        });
+                    Self::encode_present_blit_pass(blit, &mut blit_enc, src_bg, dst_view);
+                    queue.submit([blit_enc.finish()]);
+                } else if let Some((src_tex, dst_tex)) = post_copy {
+                    let mut copy_enc =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("velox_wgpu_persistent_copy_encoder"),
+                        });
+                    copy_enc.copy_texture_to_texture(
+                        src_tex.as_image_copy(),
+                        dst_tex.as_image_copy(),
+                        wgpu::Extent3d {
+                            width: pw,
+                            height: ph,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    queue.submit([copy_enc.finish()]);
+                }
+            };
 
         if dirty_regions.is_empty() {
             self.render_to_view(
@@ -2929,9 +3170,7 @@ impl WgpuRenderer {
                 ph,
                 clear_color,
             );
-            if let Some((src_tex, dst_tex)) = post_copy {
-                submit_copy_only(src_tex, dst_tex);
-            }
+            submit_present_only(self.present_blit.as_ref(), post_copy, post_blit);
             return false;
         }
         if crate::renderers::software::ops_have_layers_or_blend(ops) && !viewport.is_empty() {
@@ -2948,9 +3187,7 @@ impl WgpuRenderer {
                 clear_color,
                 Some(dirty_regions),
             );
-            if let Some((src_tex, dst_tex)) = post_copy {
-                submit_copy_only(src_tex, dst_tex);
-            }
+            submit_present_only(self.present_blit.as_ref(), post_copy, post_blit);
             return false;
         }
         // A load-and-repaint pass is safe only if it overwrites the previous
@@ -2974,9 +3211,7 @@ impl WgpuRenderer {
                 ph,
                 clear_color,
             );
-            if let Some((src_tex, dst_tex)) = post_copy {
-                submit_copy_only(src_tex, dst_tex);
-            }
+            submit_present_only(self.present_blit.as_ref(), post_copy, post_blit);
             return false;
         }
 
@@ -3008,9 +3243,7 @@ impl WgpuRenderer {
             }
         }
         if du_x0 >= du_x1 || du_y0 >= du_y1 || phys_x0 >= phys_x1 || phys_y0 >= phys_y1 {
-            if let Some((src_tex, dst_tex)) = post_copy {
-                submit_copy_only(src_tex, dst_tex);
-            }
+            submit_present_only(self.present_blit.as_ref(), post_copy, post_blit);
             return true;
         }
         let dirty_union = Region::new(
@@ -3123,8 +3356,10 @@ impl WgpuRenderer {
                 }
             }
         }
-        // 在同一个 CommandEncoder 末尾直接将持久渲染目标拷入 Swapchain，单次 submit 零多余同步开销
-        if let Some((src_tex, dst_tex)) = post_copy {
+        // 在同一个 CommandEncoder 末尾将持久渲染目标 1:1 上屏（优先 `textureLoad` 全屏 Blit 规避 DX12 `CopyTextureRegion` DCC 瓦片错位）
+        if let (Some(blit), Some((src_bg, dst_view))) = (self.present_blit.as_ref(), post_blit) {
+            Self::encode_present_blit_pass(blit, &mut encoder, src_bg, dst_view);
+        } else if let Some((src_tex, dst_tex)) = post_copy {
             encoder.copy_texture_to_texture(
                 src_tex.as_image_copy(),
                 dst_tex.as_image_copy(),
@@ -4660,5 +4895,222 @@ impl WgpuRenderer {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod present_blit_tests {
+    use super::*;
+
+    #[test]
+    fn test_present_blit_preserves_sharp_borders_without_dx12_copy_corruption() {
+        let backends = if cfg!(target_os = "windows") {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::PRIMARY
+        };
+        let instance = super::super::create_wgpu_instance(backends);
+        let adapters = super::super::block_on(instance.enumerate_adapters(backends));
+        let mut tested = 0usize;
+        for adapter in adapters {
+            let info = adapter.get_info();
+            if info.device_type == wgpu::DeviceType::Cpu {
+                continue;
+            }
+            let req_limits = wgpu::Limits {
+                max_inter_stage_shader_variables: 15,
+                ..wgpu::Limits::default()
+            };
+            let Some((device, queue, _)) = super::super::pso_cache::request_device_with_pso_cache(
+                &adapter,
+                "velox_present_blit_test_dev",
+                req_limits,
+            ) else {
+                continue;
+            };
+            let fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+            let sf = 1.5f32;
+            let vp = Region::new(0, 0, 1280, 820);
+            let pw = ((vp.w as f32) * sf).round() as u32;
+            let ph = ((vp.h as f32) * sf).round() as u32;
+            let white = Color::rgb(255, 255, 255);
+            let blue = Color::rgb(37, 99, 235);
+            let alert_bg = Color::rgb(239, 246, 255);
+            let alert_bd = Color::rgb(96, 165, 250);
+            let ops = [
+                DrawOp {
+                    id: None,
+                    bounds: vp,
+                    clip: vp,
+                    clip_radius: 0,
+                    subpx_q4: 0,
+                    payload: DrawPayload::Quad {
+                        bg: white,
+                        bg_grad: white,
+                        border_color: Color::TRANSPARENT,
+                        rounded: 0,
+                        border_width: 0,
+                    },
+                },
+                DrawOp {
+                    id: Some(2),
+                    bounds: Region::new(277, 229, 75, 32),
+                    clip: vp,
+                    clip_radius: 0,
+                    subpx_q4: 0,
+                    payload: DrawPayload::Quad {
+                        bg: blue,
+                        bg_grad: blue,
+                        border_color: Color::TRANSPARENT,
+                        rounded: 6,
+                        border_width: 0,
+                    },
+                },
+                DrawOp {
+                    id: Some(4),
+                    bounds: Region::new(263, 300, 500, 60),
+                    clip: vp,
+                    clip_radius: 0,
+                    subpx_q4: 0,
+                    payload: DrawPayload::Quad {
+                        bg: alert_bg,
+                        bg_grad: alert_bg,
+                        border_color: alert_bd,
+                        rounded: 10,
+                        border_width: 1,
+                    },
+                },
+            ];
+
+            let mut ren = WgpuRenderer::new_window_with_cache(&device, fmt, None);
+            let p_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("velox_test_persistent"),
+                size: wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let p_view = p_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let p_bg = ren.create_present_blit_bind_group(&device, &p_view);
+
+            let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("velox_test_swap_dst"),
+                size: wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            // 1. 首帧整屏写入持久纹理并 Blit 到目标
+            let _ = ren.render_to_view_dirty_with_blit(
+                &device,
+                &queue,
+                &ops,
+                vp,
+                sf,
+                &p_view,
+                pw,
+                ph,
+                &[],
+                wgpu::Color::WHITE,
+                Some((&p_bg, &dst_view)),
+            );
+            // 2. 局部脏区 Scissor 重绘并同 Encoder Blit 到目标
+            let used_partial = ren.render_to_view_dirty_with_blit(
+                &device,
+                &queue,
+                &ops,
+                vp,
+                sf,
+                &p_view,
+                pw,
+                ph,
+                &[Region::new(260, 225, 510, 140)],
+                wgpu::Color::WHITE,
+                Some((&p_bg, &dst_view)),
+            );
+            assert!(used_partial, "localized damage must hit partial Scissor + Blit fast path");
+
+            let padded = (pw * 4).div_ceil(256) * 256;
+            let rb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("velox_test_rb"),
+                size: (padded * ph) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                dst_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &rb,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(ph),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([enc.finish()]);
+            let slice = rb.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range().unwrap();
+
+            // 验证 Alert 顶边（ay0=450）：y=449 为纯白，y=450..451 为连续 2px 蓝边框，y=452 为浅蓝填充（零 1px 断缝！）
+            let ay0 = (300.0 * sf).round() as u32;
+            let acx = (263.0 * sf).round() as u32 + 250;
+            let px_rgb = |x: u32, y: u32| -> [u8; 3] {
+                let p = (y * padded + x * 4) as usize;
+                [data[p + 2], data[p + 1], data[p]]
+            };
+            assert_eq!(px_rgb(acx, ay0 - 1), [255, 255, 255], "adapter={} alert above-top must be white", info.name);
+            assert_eq!(px_rgb(acx, ay0), [96, 165, 250], "adapter={} alert top border row 0 must be solid", info.name);
+            assert_eq!(px_rgb(acx, ay0 + 1), [96, 165, 250], "adapter={} alert top border row 1 must be solid", info.name);
+            assert_eq!(px_rgb(acx, ay0 + 2), [239, 246, 255], "adapter={} alert interior fill must start cleanly", info.name);
+
+            // 验证 Primary 按钮顶边（by0=344）与左边（bx0=416）无 1px/2px 分离断缝
+            let bx0 = (277.0 * sf).round() as u32;
+            let by0 = (229.0 * sf).round() as u32;
+            let bcx = bx0 + ((75.0 * sf).round() as u32) / 2;
+            let bcy = by0 + ((32.0 * sf).round() as u32) / 2;
+            assert_eq!(px_rgb(bcx, by0 - 1), [255, 255, 255], "adapter={} button above-top must be white", info.name);
+            assert_eq!(px_rgb(bcx, by0), [37, 99, 235], "adapter={} button top edge must be solid blue", info.name);
+            assert_eq!(px_rgb(bcx, by0 + 1), [37, 99, 235], "adapter={} button row 1 must be solid blue", info.name);
+            assert_eq!(px_rgb(bx0 - 1, bcy), [255, 255, 255], "adapter={} button outside-left must be white", info.name);
+            assert_eq!(px_rgb(bx0, bcy), [37, 99, 235], "adapter={} button left edge must be solid blue", info.name);
+            assert_eq!(px_rgb(bx0 + 1, bcy), [37, 99, 235], "adapter={} button col 1 must be solid blue", info.name);
+
+            drop(data);
+            rb.unmap();
+            tested += 1;
+            if tested >= 2 {
+                break;
+            }
+        }
     }
 }

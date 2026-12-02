@@ -771,6 +771,7 @@ pub(crate) fn rasterize_region_scaled<P: PixelFormat>(
                 fill_sweep_deg10,
                 track_color,
                 fill_color,
+                ..
             }) => {
                 rasterize_arc_sdf_scaled(
                     sb,

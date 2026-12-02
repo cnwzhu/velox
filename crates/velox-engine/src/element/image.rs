@@ -51,6 +51,8 @@ pub enum SpriteSource<'a> {
         sweep_deg10: u16,
         /// 前景填充进度跨度（单位 `0.1°`）。
         fill_sweep_deg10: u16,
+        /// 引擎原生 Pass-4 自旋周期（毫秒，`0` 表示静止圆弧；`> 0` 时由引擎 Pass-4 零排版快路径自动推进角度）。
+        spin_period_ms: u16,
         /// 背景轨道颜色。
         track_color: Color,
         /// 前景填充颜色。
@@ -101,6 +103,7 @@ impl<'a> PartialEq for SpriteSource<'a> {
                     start_deg10: s1,
                     sweep_deg10: sw1,
                     fill_sweep_deg10: f1,
+                    spin_period_ms: sp1,
                     track_color: tc1,
                     fill_color: fc1,
                 },
@@ -109,10 +112,19 @@ impl<'a> PartialEq for SpriteSource<'a> {
                     start_deg10: s2,
                     sweep_deg10: sw2,
                     fill_sweep_deg10: f2,
+                    spin_period_ms: sp2,
                     track_color: tc2,
                     fill_color: fc2,
                 },
-            ) => t1 == t2 && s1 == s2 && sw1 == sw2 && f1 == f2 && tc1 == tc2 && fc1 == fc2,
+            ) => {
+                t1 == t2
+                    && s1 == s2
+                    && sw1 == sw2
+                    && f1 == f2
+                    && sp1 == sp2
+                    && tc1 == tc2
+                    && fc1 == fc2
+            }
             _ => false,
         }
     }
@@ -156,6 +168,7 @@ impl<'a> core::fmt::Debug for SpriteSource<'a> {
                 fill_sweep_deg10,
                 track_color,
                 fill_color,
+                spin_period_ms,
             } => f
                 .debug_struct("Arc")
                 .field("thickness", &thickness)
@@ -164,6 +177,7 @@ impl<'a> core::fmt::Debug for SpriteSource<'a> {
                 .field("fill_sweep_deg10", &fill_sweep_deg10)
                 .field("track_color", &track_color)
                 .field("fill_color", &fill_color)
+                .field("spin_period_ms", &spin_period_ms)
                 .finish(),
         }
     }
@@ -319,6 +333,33 @@ pub const fn img_arc(
     track_color: Color,
     fill_color: Color,
 ) -> Img<'static> {
+    img_arc_spinning(
+        width,
+        height,
+        thickness,
+        start_deg10,
+        sweep_deg10,
+        fill_sweep_deg10,
+        track_color,
+        fill_color,
+        0,
+    )
+}
+
+/// 构造一个由引擎 Pass-4 零排版快路径驱动连续自旋的解析圆弧 SDF 图元节点（`spin_period_ms > 0` 时无需调用 `cx.request_frame()`，彻底跳过视图重建与 Flex 布局）。
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub const fn img_arc_spinning(
+    width: i16,
+    height: i16,
+    thickness: u8,
+    start_deg10: u16,
+    sweep_deg10: u16,
+    fill_sweep_deg10: u16,
+    track_color: Color,
+    fill_color: Color,
+    spin_period_ms: u16,
+) -> Img<'static> {
     Img {
         width,
         height,
@@ -327,6 +368,7 @@ pub const fn img_arc(
             start_deg10,
             sweep_deg10,
             fill_sweep_deg10,
+            spin_period_ms,
             track_color,
             fill_color,
         },

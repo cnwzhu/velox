@@ -453,6 +453,11 @@ pub struct MotionCache {
     reduced_motion: bool,
     /// 本帧 Pass 4 捕获到的活跃文本输入光标精确屏幕逻辑矩形（供系统 IME 候选框实时跟随光标）。
     ime_caret_bounds: Option<Region>,
+    /// 引擎当前单调动画时钟（毫秒），供 Pass-4 零排版连续动画（如自旋 Arc）直接计算相位。
+    clock_ms: u32,
+    /// 本帧 Pass 4 是否发射了引擎原生连续动画图元（如 `SpriteSource::Arc { spin_period_ms > 0 }`），
+    /// 允许后续帧走 `run_pass4_only_frame` 零排版快路径而无需每帧重建视图树与 Flex 布局。
+    pass4_continuous_anim: bool,
 }
 
 impl Default for MotionCache {
@@ -471,7 +476,27 @@ impl MotionCache {
             scroll_stale_bits: 0,
             reduced_motion: false,
             ime_caret_bounds: None,
+            clock_ms: 0,
+            pass4_continuous_anim: false,
         }
+    }
+
+    /// 同步引擎当前帧单调时钟（毫秒），供 Pass-4 零排版连续动画读取。
+    #[inline(always)]
+    pub(crate) fn set_clock_ms(&mut self, now_ms: u32) {
+        self.clock_ms = now_ms;
+    }
+
+    /// 读取引擎当前帧单调时钟（毫秒）。
+    #[inline(always)]
+    pub(crate) const fn clock_ms(&self) -> u32 {
+        self.clock_ms
+    }
+
+    /// 标记本帧 Pass-4 包含引擎原生连续动画（例如自旋圆弧 Spinner），下帧自动走零排版快路径。
+    #[inline(always)]
+    pub(crate) fn mark_pass4_continuous_anim(&mut self) {
+        self.pass4_continuous_anim = true;
     }
 
     /// 记录本帧 Pass 4 布局求解得到的精确文本输入光标逻辑屏幕矩形。
@@ -655,10 +680,11 @@ impl MotionCache {
         any_stepped
     }
 
-    /// 是否存在正在进行的过渡动画、幽灵退场或弹性惯性滚动。
+    /// 是否存在正在进行的过渡动画、幽灵退场、弹性惯性滚动或 Pass-4 连续动画（如自旋加载指示器）。
     #[inline]
     pub fn has_active_animations(&self) -> bool {
-        self.transitions.iter().any(|t| t.is_active())
+        self.pass4_continuous_anim
+            || self.transitions.iter().any(|t| t.is_active())
             || self.ghosts.iter().any(|g| g.active_exiting)
             || self.scroll_offsets.iter().any(|s| {
                 s.velocity_y != 0
@@ -675,6 +701,7 @@ impl MotionCache {
     /// 帧求解开始：清除所有槽位与幽灵快照的访问标记（由布局求解器自动调用）。
     pub fn begin_frame(&mut self) {
         self.ime_caret_bounds = None;
+        self.pass4_continuous_anim = false;
         for tr in self.transitions.iter_mut() {
             tr.set_seen(false);
         }

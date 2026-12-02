@@ -53,7 +53,7 @@
 
 ```toml
 [dependencies]
-velox-kit = "0.5.2"
+velox-kit = "0.5.3"
 ```
 
 约 35 行纯 Rust 即可启动你的第一个原生桌面应用：
@@ -219,13 +219,13 @@ cargo run -p desktop_app -- --story overview --light --lang zh
 ```toml
 [dependencies]
 # 推荐一站式入口（GPU 加速 + 75+ 组件 + 多窗口与文件拖放 + 2D 画布）
-velox-kit = "0.5.2"
+velox-kit = "0.5.3"
 
 # 按需开启高级排版/可变字体、Tokio 异步运行时与自定义着色器
-# velox-kit = { version = "0.5.2", features = ["swash", "tokio", "custom-shader"] }
+# velox-kit = { version = "0.5.3", features = ["swash", "tokio", "custom-shader"] }
 
 # 轻量纯软件渲染模式（无需 GPU）
-# velox-kit = { version = "0.5.2", default-features = false, features = ["winit", "component"] }
+# velox-kit = { version = "0.5.3", default-features = false, features = ["winit", "component"] }
 ```
 
 | Crate | 说明 |

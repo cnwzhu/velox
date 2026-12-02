@@ -1176,6 +1176,7 @@ mod std_layers {
                 fill_sweep_deg10,
                 track_color,
                 fill_color,
+                ..
             }) => {
                 rasterize_arc_sdf_scaled(
                     sb,

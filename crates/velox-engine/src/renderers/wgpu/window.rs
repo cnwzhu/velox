@@ -354,15 +354,9 @@ impl PreparedWgpuContext {
 
         let w = width.max(1);
         let h = height.max(1);
-        let surface_supports_copy_dst = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
-        let surface_usage = if surface_supports_copy_dst {
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
-        } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-        };
         let present_mode = select_surface_present_mode(&caps);
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: surface_usage,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: w,
             height: h,
@@ -399,7 +393,6 @@ impl PreparedWgpuContext {
             persistent_target: None,
             persistent_valid: false,
             persistent_target_enabled: true,
-            surface_supports_copy_dst,
             last_frame_used_partial_repaint: false,
             last_configure_us: 0,
             last_acquire_us: 0,
@@ -436,10 +429,9 @@ pub enum SurfacePresentOutcome {
 pub struct WgpuWindowRenderer {
     // 析构顺序：先释放管线/纹理/表面，再释放队列、设备与实例
     renderer: WgpuRenderer,
-    persistent_target: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
+    persistent_target: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup, u32, u32)>,
     persistent_valid: bool,
     persistent_target_enabled: bool,
-    surface_supports_copy_dst: bool,
     last_frame_used_partial_repaint: bool,
     last_configure_us: u64,
     last_acquire_us: u64,
@@ -530,15 +522,9 @@ impl WgpuWindowRenderer {
 
         let w = width.max(1);
         let h = height.max(1);
-        let surface_supports_copy_dst = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
-        let surface_usage = if surface_supports_copy_dst {
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
-        } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-        };
         let present_mode = select_surface_present_mode(&caps);
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: surface_usage,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: w,
             height: h,
@@ -580,7 +566,6 @@ impl WgpuWindowRenderer {
             persistent_target: None,
             persistent_valid: false,
             persistent_target_enabled: true,
-            surface_supports_copy_dst,
             last_frame_used_partial_repaint: false,
             last_configure_us: 0,
             last_acquire_us: 0,
@@ -643,15 +628,9 @@ impl WgpuWindowRenderer {
 
         let w = width.max(1);
         let h = height.max(1);
-        let surface_supports_copy_dst = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
-        let surface_usage = if surface_supports_copy_dst {
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
-        } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-        };
         let present_mode = select_surface_present_mode(&caps);
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: surface_usage,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: w,
             height: h,
@@ -683,7 +662,6 @@ impl WgpuWindowRenderer {
             persistent_target: None,
             persistent_valid: false,
             persistent_target_enabled: true,
-            surface_supports_copy_dst,
             last_frame_used_partial_repaint: false,
             last_configure_us: 0,
             last_acquire_us: 0,
@@ -874,7 +852,7 @@ impl WgpuWindowRenderer {
     /// 返回当前是否启用了窗口级持久渲染目标局部重绘。
     #[inline]
     pub const fn persistent_target_enabled(&self) -> bool {
-        self.persistent_target_enabled && self.surface_supports_copy_dst
+        self.persistent_target_enabled
     }
 
     /// 返回最近一帧是否实际命中了持久渲染目标的局部 Scissor 增量重绘（`ReusedBuffer` 语义）。
@@ -888,7 +866,7 @@ impl WgpuWindowRenderer {
     pub fn persistent_target_bytes(&self) -> usize {
         self.persistent_target
             .as_ref()
-            .map(|(_, _, w, h)| (*w as usize).saturating_mul(*h as usize).saturating_mul(4))
+            .map(|(_, _, _, w, h)| (*w as usize).saturating_mul(*h as usize).saturating_mul(4))
             .unwrap_or(0)
     }
 
@@ -922,11 +900,11 @@ impl WgpuWindowRenderer {
         self.renderer.canvas_cache_bytes()
     }
 
-    fn ensure_persistent_target(&mut self) -> (&wgpu::Texture, &wgpu::TextureView) {
+    fn ensure_persistent_target(&mut self) {
         let w = self.surface_config.width.max(1);
         let h = self.surface_config.height.max(1);
         let needs_alloc = match &self.persistent_target {
-            Some((_, _, pw, ph)) => *pw != w || *ph != h,
+            Some((_, _, _, pw, ph)) => *pw != w || *ph != h,
             None => true,
         };
         if needs_alloc {
@@ -941,15 +919,17 @@ impl WgpuWindowRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.surface_config.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.persistent_target = Some((tex, view, w, h));
+            let blit_bg = self
+                .renderer
+                .create_present_blit_bind_group(&self.device, &view);
+            self.persistent_target = Some((tex, view, blit_bg, w, h));
             self.persistent_valid = false;
         }
-        let (tex, view, _, _) = self.persistent_target.as_ref().unwrap();
-        (tex, view)
     }
 
     fn acquire_surface_texture_status(&mut self) -> Result<wgpu::SurfaceTexture, SurfacePresentOutcome> {
@@ -1097,24 +1077,30 @@ impl WgpuWindowRenderer {
             ) && op.clip_radius == 0
                 && crate::renderers::software::opaque_core_rect(op).intersect(viewport) == viewport
         });
+        let has_layers_or_blend = crate::renderers::software::ops_have_layers_or_blend(ops);
+        let has_scene_canvas = ops
+            .iter()
+            .any(|op| matches!(op.payload, crate::motion::DrawPayload::SceneCanvas(_)));
         let can_use_persistent = self.persistent_target_enabled
-            && self.surface_supports_copy_dst
             && vp_area > 0
             && !dirty_regions.is_empty()
             && dirty_area > 0
             && dirty_area.saturating_mul(10) <= vp_area.saturating_mul(6)
             && has_opaque_bg
-            && !crate::renderers::software::ops_have_layers_or_blend(ops)
-            && !ops
-                .iter()
-                .any(|op| matches!(op.payload, crate::motion::DrawPayload::SceneCanvas(_)));
+            && !has_layers_or_blend
+            && !has_scene_canvas;
+
+        let frame_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
         if can_use_persistent {
-            let _ = self.ensure_persistent_target();
-            let (p_tex, p_view, _, _) = self.persistent_target.as_ref().unwrap();
+            self.ensure_persistent_target();
+            let (_, p_view, p_bg, _, _) = self.persistent_target.as_ref().unwrap();
             if self.persistent_valid {
-                // 稳态 ReusedBuffer：在持久主纹理上局部 Scissor 重绘，并在同一 CommandEncoder 末尾拷入 Swapchain
-                let used_partial = self.renderer.render_to_view_dirty_with_copy(
+                // 稳态 ReusedBuffer：在持久主纹理上局部 Scissor 重绘，并在同一 CommandEncoder 末尾经 1:1 `textureLoad` 全屏 Blit 上屏
+                // （规避 NVIDIA RTX DX12 `CopyTextureRegion` 在两张 `RENDER_ATTACHMENT` 间拷屏时的 DCC 压缩瓦片 1px 错位）。
+                let used_partial = self.renderer.render_to_view_dirty_with_blit(
                     &self.device,
                     &self.queue,
                     ops,
@@ -1125,13 +1111,13 @@ impl WgpuWindowRenderer {
                     h,
                     dirty_regions,
                     clear_color,
-                    Some((p_tex, &frame.texture)),
+                    Some((p_bg, &frame_view)),
                 );
                 self.persistent_valid = true;
                 self.last_frame_used_partial_repaint = used_partial;
             } else {
-                // 首次建立持久主纹理（NewBuffer -> ReusedBuffer）：整屏写入持久纹理并拷入 Swapchain
-                let _ = self.renderer.render_to_view_dirty_with_copy(
+                // 首次建立持久主纹理（NewBuffer -> ReusedBuffer）：整屏写入持久纹理并经 1:1 全屏 Blit 上屏
+                let _ = self.renderer.render_to_view_dirty_with_blit(
                     &self.device,
                     &self.queue,
                     ops,
@@ -1142,7 +1128,7 @@ impl WgpuWindowRenderer {
                     h,
                     &[],
                     clear_color,
-                    Some((p_tex, &frame.texture)),
+                    Some((p_bg, &frame_view)),
                 );
                 self.persistent_valid = true;
                 self.last_frame_used_partial_repaint = false;
@@ -1152,9 +1138,6 @@ impl WgpuWindowRenderer {
         }
 
         // 大面积脏区 / 整屏首帧 / 多 Pass 毛玻璃 / SceneCanvas：直接渲染至 Swapchain，零拷屏开销
-        let frame_view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
         let hints = if dirty_regions.is_empty() {
             None
         } else {

@@ -544,6 +544,7 @@ impl WgpuScene {
                         fill_sweep_deg10,
                         track_color,
                         fill_color,
+                        ..
                     }) => {
                         self.arc_count += 1;
                         self.primitives.push(make_arc_primitive(

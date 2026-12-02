@@ -39,6 +39,7 @@ impl VeloxEngine {
         self.frame_scope.frame_perf = self.frame_perf;
         let now = self.frame_scope.now_ms.wrapping_add(dt_ms as u32);
         self.frame_scope.set_now_ms(now);
+        self.motion.set_clock_ms(now);
         let anim_running = self.motion.tick(dt_ms);
 
         // 处理按住状态下的长按与自动连发（使用可配置 GestureConfig 阈值）

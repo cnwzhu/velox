@@ -274,6 +274,7 @@ impl<'a> DrawOp<'a> {
                 fill_sweep_deg10,
                 track_color,
                 fill_color,
+                ..
             }) => {
                 mix(&mut h, 5);
                 mix(&mut h, thickness);

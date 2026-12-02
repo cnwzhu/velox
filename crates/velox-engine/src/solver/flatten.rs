@@ -1159,14 +1159,30 @@ pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const 
                     fill_sweep_deg10,
                     track_color,
                     fill_color,
-                } => SpriteSource::Arc {
-                    thickness,
-                    start_deg10,
-                    sweep_deg10,
-                    fill_sweep_deg10,
-                    track_color: track_color.scale_alpha(inh.opacity),
-                    fill_color: fill_color.scale_alpha(inh.opacity),
-                },
+                    spin_period_ms,
+                } => {
+                    let eff_start_deg10 = if spin_period_ms > 0
+                        && inh.opacity > 0
+                        && !bounds.intersect(inh.parent_clip).is_empty()
+                    {
+                        ctx.motion.mark_pass4_continuous_anim();
+                        let period = spin_period_ms as u32;
+                        let delta = (((ctx.motion.clock_ms() % period) as u64 * 3600)
+                            / period as u64) as u16;
+                        start_deg10.wrapping_add(delta) % 3600
+                    } else {
+                        start_deg10
+                    };
+                    SpriteSource::Arc {
+                        thickness,
+                        start_deg10: eff_start_deg10,
+                        sweep_deg10,
+                        fill_sweep_deg10,
+                        track_color: track_color.scale_alpha(inh.opacity),
+                        fill_color: fill_color.scale_alpha(inh.opacity),
+                        spin_period_ms,
+                    }
+                }
                 SpriteSource::Svg {
                     source,
                     is_path_only,

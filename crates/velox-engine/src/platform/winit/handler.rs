@@ -213,6 +213,7 @@ impl WinitAppHandler {
             cursor_pos: (0, 0),
             mouse_down: false,
             last_tick: Instant::now(),
+            next_frame_at: None,
             dt_remainder_us: 0,
             refresh_period_us,
             redraw_queued: false,
@@ -687,6 +688,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppHandler {
             if minimized || occluded {
                 slot.resumed_from_hidden = true;
                 slot.dt_remainder_us = 0;
+                slot.next_frame_at = None;
                 slot.redraw_queued = false;
                 slot.frame_trace.reset_chain();
                 #[cfg(feature = "gpu")]
@@ -748,14 +750,17 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppHandler {
             }
 
             if !slot.core.needs_redraw() {
+                slot.next_frame_at = None;
                 continue;
             }
 
+            let uses_vsync = slot.uses_gpu_vsync();
+            let pacing_us = slot.target_pacing_period_us();
             match plan_active_redraw_schedule(
-                slot.uses_gpu_vsync(),
+                uses_vsync,
                 slot.redraw_queued,
-                slot.last_tick,
-                slot.target_pacing_period_us(),
+                &mut slot.next_frame_at,
+                pacing_us,
                 now,
             ) {
                 RedrawScheduleAction::AlreadyQueued => {}

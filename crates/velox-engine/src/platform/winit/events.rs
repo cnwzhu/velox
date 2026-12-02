@@ -76,6 +76,7 @@ impl WinitWindowSlot {
                 self.window_focused = focused;
                 if focused {
                     self.last_focus_lost_at = None;
+                    self.refresh_monitor_period();
                 } else {
                     self.last_focus_lost_at = Some(Instant::now());
                 }
@@ -148,7 +149,7 @@ impl WinitWindowSlot {
                         self.sync_cursor_shape();
                     }
                     if self.mouse_down || self.core.needs_redraw() {
-                        self.request_redraw();
+                        self.request_redraw_paced();
                     }
                 }
             }
@@ -195,6 +196,7 @@ impl WinitWindowSlot {
                             } else {
                                 self.last_titlebar_press = Some((now, px, py));
                                 let _ = self.window.drag_window();
+                                self.refresh_monitor_period();
                             }
                             return false;
                         }
@@ -232,7 +234,11 @@ impl WinitWindowSlot {
                     }
                 }
                 if self.core.needs_redraw() {
-                    self.request_redraw();
+                    if matches!(touch.phase, TouchPhase::Moved) {
+                        self.request_redraw_paced();
+                    } else {
+                        self.request_redraw();
+                    }
                 }
                 self.sync_ime_cursor_area();
             }
@@ -289,7 +295,7 @@ impl WinitWindowSlot {
                         }
                     }
                     if self.core.needs_redraw() {
-                        self.request_redraw();
+                        self.request_redraw_paced();
                     }
                 }
             }
@@ -502,6 +508,7 @@ impl WinitWindowSlot {
                     }
                     self.resumed_from_hidden = true;
                     self.dt_remainder_us = 0;
+                    self.next_frame_at = None;
                     self.frame_trace.reset_chain();
                     #[cfg(feature = "gpu")]
                     {
@@ -547,6 +554,11 @@ impl WinitWindowSlot {
                 self.was_animating = self.core.needs_redraw();
                 if !self.was_animating {
                     self.dt_remainder_us = 0;
+                    self.next_frame_at = None;
+                } else if !self.uses_gpu_vsync() && self.next_frame_at.is_none() {
+                    self.next_frame_at = Some(
+                        now + Duration::from_micros(self.target_pacing_period_us() as u64),
+                    );
                 } else if presented && self.uses_gpu_vsync() {
                     // GPU 硬件加速路径以 AutoVsync 垂直同步作为唯一节拍时钟：
                     // 本帧提交后直接请求下一帧，彻底消除 8ms 软件定时器与 60/120Hz VSync 互相打拍子。

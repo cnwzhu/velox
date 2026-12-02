@@ -243,20 +243,18 @@ impl<'a> Widget<'a> for Button<'a> {
 
         if self.loading {
             let spin_sz = (font_sz as i16 + 2).clamp(12, 18);
-            let start_deg10 = (((cx.now_ms() % BUTTON_SPINNER_PERIOD_MS) as u64 * 3600)
-                / BUTTON_SPINNER_PERIOD_MS as u64) as u16;
-            cx.request_frame();
             d = d.child(
                 cx,
-                img_arc(
+                img_arc_spinning(
                     spin_sz,
                     spin_sz,
                     2,
-                    start_deg10,
+                    0,
                     3590,
                     2400,
                     fg.scale_alpha(56),
                     fg,
+                    BUTTON_SPINNER_PERIOD_MS as u16,
                 ),
             );
         }

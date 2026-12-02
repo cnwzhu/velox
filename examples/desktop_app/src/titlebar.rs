@@ -17,9 +17,7 @@ const ARROW_RIGHT_SVG: &str = "M5 12h14M12 5l7 7-7 7";
 const SUN_SVG: &str =
     "M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10ZM12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42";
 const MOON_SVG: &str = "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z";
-const WIN_MINIMIZE_SVG: &str = "M5 12h14";
-const WIN_MAXIMIZE_SVG: &str = "M5 5h14v14H5Z";
-const WIN_CLOSE_SVG: &str = "M6 6l12 12M18 6l-12 12";
+const WIN_CLOSE_SVG: &str = "M2 2L22 22M22 2L2 22";
 
 /// 自定义标题栏标准高度（逻辑像素：`35px` 内容 + `1px` 底线，与 Windows 11 桌面工具栏比例一致）。
 pub const TITLEBAR_HEIGHT: i16 = 36;
@@ -245,7 +243,7 @@ impl GalleryApp {
         } else {
             cx.t("toolbar.dark_mode")
         };
-        let info_d = IconName::Info.svg_path().unwrap_or(WIN_MAXIMIZE_SVG);
+        let info_d = IconName::Info.svg_path().unwrap_or(WIN_CLOSE_SVG);
 
         let right_cluster = div()
             .flex_row()
@@ -376,12 +374,8 @@ impl GalleryApp {
                     .active_bg(active_bg)
                     .cursor(CursorShape::Pointer)
                     .on_click(cx, on_win_min)
-                    .child(
-                        cx,
-                        svg_icon(11, 11, WIN_MINIMIZE_SVG)
-                            .tint(fg_text)
-                            .stroke_width(18),
-                    ),
+                    // 原生 10×1 像素对齐 SDF 横线（175% DPI 下精确 18×2px，与 Win11 原生最小化图标完全一致）
+                    .child(cx, div().w(10).h(1).bg(fg_text)),
             )
             .child(
                 cx,
@@ -396,12 +390,8 @@ impl GalleryApp {
                     .active_bg(active_bg)
                     .cursor(CursorShape::Pointer)
                     .on_click(cx, on_win_max)
-                    .child(
-                        cx,
-                        svg_icon(10, 10, WIN_MAXIMIZE_SVG)
-                            .tint(fg_text)
-                            .stroke_width(18),
-                    ),
+                    // 原生 10×10 微圆角 1px SDF 方框（175% DPI 下精确 18×18px / 2px 线宽，与 Win11 Fluent 最大化图标完全一致）
+                    .child(cx, div().w(10).h(10).rounded(1).border(1, fg_text)),
             )
             .child(
                 cx,
@@ -416,11 +406,12 @@ impl GalleryApp {
                     .active_bg(Color::rgb(196, 15, 30))
                     .cursor(CursorShape::Pointer)
                     .on_click(cx, on_win_close)
+                    // 满幅对角线路径（12×12 × 20/24 = 10×10 逻辑跨度，175% DPI 下与最小化/最大化图标同尺寸同线宽）
                     .child(
                         cx,
-                        svg_icon(11, 11, WIN_CLOSE_SVG)
+                        svg_icon(12, 12, WIN_CLOSE_SVG)
                             .tint(fg_text)
-                            .stroke_width(18),
+                            .stroke_width(22),
                     ),
             );
 

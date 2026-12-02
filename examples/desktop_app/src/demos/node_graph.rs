@@ -879,6 +879,10 @@ impl<'s, 'a> Widget<'a> for NodeGraphView<'s, 'a> {
         }
 
         // 绘制所有三次贝塞尔曲线边
+        if !self.graph.edges.is_empty() {
+            // 存在连线时持续请求下一帧以驱动数据流光脉冲点平滑流动（按显示器刷新率自动节流）
+            cx.request_frame();
+        }
         for e in &self.graph.edges {
             let Some(src_w) = self
                 .graph

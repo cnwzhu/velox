@@ -22,6 +22,8 @@ pub struct SheetGridModel {
     pub selection: CellRange,
     /// 当前正在直接键盘编辑的单元格草稿缓冲（敲字即显，回车提交并实时触发公式重算）。
     pub editing_buffer: Option<String>,
+    /// 当前编辑草稿是否被用户实际修改过（未修改的点击预填草稿失焦时不污染百万行稀疏存储）。
+    editing_dirty: bool,
     cells: HashMap<(u32, u32), CellValue>,
     col_widths: HashMap<u32, i16>,
     revision: u64,
@@ -49,6 +51,7 @@ impl SheetGridModel {
             scroll_y: 0.0,
             selection: CellRange::single(CellCoord::new(1, 1)),
             editing_buffer: None,
+            editing_dirty: false,
             cells: HashMap::new(),
             col_widths: HashMap::new(),
             revision: 1,
@@ -244,11 +247,69 @@ impl SheetGridModel {
         }
     }
 
+    /// 当前是否处于单元格行内编辑态。
+    #[inline]
+    pub fn is_editing(&self) -> bool {
+        self.editing_buffer.is_some()
+    }
+
+    /// 显式进入当前焦点单元格的行内编辑态（自动预填现有公式或值，供点击编辑使用）。
+    pub fn begin_edit(&mut self) {
+        if self.editing_buffer.is_none() {
+            let f = self.selection.focus;
+            let cur = self.raw_formula_or_text(f.row, f.col);
+            self.editing_buffer = Some(cur);
+            self.editing_dirty = false;
+        }
+    }
+
+    /// 由顶部公式栏同步写入当前焦点单元格的编辑草稿。
+    pub fn set_editing_text(&mut self, text: &str) {
+        self.editing_buffer = Some(String::from(text));
+        self.editing_dirty = true;
+    }
+
+    /// 鼠标点击指定单元格：
+    /// - 普通左键点击：若切换了单元格则先提交旧格修改，再选中目标格并立即进入行内编辑态（带可见光标）；
+    /// - 按住 Shift 点击：提交旧格修改并扩展矩形选区。
+    pub fn click_cell(&mut self, cell: CellCoord, extend: bool) -> bool {
+        if extend {
+            let _ = self.commit_edit();
+            self.selection.focus = cell;
+            return false;
+        }
+        if self.editing_buffer.is_some() && self.selection.focus == cell {
+            return true;
+        }
+        let _ = self.commit_edit();
+        self.selection = CellRange::single(cell);
+        self.begin_edit();
+        true
+    }
+
+    /// 鼠标按住跨格拖拽时自动退出未提交的点击预填编辑态并扩展矩形选区。
+    pub fn extend_drag_selection(&mut self, cell: CellCoord) {
+        if cell != self.selection.anchor || self.selection.focus != cell {
+            if !self.editing_dirty {
+                self.editing_buffer = None;
+            } else {
+                let _ = self.commit_edit();
+            }
+            self.selection.focus = cell;
+        }
+    }
+
     /// 将草稿文本提交写入当前焦点单元格（自动识别 `=` 公式 / 数值 / 文本）。
     pub fn commit_edit(&mut self) -> bool {
         let Some(raw) = self.editing_buffer.take() else {
+            self.editing_dirty = false;
             return false;
         };
+        let was_dirty = self.editing_dirty;
+        self.editing_dirty = false;
+        if !was_dirty {
+            return false;
+        }
         let f = self.selection.focus;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -263,12 +324,19 @@ impl SheetGridModel {
         true
     }
 
-    /// 处理直接键盘字符输入（支持直接往选中格敲数字、公式、退格、Delete 清空与 Enter 提交）。
+    /// 处理直接键盘字符输入（支持直接往选中格敲数字、公式、空格、退格、Delete 清空与 Enter 提交）。
     pub fn handle_key_input(&mut self, key: KeyCode) -> bool {
         match key {
             KeyCode::Char(ch) if !ch.is_control() => {
                 let buf = self.editing_buffer.get_or_insert_with(String::new);
                 buf.push(ch);
+                self.editing_dirty = true;
+                true
+            }
+            KeyCode::Space => {
+                let buf = self.editing_buffer.get_or_insert_with(String::new);
+                buf.push(' ');
+                self.editing_dirty = true;
                 true
             }
             KeyCode::Backspace => {
@@ -280,10 +348,12 @@ impl SheetGridModel {
                     cur.pop();
                     self.editing_buffer = Some(cur);
                 }
+                self.editing_dirty = true;
                 true
             }
             KeyCode::Delete => {
                 self.editing_buffer = None;
+                self.editing_dirty = false;
                 let (r0, c0, r1, c1) = self.selection.normalized();
                 for r in r0..=r1 {
                     for c in c0..=c1 {
@@ -299,6 +369,7 @@ impl SheetGridModel {
             }
             KeyCode::Escape => {
                 self.editing_buffer = None;
+                self.editing_dirty = false;
                 true
             }
             _ => false,
