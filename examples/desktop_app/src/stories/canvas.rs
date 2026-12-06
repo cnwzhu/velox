@@ -5,9 +5,13 @@
 //! - 三档语义 LOD（Overview 色块 -> Mid 实例 -> Detail ASCII 编号 + 角标）、世界坐标锚定悬浮 Tooltip、可拖拽 `Minimap` 鹰眼；
 //! - 开启 `--features custom-shader` 时自动挂载自定义 WGSL 声波/聚光灯背景着色器（`--software` 自动降级软件绘制）。
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use super::{state_pill, story_header};
 use crate::demos::grid::{col_index_to_label, SheetGrid, SheetGridModel};
-use crate::demos::node_graph::{NodeGraphStore, NodeGraphView};
+use crate::demos::node_graph::{
+    NodeGraphPulseShared, NodeGraphStore, NodeGraphView,
+};
 use crate::demos::plot::{RealtimePlot, RealtimePlotState};
 use crate::GalleryApp;
 use velox_kit::canvas::{
@@ -251,6 +255,7 @@ pub struct CanvasDemoState {
     pub controller: ViewportController,
     pub lod: LodPolicy,
     pub node_graph: NodeGraphStore,
+    pub node_graph_pulse_shared: Rc<RefCell<NodeGraphPulseShared>>,
     pub graph_controller: ViewportController,
     pub graph_status: String,
     pub sheet_model: SheetGridModel,
@@ -306,6 +311,7 @@ impl CanvasDemoState {
             controller: ViewportController::new(),
             lod: LodPolicy::default(),
             node_graph,
+            node_graph_pulse_shared: Rc::new(RefCell::new(NodeGraphPulseShared::default())),
             graph_controller,
             graph_status: String::from("Drag node to move · Drag output dot to wire · Right-click to collapse/delete"),
             sheet_model,
@@ -1302,7 +1308,6 @@ impl GalleryApp {
             this.event_count = this.event_count.saturating_add(1);
         });
 
-        let pulse = ((cx.now_ms() % 2400) as f32) / 2400.0;
         div()
             .flex_col()
             .gap(8)
@@ -1343,7 +1348,10 @@ impl GalleryApp {
                     &self.canvas_demo.node_graph,
                     &self.canvas_demo.graph_controller,
                 )
-                .pulse_phase(pulse)
+                .pulse_overlay(
+                    self.node_graph_pulse_view,
+                    &self.canvas_demo.node_graph_pulse_shared,
+                )
                 .on_wheel(on_graph_wheel)
                 .on_drag(on_graph_drag)
                 .on_pointer_move(on_graph_move)

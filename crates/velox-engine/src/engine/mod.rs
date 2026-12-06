@@ -141,6 +141,8 @@ pub struct VeloxEngine {
     last_frame_path: u8,
     #[cfg(feature = "frame-metrics")]
     frame_perf: crate::devtools::FramePerfSnapshot,
+    #[cfg(all(feature = "std", feature = "frame-metrics"))]
+    frame_perf_observer: Option<std::boxed::Box<dyn FnMut(crate::devtools::FramePerfSnapshot)>>,
 }
 
 impl VeloxEngine {
@@ -211,6 +213,28 @@ impl VeloxEngine {
             last_frame_path: 0,
             #[cfg(feature = "frame-metrics")]
             frame_perf: crate::devtools::FramePerfSnapshot::ZERO,
+            #[cfg(all(feature = "std", feature = "frame-metrics"))]
+            frame_perf_observer: None,
+        }
+    }
+
+    /// 注册纯数据帧率快照观察者回调（需开启 `std` + `frame-metrics`；由平台宿主在活跃动画期间节流触发，
+    /// 应用层可借此将快照写入细粒度 `Signal` 驱动自定义 HUD，且在空闲休眠态零唤醒、零开销）。
+    #[cfg(all(feature = "std", feature = "frame-metrics"))]
+    pub fn set_frame_perf_observer(
+        &mut self,
+        observer: impl FnMut(crate::devtools::FramePerfSnapshot) + 'static,
+    ) {
+        self.frame_perf_observer = Some(std::boxed::Box::new(observer));
+    }
+
+    /// 触发已注册的帧率快照观察者（由平台宿主在活跃动画节流点或动画收敛终态调用）。
+    #[cfg(all(feature = "std", feature = "frame-metrics"))]
+    #[cfg_attr(not(feature = "winit"), allow(dead_code))]
+    pub(crate) fn notify_frame_perf_observer(&mut self) {
+        let snap = self.frame_perf;
+        if let Some(obs) = self.frame_perf_observer.as_mut() {
+            obs(snap);
         }
     }
 

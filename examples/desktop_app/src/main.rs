@@ -300,7 +300,7 @@ fn main() {
     app.run(move |cx| {
         velox_kit::init(cx);
         println!(
-            "[Gallery] 正在启动 Velox Base Gallery ({}x{}, scale={}, theme={:?}, backend={:?}, scheduler={})...",
+            "[Gallery] 正在启动 Velox Base Gallery ({}x{}, scale={}, theme={:?}, backend={:?}, scheduler={}, frame_metrics={})...",
             DEFAULT_DESKTOP_WIDTH,
             DEFAULT_DESKTOP_HEIGHT,
             explicit_scale
@@ -308,7 +308,12 @@ fn main() {
                 .unwrap_or_else(|| "auto".to_string()),
             theme_mode,
             backend,
-            cx.scheduler_name()
+            cx.scheduler_name(),
+            if cfg!(feature = "frame-metrics") {
+                "on"
+            } else {
+                "off"
+            }
         );
         let opts = WindowOptions::new("Velox Component Gallery")
             .size(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT)

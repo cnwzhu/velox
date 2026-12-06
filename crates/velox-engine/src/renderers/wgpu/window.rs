@@ -1016,6 +1016,7 @@ impl WgpuWindowRenderer {
 
     /// 专供宿主窗口在提交 `VeloxEngine::cached_draw_ops()`（已由引擎完成前向遮挡预裁剪）时调用，
     /// 避免 GPU 侧对整屏 `ops` 重复构建 `SpatialOcclusionGrid`。
+    #[cfg_attr(not(feature = "winit"), allow(dead_code))]
     pub(crate) fn render_cached_ops_dirty_status(
         &mut self,
         ops: &[DrawOp<'_>],
@@ -1107,7 +1108,20 @@ impl WgpuWindowRenderer {
         let has_scene_canvas = ops
             .iter()
             .any(|op| matches!(op.payload, crate::motion::DrawPayload::SceneCanvas(_)));
+        // 极低图元单 Pass 场景（<= 48 个纯矩形/文字图元且未建立持久缓冲时）：
+        // 直接单 Pass 直出 Swapchain 比“额外维护 16MiB 持久纹理 + 全屏 32MiB Blit Pass”更低延迟。
+        let trivial_direct_scene = !self.persistent_valid
+            && ops.len() <= 48
+            && !ops.iter().any(|op| {
+                matches!(
+                    op.payload,
+                    crate::motion::DrawPayload::Vector(_)
+                        | crate::motion::DrawPayload::DecodedImage(_)
+                        | crate::motion::DrawPayload::RichText(_)
+                )
+            });
         let can_use_persistent = self.persistent_target_enabled
+            && !trivial_direct_scene
             && vp_area > 0
             && !dirty_regions.is_empty()
             && dirty_area > 0

@@ -243,6 +243,9 @@ impl<'a> HitRegion<'a> {
 pub(super) const SUBVIEW_FLAG_ROOT: u8 = 1 << 0;
 pub(super) const SUBVIEW_FLAG_CACHED_PASS1: u8 = 1 << 1;
 pub(super) const SUBVIEW_FLAG_SKIP_PASS3: u8 = 1 << 2;
+/// 仅用于非 `SubView` 节点（`SUBVIEW_FLAG_ROOT == 0`）：标记纵向滚动容器内的定高定/满宽子行，
+/// 跳过全局 Pass 1–3 子树递归与离屏文本测宽，仅在 Pass 4 落入可视区时按需就地物化。
+pub(super) const NODE_FLAG_DEFERRED_SUBTREE: u8 = SUBVIEW_FLAG_SKIP_PASS3;
 pub(super) const SUBVIEW_FLAG_OWNER: u8 = 1 << 3;
 /// 子树包含 `.overlay()` 顶层浮层节点（用于 overlay 第二遍扫描快速剪枝与视口裁剪豁免）。
 pub(super) const NODE_FLAG_HAS_OVERLAY: u8 = 1 << 4;

@@ -2896,3 +2896,137 @@ fn test_loading_button_spinner_uses_pass4_fast_path_and_tiny_damage() {
         "after toggling loading off, engine must return to 0% CPU idle sleep"
     );
 }
+
+#[test]
+fn test_ai_node_graph_pulse_visibility_and_frame_rate_stability() {
+    let (mut engine, root) = create_desktop_app(DEFAULT_DESKTOP_WIDTH, 1100);
+    // 1. 模拟真实启动：先停留在默认首页 Overview 走过 2 帧
+    let _ = engine.step_frame_dt(16);
+    let _ = engine.step_frame_dt(16);
+
+    // 2. 点击顶栏 HUD 按钮开启 HUD (id=106)
+    let (hud_x, hud_y) = hit_center(&engine, 106);
+    assert!(engine.dispatch_click(hud_x, hud_y));
+    let _ = engine.step_frame_dt(16);
+    assert!(engine.view(root).unwrap().inspector_enabled, "clicking id=106 must enable DevTools HUD");
+
+    // 3. 切换到 Canvas 故事页并点击 AI NodeGraph (id=7121)
+    engine.view_mut(root).unwrap().active_story = GalleryStory::Canvas;
+    let _ = engine.step_frame_dt(16);
+    settle_entrance(&mut engine);
+
+    let (ng_x, ng_y) = hit_center(&engine, 7121);
+    assert!(engine.dispatch_click(ng_x, ng_y));
+    let _ = engine.step_frame_dt(16);
+
+    // 4. 切到 1M SheetGrid (id=7122) 走 3 帧后再切回 AI NodeGraph (id=7121)
+    let (sh_x, sh_y) = hit_center(&engine, 7122);
+    assert!(engine.dispatch_click(sh_x, sh_y));
+    for _ in 0..3 {
+        let _ = engine.step_frame_dt(16);
+    }
+    let (ng_x2, ng_y2) = hit_center(&engine, 7121);
+    assert!(engine.dispatch_click(ng_x2, ng_y2));
+    let _ = engine.step_frame_dt(16);
+
+    // 预热 1 帧让 L2 布局缓存进入稳态
+    let _ = engine.step_frame_dt(6);
+
+    let pulse_handle = engine.view(root).unwrap().node_graph_pulse_view.unwrap();
+    let root_renders_before = engine.pod_render_count(root);
+    let solves_before = engine.layout_solve_count();
+    let vp_area = (DEFAULT_DESKTOP_WIDTH as i64) * 1100;
+
+    // 5. 连续 25 帧 165Hz (dt=6ms)：每帧必须产生非空亚像素脏区、面积 < 5%、0 次根视图重绘、0 次全量布局
+    for f in 1..=25 {
+        let dmg = engine.step_frame_dt(6).to_vec();
+        assert!(
+            !dmg.is_empty(),
+            "subpixel pulse animation frame {f} must produce non-empty damage at 165Hz"
+        );
+        let dmg_area: i64 = dmg
+            .iter()
+            .map(|r| (r.w.max(0) as i64) * (r.h.max(0) as i64))
+            .sum();
+        assert!(
+            dmg_area * 20 < vp_area,
+            "pulse animation damage must stay < 5% of viewport for GPU partial repaint (frame {f}: {dmg_area}/{vp_area})"
+        );
+        let ops = engine.cached_draw_ops();
+        let core_dots = ops
+            .iter()
+            .filter(|op| op.id.is_some_and(|id| (713_900..713_905).contains(&id)))
+            .count();
+        let glow_dots = ops
+            .iter()
+            .filter(|op| op.id.is_some_and(|id| (713_950..713_955).contains(&id)))
+            .count();
+        assert_eq!(core_dots, 5, "all 5 pulse core dots must be visible on frame {f}");
+        assert_eq!(glow_dots, 5, "all 5 pulse glow rings must be visible on frame {f}");
+        // 验证脉冲点绘制顺序在节点卡片（id = 7131 + node_id * 31）之后（端口处不被卡片半遮挡）
+        let node_card_ids = [7162u32, 7193, 7224, 7255, 7286];
+        let last_card_pos = ops
+            .iter()
+            .rposition(|op| op.id.is_some_and(|id| node_card_ids.contains(&id)))
+            .expect("expected at least one NodeGraph card op");
+        let first_dot_pos = ops
+            .iter()
+            .position(|op| op.id == Some(713_900))
+            .expect("expected pulse core dot id=713900");
+        assert!(
+            first_dot_pos > last_card_pos,
+            "pulse dots must render above node cards so endpoints are never half-occluded (first_dot_pos={first_dot_pos}, last_card_pos={last_card_pos})"
+        );
+    }
+    assert_eq!(
+        engine.pod_render_count(root),
+        root_renders_before,
+        "25 pulse frames must NOT re-run GalleryApp::render()"
+    );
+    assert_eq!(
+        engine.layout_solve_count(),
+        solves_before,
+        "25 pulse frames must stay on L2 partial relayout without full Flex solves"
+    );
+    assert!(
+        engine.pod_render_count(pulse_handle) >= 25,
+        "isolated NodeGraphPulseView must advance every frame"
+    );
+
+    // 6. 验证活跃动画期间通过 frame_perf_epoch 信号刷新顶栏 FPS 徽章与 HUD 指标行，依然 0 次触碰根视图
+    #[cfg(feature = "frame-metrics")]
+    {
+        engine.set_frame_perf(velox_kit::prelude::FramePerfSnapshot {
+            fps_x10: 1650,
+            refresh_hz: 165,
+            present_gap_us: 6_060,
+            p95_gap_us: 6_500,
+            max_gap_us: 7_200,
+            step_us: 320,
+            gpu_us: 1_850,
+            acquire_us: 40,
+            configure_us: 0,
+            last_configure_us: 0,
+            presented_frames: 420,
+            frame_path: 2,
+            partial_repaint: true,
+            is_gpu_backend: true,
+        });
+        let perf_epoch = engine.view(root).unwrap().signals.frame_perf_epoch;
+        perf_epoch.update(|e| *e = e.wrapping_add(1));
+        let _ = engine.step_frame_dt(6);
+        assert_eq!(
+            engine.pod_render_count(root),
+            root_renders_before,
+            "live HUD/FPS badge refresh via frame_perf_epoch signal must NOT re-run GalleryApp::render()"
+        );
+        let has_live_fps = engine.cached_draw_ops().iter().any(|op| {
+            matches!(op.payload, DrawPayload::TextRun { text, .. } if text.contains("165.0 FPS · GPU"))
+        });
+        let has_live_hud = engine.cached_draw_ops().iter().any(|op| {
+            matches!(op.payload, DrawPayload::TextRun { text, .. } if text.contains("FPS: 165.0/165Hz") && text.contains("Path: L2"))
+        });
+        assert!(has_live_fps, "topbar FPS badge must update live to 165.0 FPS · GPU");
+        assert!(has_live_hud, "DevTools HUD metrics line must update live to Path: L2");
+    }
+}

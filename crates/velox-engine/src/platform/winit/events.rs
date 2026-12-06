@@ -560,6 +560,8 @@ impl WinitWindowSlot {
 
                 let force = self.force_present_once;
                 self.force_present_once = false;
+                #[cfg(feature = "frame-metrics")]
+                let prev_animating = self.was_animating;
                 let presented = self.render_and_present_frame(
                     dt_ms,
                     false,
@@ -567,9 +569,26 @@ impl WinitWindowSlot {
                     is_continuous_active_frame,
                 );
                 self.was_animating = self.core.needs_redraw();
+                #[cfg(feature = "frame-metrics")]
+                if presented {
+                    let should_notify = if self.was_animating {
+                        // 活跃动画期间以 ~5Hz（200ms）节流推送实时快照，保证 L2/Pass4 动画下 HUD 实时刷新且不抢占主渲染预算
+                        self.last_perf_notify_at
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(200))
+                    } else {
+                        // 首帧就绪或刚从连续动画收敛到静止的那一帧推送终态快照；纯静止态绝不再触发回调，100% 保持 0% CPU 休眠
+                        prev_animating || self.last_perf_notify_at.is_none()
+                    };
+                    if should_notify {
+                        self.last_perf_notify_at = Some(now);
+                        self.core.notify_frame_perf_observer();
+                        self.core.flush_signal_dirty_pods();
+                    }
+                }
                 if !self.was_animating {
                     self.dt_remainder_us = 0;
                     self.next_frame_at = None;
+                    self.frame_trace.reset_chain();
                 } else if !self.uses_gpu_vsync() && self.next_frame_at.is_none() {
                     self.next_frame_at = Some(
                         now + Duration::from_micros(self.target_pacing_period_us() as u64),

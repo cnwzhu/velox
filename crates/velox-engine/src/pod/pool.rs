@@ -37,6 +37,7 @@ pub(super) const LAYOUT_FLAG_CLAIMED: u8 = 1 << 3;
 pub(super) const LAYOUT_FLAG_MULTI_MOUNTED: u8 = 1 << 4;
 pub(super) const LAYOUT_FLAG_PARENT_NON_AUTO_W: u8 = 1 << 5;
 pub(super) const LAYOUT_FLAG_PARENT_NON_AUTO_H: u8 = 1 << 6;
+pub(super) const LAYOUT_FLAG_IN_V_SCROLL: u8 = 1 << 7;
 
 pub(crate) struct PodSlot {
     pub(super) vtable: Option<&'static PodVTable>,

@@ -6,12 +6,13 @@ use crate::motion::{DrawOp, DrawPayload, MotionCache, MotionState};
 use crate::paint::{compute_flip_transform, BlendMode, CornerRadii, LayerSpec, Paint, StyledQuad};
 use crate::style::{AlignItems, Color, FlexDir, Justify, Length};
 
+use super::layout::materialize_deferred_subtree;
 use super::types::{SubViewPass4Cache, SubViewPass4Entry};
 use super::types::{
     child_is_overlay, child_margin, child_pos, clamp_h, div_padding, HitRegion, InteractionState,
-    LayoutNode, Region, NODE_FLAG_HAS_FOCUSABLE, NODE_FLAG_HAS_OVERLAY,
-    NODE_FLAG_HAS_SPECIAL_PASS4, NODE_FLAG_V_LAYOUT_MONOTONIC, SUBVIEW_FLAG_OWNER,
-    SUBVIEW_FLAG_ROOT,
+    LayoutNode, Region, NODE_FLAG_DEFERRED_SUBTREE, NODE_FLAG_HAS_FOCUSABLE,
+    NODE_FLAG_HAS_OVERLAY, NODE_FLAG_HAS_SPECIAL_PASS4, NODE_FLAG_V_LAYOUT_MONOTONIC,
+    SUBVIEW_FLAG_OWNER, SUBVIEW_FLAG_ROOT,
 };
 
 /// Pass 4 遍历期间不变/共享的可变上下文（打包为单指针传入递归，大幅压缩每层栈帧）。
@@ -530,7 +531,32 @@ pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const 
                         if let Some(&entry) = cache.prev_entries.get(pod_id as usize) {
                             let pointer_ok = (!pointer_inside_now && !entry.pointer_inside_prev)
                                 || (ctx.interaction.pointer_pos == entry.prev_pointer
-                                    && ctx.interaction.is_pressed == entry.prev_pressed);
+                                    && ctx.interaction.is_pressed == entry.prev_pressed)
+                                || {
+                                    // 精准 HitRegion 视觉态比对：只要该 SubView 内没有任何带 hover/active
+                                    // 样式的 HitRegion 发生悬停或按下状态翻转，指针移动不失效缓存。
+                                    let hs = entry.hit_start as usize;
+                                    let he = entry.hit_end as usize;
+                                    he <= cache.prev_hits.len()
+                                        && cache.prev_hits[hs..he].iter().all(|hr| {
+                                            if !hr.has_hover_bg && !hr.has_active_bg {
+                                                return true;
+                                            }
+                                            let hb = hr.bounds.intersect(hr.clip);
+                                            let was_hov = entry
+                                                .prev_pointer
+                                                .is_some_and(|(px, py)| hb.contains(px, py));
+                                            let now_hov = ctx
+                                                .interaction
+                                                .pointer_pos
+                                                .is_some_and(|(px, py)| hb.contains(px, py));
+                                            let hov_same = !hr.has_hover_bg || was_hov == now_hov;
+                                            let act_same = !hr.has_active_bg
+                                                || (was_hov && entry.prev_pressed)
+                                                    == (now_hov && ctx.interaction.is_pressed);
+                                            hov_same && act_same
+                                        })
+                                };
                             let focus_ok = entry.focus_delta == 0
                                 || (ctx.focus_counter == entry.focus_start
                                     && ctx.interaction.focused_index == entry.prev_focused_index
@@ -712,6 +738,12 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                 if vis_bounds.intersect(inh.parent_clip).is_empty() {
                     return;
                 }
+            }
+            if (node.subview_flags & (SUBVIEW_FLAG_ROOT | NODE_FLAG_DEFERRED_SUBTREE))
+                == NODE_FLAG_DEFERRED_SUBTREE
+            {
+                node.subview_flags &= !NODE_FLAG_DEFERRED_SUBTREE;
+                materialize_deferred_subtree(node, inh.text_size);
             }
             let effective_id = div.id().unwrap_or(inh.path_hash | 0x8000_0000);
             if !ctx.overlay_pass || inh.in_overlay {

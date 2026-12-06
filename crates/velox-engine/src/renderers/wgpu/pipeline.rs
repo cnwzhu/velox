@@ -2152,6 +2152,7 @@ impl WgpuRenderer {
     }
 
     /// 声明当前帧传入的 `ops` 是否已由引擎完成前向遮挡预裁剪（供 `WgpuWindowRenderer` 内部复用）。
+    #[cfg_attr(not(feature = "winit"), allow(dead_code))]
     #[inline]
     pub(crate) fn set_ops_pre_occluded(&mut self, pre_occluded: bool) {
         self.ops_pre_occluded = pre_occluded;
@@ -3680,6 +3681,8 @@ impl WgpuRenderer {
         });
 
         let mut stack: Vec<LayerFrame<'_>> = Vec::with_capacity(8);
+        let mut pending_backdrop_pins: Vec<(usize, super::layer_pool::BackdropCacheKey, u64)> =
+            Vec::new();
         stack.push(LayerFrame {
             tex_idx: root_idx,
             active_w: pw,
@@ -3893,7 +3896,10 @@ impl WgpuRenderer {
                                 });
                                 if !reused_cached_blur {
                                     if let Some(uh) = underlay_hash_opt {
-                                        fx.pool.pin_backdrop(bd_blurred, bd_cache_key, uh);
+                                        // 延迟至 `try_plan_multi_pass` 整体成功后才钉住缓存，
+                                        // 避免中途因 `AtlasGrowNeed` 触发重试时把尚未执行的未初始化纹理钉进跨帧缓存；
+                                        // 同时本帧保持 `bd_blurred` 处于 `in_use = true`，防止同帧后续 Pass 覆写其内容。
+                                        pending_backdrop_pins.push((bd_blurred, bd_cache_key, uh));
                                     } else {
                                         fx.pool.release(bd_blurred);
                                     }
@@ -4611,6 +4617,11 @@ impl WgpuRenderer {
             Ok(())
         })();
 
+        if result.is_ok() {
+            for (bd_idx, key, uh) in pending_backdrop_pins {
+                fx.pool.pin_backdrop(bd_idx, key, uh);
+            }
+        }
         self.effects = Some(fx);
         result
     }

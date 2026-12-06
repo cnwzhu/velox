@@ -1160,6 +1160,15 @@ fn load_static_candidate(candidates: &[&str]) -> Option<LoadedFont> {
     load_first_valid_font(candidates)
 }
 
+static CUSTOM_FONT_GENERATION: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// 返回自定义字体注册表的单调递增版本号（用于精确失效线程局部文本测宽缓存）。
+#[inline]
+pub(crate) fn custom_font_generation() -> u64 {
+    CUSTOM_FONT_GENERATION.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// 注册静态 TrueType/OpenType 字体字节流到指定 [`FontSpec`](crate::text_rich::FontSpec)（支持自定义字族、粗体、斜体与等宽字体）。
 ///
 /// 重复注册同一 `FontSpec` 时会自动释放旧条目并仅失效对应字族的字形缓存（零 `Box::leak`）。
@@ -1171,6 +1180,7 @@ pub fn register_font_bytes(spec: crate::text_rich::FontSpec, bytes: &'static [u8
     if let Ok(mut w) = map.write() {
         w.insert(spec.packed_key(), Arc::new(owned));
     }
+    CUSTOM_FONT_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     invalidate_styled_glyphs_for_spec(spec);
     true
 }
@@ -1186,6 +1196,7 @@ pub fn register_font_vec(spec: crate::text_rich::FontSpec, bytes: Vec<u8>) -> bo
     if let Ok(mut w) = map.write() {
         w.insert(spec.packed_key(), Arc::new(owned));
     }
+    CUSTOM_FONT_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     invalidate_styled_glyphs_for_spec(spec);
     true
 }
@@ -1197,6 +1208,7 @@ pub fn unregister_font(spec: crate::text_rich::FontSpec) -> bool {
         .and_then(|m| m.write().ok().map(|mut w| w.remove(&spec.packed_key()).is_some()))
         .unwrap_or(false);
     if removed {
+        CUSTOM_FONT_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         invalidate_styled_glyphs_for_spec(spec);
     }
     removed

@@ -245,17 +245,73 @@ impl GalleryApp {
         };
         let info_d = IconName::Info.svg_path().unwrap_or(WIN_CLOSE_SVG);
 
+        #[cfg_attr(not(feature = "frame-metrics"), allow(unused_mut))]
+        let mut action_row = div()
+            .flex_row()
+            .gap(3)
+            .pr(8)
+            .items_center();
+
+        #[cfg(feature = "frame-metrics")]
+        {
+            if let Some(badge_handle) = self.fps_badge_view {
+                action_row = action_row.child(
+                    cx,
+                    div()
+                        .id(115)
+                        .w(104)
+                        .h(22)
+                        .cursor(CursorShape::Pointer)
+                        .on_click(cx, on_toggle_hud)
+                        .child(cx, badge_handle),
+                );
+            } else {
+                let perf = cx.frame_perf();
+                let backend_tag = if perf.is_gpu_backend { "GPU" } else { "SW" };
+                let fps_label = if perf.fps_x10 > 0 {
+                    fmt!(
+                        cx,
+                        "{}.{} FPS · {}",
+                        perf.fps_x10 / 10,
+                        perf.fps_x10 % 10,
+                        backend_tag
+                    )
+                } else if perf.presented_frames > 0 {
+                    fmt!(cx, "--/{}Hz · {}", perf.refresh_hz, backend_tag)
+                } else {
+                    fmt!(cx, "--/{}Hz", perf.refresh_hz)
+                };
+                let fps_color = if perf.fps_x10 > 0 {
+                    theme.primary
+                } else {
+                    muted_fg
+                };
+                action_row = action_row.child(
+                    cx,
+                    div()
+                        .id(115)
+                        .h(22)
+                        .px(7)
+                        .rounded(5)
+                        .flex_row()
+                        .items_center()
+                        .bg(theme
+                            .primary
+                            .scale_alpha(if perf.fps_x10 > 0 { 22 } else { 10 }))
+                        .cursor(CursorShape::Pointer)
+                        .on_click(cx, on_toggle_hud)
+                        .child(cx, text(fps_label).size(11).color(fps_color).nowrap()),
+                );
+            }
+        }
+
         let right_cluster = div()
             .flex_row()
             .h_full()
             .items_center()
             .child(
                 cx,
-                div()
-                    .flex_row()
-                    .gap(3)
-                    .pr(8)
-                    .items_center()
+                action_row
                     .child(
                         cx,
                         div()

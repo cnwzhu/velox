@@ -730,6 +730,20 @@ mod tests {
         stats.record_configure_us(18_400);
         stats.record_configure_us(0);
         assert_eq!(stats.last_nonzero_configure_us, 18_400);
+
+        // 空脏区跳过呈现时调用 reset_chain()：随后 500ms 静默间隔绝不得污染连续帧率
+        stats.reset_chain();
+        t += Duration::from_millis(500);
+        let (skipped_gap, _) = stats.record_present(t, true);
+        assert!(
+            skipped_gap.is_none(),
+            "first present after empty-damage reset_chain must not record silent gap"
+        );
+        let fps_after_reset = stats.smooth_fps_x10();
+        assert!(
+            (1195..=1205).contains(&fps_after_reset),
+            "FPS must remain ~120.0 after silent empty-damage skip, got {fps_after_reset}"
+        );
     }
 
     #[test]

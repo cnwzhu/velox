@@ -50,6 +50,51 @@ use crate::app::{AppWindowId, BuiltWindow, WindowCommand, WindowCommandQueue};
 #[cfg(feature = "winit")]
 use crate::prelude::*;
 
+#[cfg(all(feature = "winit", target_os = "windows"))]
+mod win_timer {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(u_period: u32) -> u32;
+        fn timeEndPeriod(u_period: u32) -> u32;
+    }
+
+    /// 作用域 Windows 1ms 系统时钟精度守卫：
+    /// 仅在至少存在一个活跃动画窗口（`ControlFlow::WaitUntil` 高刷起搏）时启用 `timeBeginPeriod(1)`，
+    /// 消除 Windows 默认 15.6ms 粗粒度定时器导致 120Hz/165Hz 动画唤醒抖动；
+    /// 全部窗口回归静止（`ControlFlow::Wait`）或退出时立即 `timeEndPeriod(1)` 还原 OS 节能态。
+    pub(super) struct HighResTimerGuard {
+        active: bool,
+    }
+
+    impl HighResTimerGuard {
+        #[inline]
+        pub(super) const fn new() -> Self {
+            Self { active: false }
+        }
+
+        #[inline]
+        pub(super) fn set_active(&mut self, enable: bool) {
+            if self.active == enable {
+                return;
+            }
+            unsafe {
+                if enable {
+                    let _ = timeBeginPeriod(1);
+                } else {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+            self.active = enable;
+        }
+    }
+
+    impl Drop for HighResTimerGuard {
+        fn drop(&mut self) {
+            self.set_active(false);
+        }
+    }
+}
+
 #[cfg(feature = "winit")]
 pub(super) struct WinitAppHandler {
     slots: HashMap<WindowId, WinitWindowSlot>,
@@ -65,6 +110,8 @@ pub(super) struct WinitAppHandler {
     shared_gpu: Option<crate::renderers::wgpu::PreparedWgpuContext>,
     #[cfg(feature = "gpu")]
     gpu_warmup_in_flight: bool,
+    #[cfg(target_os = "windows")]
+    win_high_res_timer: win_timer::HighResTimerGuard,
 }
 
 #[cfg(feature = "winit")]
@@ -92,6 +139,8 @@ impl WinitAppHandler {
             shared_gpu: None,
             #[cfg(feature = "gpu")]
             gpu_warmup_in_flight,
+            #[cfg(target_os = "windows")]
+            win_high_res_timer: win_timer::HighResTimerGuard::new(),
         }
     }
 }
@@ -224,6 +273,8 @@ impl WinitAppHandler {
             resumed_from_hidden: false,
             pending_resize: None,
             frame_trace: FrameTraceStats::new(),
+            #[cfg(feature = "frame-metrics")]
+            last_perf_notify_at: None,
             last_ime_area: None,
             last_cursor: CursorShape::Default,
             pending_dropped_files: Vec::new(),
@@ -665,6 +716,8 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppHandler {
             self.process_window_commands(event_loop);
         }
         if self.slots.is_empty() {
+            #[cfg(target_os = "windows")]
+            self.win_high_res_timer.set_active(false);
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
@@ -787,8 +840,16 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppHandler {
         }
 
         match earliest_deadline {
-            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            Some(deadline) => {
+                #[cfg(target_os = "windows")]
+                self.win_high_res_timer.set_active(true);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+            None => {
+                #[cfg(target_os = "windows")]
+                self.win_high_res_timer.set_active(false);
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
         }
     }
 }

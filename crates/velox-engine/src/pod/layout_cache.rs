@@ -5,8 +5,8 @@ use crate::element::Element;
 
 use super::pool::{
     PodPool, ReadersMask, LAYOUT_FLAG_CLAIMED, LAYOUT_FLAG_DIRTY_DESCENDANT,
-    LAYOUT_FLAG_HAS_SUBVIEWS, LAYOUT_FLAG_MULTI_MOUNTED, LAYOUT_FLAG_PARENT_NON_AUTO_H,
-    LAYOUT_FLAG_PARENT_NON_AUTO_W, LAYOUT_FLAG_SUBTREE_CLEAN,
+    LAYOUT_FLAG_HAS_SUBVIEWS, LAYOUT_FLAG_IN_V_SCROLL, LAYOUT_FLAG_MULTI_MOUNTED,
+    LAYOUT_FLAG_PARENT_NON_AUTO_H, LAYOUT_FLAG_PARENT_NON_AUTO_W, LAYOUT_FLAG_SUBTREE_CLEAN,
 };
 use super::{FrameScope, PodId};
 
@@ -34,6 +34,7 @@ impl PodPool {
         id: PodId,
         parent_non_auto_w: bool,
         parent_non_auto_h: bool,
+        in_v_scroll: bool,
     ) -> bool {
         let Some(slot) = self.slots.get(id.0 as usize) else {
             return false;
@@ -43,12 +44,16 @@ impl PodPool {
             flags |= LAYOUT_FLAG_CLAIMED;
             flags &= !(LAYOUT_FLAG_MULTI_MOUNTED
                 | LAYOUT_FLAG_PARENT_NON_AUTO_W
-                | LAYOUT_FLAG_PARENT_NON_AUTO_H);
+                | LAYOUT_FLAG_PARENT_NON_AUTO_H
+                | LAYOUT_FLAG_IN_V_SCROLL);
             if parent_non_auto_w {
                 flags |= LAYOUT_FLAG_PARENT_NON_AUTO_W;
             }
             if parent_non_auto_h {
                 flags |= LAYOUT_FLAG_PARENT_NON_AUTO_H;
+            }
+            if in_v_scroll {
+                flags |= LAYOUT_FLAG_IN_V_SCROLL;
             }
             slot.layout_flags.set(flags);
             true
@@ -210,6 +215,14 @@ impl PodPool {
         self.slots
             .get(id.0 as usize)
             .map(|s| (s.layout_flags.get() & LAYOUT_FLAG_PARENT_NON_AUTO_H) != 0)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn subview_in_v_scroll(&self, id: PodId) -> bool {
+        self.slots
+            .get(id.0 as usize)
+            .map(|s| (s.layout_flags.get() & LAYOUT_FLAG_IN_V_SCROLL) != 0)
             .unwrap_or(false)
     }
 

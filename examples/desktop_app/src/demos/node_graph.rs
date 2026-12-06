@@ -9,6 +9,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use velox_kit::canvas::ViewportController;
 use velox_kit::core::canvas_scene::Viewport2D;
 use velox_kit::prelude::*;
@@ -755,6 +757,103 @@ impl NodeGraphStore {
     }
 }
 
+/// 单条连线在局部画布坐标系下的三次贝塞尔脉冲轨迹（供独立 `NodeGraphPulseView` 子视图零重算绘制）。
+#[derive(Copy, Clone, Debug)]
+pub struct NodeGraphPulseEdge {
+    pub p0: (f32, f32),
+    pub p1: (f32, f32),
+    pub p2: (f32, f32),
+    pub p3: (f32, f32),
+    pub color: Color,
+}
+
+/// 节点图流光脉冲子视图共享状态（仅在图拓扑或视口变化时同步写入，脉冲帧本身 0 次触碰根视图）。
+#[derive(Default, Clone, Debug)]
+pub struct NodeGraphPulseShared {
+    pub width: i16,
+    pub height: i16,
+    pub zoom: f32,
+    pub edges: Vec<NodeGraphPulseEdge>,
+}
+
+/// 独立隔离边界流光脉冲子视图（`Path: L2`）：
+/// 仅渲染少量 GPU 原生圆点 `div()` 并自主调用 `cx.request_frame()`，
+/// 彻底避免每帧重绘整个 `GalleryApp` 与重光栅化 `VectorCanvas` 网格/曲线（CPU 占用降低一个数量级）。
+pub struct NodeGraphPulseView {
+    shared: Rc<RefCell<NodeGraphPulseShared>>,
+}
+
+impl NodeGraphPulseView {
+    pub fn new(shared: Rc<RefCell<NodeGraphPulseShared>>) -> Self {
+        Self { shared }
+    }
+}
+
+impl View for NodeGraphPulseView {
+    fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+        let state = self.shared.borrow();
+        let w = state.width.max(1);
+        let h = state.height.max(1);
+        let mut layer = div().id(7139).pos(0, 0).w(w).h(h);
+        if !state.edges.is_empty() {
+            cx.request_frame();
+            let pt_t = ((cx.now_ms() % 2400) as f32) / 2400.0;
+            let glow_r = (5.4 * state.zoom).clamp(4.0, 8.5);
+            let glow_diam = (glow_r * 2.0).round().clamp(8.0, 18.0) as i16;
+            let glow_rad = (glow_diam / 2).max(3) as u8;
+            let glow_half = glow_diam as f32 * 0.5;
+            let core_r = (3.0 * state.zoom).clamp(2.2, 5.0);
+            let core_diam = (core_r * 2.0).round().clamp(5.0, 10.0) as i16;
+            let core_rad = (core_diam / 2).max(2) as u8;
+            let core_half = core_diam as f32 * 0.5;
+            for (idx, e) in state.edges.iter().enumerate() {
+                let (plx, ply) = eval_cubic_bezier(e.p0, e.p1, e.p2, e.p3, pt_t);
+                // 使用整数锚点 + 浮点 `Transform2D::translate` 亚像素偏移，在 120Hz/165Hz HiDPI 屏幕上
+                // 每一帧都连续平滑推进，彻底消除整数 `i16` 取整导致的阶梯卡顿与空脏区跳帧。
+                let gx = plx - glow_half;
+                let gy = ply - glow_half;
+                let gix = gx.floor() as i16;
+                let giy = gy.floor() as i16;
+                if gix + glow_diam < 0 || gix > w || giy + glow_diam < 0 || giy > h {
+                    continue;
+                }
+                let gfx = gx - gix as f32;
+                let gfy = gy - giy as f32;
+                let cx_f = plx - core_half;
+                let cy_f = ply - core_half;
+                let cix = cx_f.floor() as i16;
+                let ciy = cy_f.floor() as i16;
+                let cfx = cx_f - cix as f32;
+                let cfy = cy_f - ciy as f32;
+                layer = layer
+                    .child(
+                        cx,
+                        div()
+                            .id(713_950 + idx as u32)
+                            .pos(gix, giy)
+                            .w(glow_diam)
+                            .h(glow_diam)
+                            .rounded(glow_rad)
+                            .bg(e.color.scale_alpha(120))
+                            .translate(gfx, gfy),
+                    )
+                    .child(
+                        cx,
+                        div()
+                            .id(713_900 + idx as u32)
+                            .pos(cix, ciy)
+                            .w(core_diam)
+                            .h(core_diam)
+                            .rounded(core_rad)
+                            .bg(Color::WHITE)
+                            .translate(cfx, cfy),
+                    );
+            }
+        }
+        layer.into_element(cx)
+    }
+}
+
 /// 声明式无限画布节点图组件（`NodeGraphView`）。
 pub struct NodeGraphView<'s, 'a> {
     pub id: u32,
@@ -763,6 +862,8 @@ pub struct NodeGraphView<'s, 'a> {
     pub graph: &'s NodeGraphStore,
     pub controller: &'s ViewportController,
     pub pulse_phase: f32,
+    pub pulse_overlay: Option<Handle<NodeGraphPulseView>>,
+    pub pulse_shared: Option<&'s Rc<RefCell<NodeGraphPulseShared>>>,
     pub on_wheel: Option<&'a dyn Fn(WheelEvent, &mut ActionScope)>,
     pub on_drag: Option<&'a dyn Fn(DragEvent, &mut ActionScope)>,
     pub on_pointer_move: Option<&'a dyn Fn(DragEvent, &mut ActionScope)>,
@@ -785,6 +886,8 @@ impl<'s, 'a> NodeGraphView<'s, 'a> {
             graph,
             controller,
             pulse_phase: 0.35,
+            pulse_overlay: None,
+            pulse_shared: None,
             on_wheel: None,
             on_drag: None,
             on_pointer_move: None,
@@ -796,6 +899,18 @@ impl<'s, 'a> NodeGraphView<'s, 'a> {
     #[inline]
     pub const fn pulse_phase(mut self, phase: f32) -> Self {
         self.pulse_phase = phase;
+        self
+    }
+
+    /// 绑定独立 L2 流光脉冲子视图，将高频圆点动画与静态 `VectorCanvas` 网格/曲线及根视图彻底解耦。
+    #[inline]
+    pub fn pulse_overlay(
+        mut self,
+        handle: Option<Handle<NodeGraphPulseView>>,
+        shared: &'s Rc<RefCell<NodeGraphPulseShared>>,
+    ) -> Self {
+        self.pulse_overlay = handle;
+        self.pulse_shared = Some(shared);
         self
     }
 
@@ -878,11 +993,8 @@ impl<'s, 'a> Widget<'a> for NodeGraphView<'s, 'a> {
             }
         }
 
-        // 绘制所有三次贝塞尔曲线边
-        if !self.graph.edges.is_empty() {
-            // 存在连线时持续请求下一帧以驱动数据流光脉冲点平滑流动（按显示器刷新率自动节流）
-            cx.request_frame();
-        }
+        // 绘制所有三次贝塞尔曲线边（静态背景网格 + 贝塞尔曲线独立缓存于 SpriteAtlas，脉冲圆点拆出到 GPU 原生元素）
+        let mut pulse_edges: Vec<NodeGraphPulseEdge> = Vec::with_capacity(self.graph.edges.len());
         for e in &self.graph.edges {
             let Some(src_w) = self
                 .graph
@@ -928,17 +1040,12 @@ impl<'s, 'a> Widget<'a> for NodeGraphView<'s, 'a> {
                 gap_len: 0.0,
                 closed: false,
             });
-            // 数据流光脉冲圆点
-            let pt_t = self.pulse_phase.rem_euclid(1.0);
-            let (pw, py) = eval_cubic_bezier(p0, p1, p2, p3, pt_t);
-            let (plx, ply) = vp.world_to_local(pw, py);
-            prims.push(VectorPrimitive::Circle {
-                cx: plx,
-                cy: ply,
-                radius: (3.8 * vp.zoom).clamp(2.5, 6.0),
-                fill: Color::WHITE,
-                stroke: edge_col,
-                stroke_width: 1.5,
+            pulse_edges.push(NodeGraphPulseEdge {
+                p0: vp.world_to_local(p0.0, p0.1),
+                p1: vp.world_to_local(p1.0, p1.1),
+                p2: vp.world_to_local(p2.0, p2.1),
+                p3: vp.world_to_local(p3.0, p3.1),
+                color: edge_col,
             });
         }
 
@@ -1067,6 +1174,48 @@ impl<'s, 'a> Widget<'a> for NodeGraphView<'s, 'a> {
                 card = card.child(cx, body);
             }
             root = root.child(cx, card);
+        }
+
+        // 3. 数据流光脉冲圆点层（叠于卡片之上但不拦截指针命中）：
+        // 优先挂载独立 L2 SubView（0 根视图重绘、0 VectorCanvas 失效、端口处绝不被卡片半遮挡），
+        // 否则原地渲染轻量 GPU 亚像素圆点元素。
+        if let (Some(handle), Some(shared)) = (self.pulse_overlay, self.pulse_shared) {
+            {
+                let mut st = shared.borrow_mut();
+                st.width = self.width;
+                st.height = self.height;
+                st.zoom = vp.zoom;
+                st.edges = pulse_edges;
+            }
+            root = root.child(cx, handle);
+        } else if !pulse_edges.is_empty() {
+            cx.request_frame();
+            let pt_t = self.pulse_phase.rem_euclid(1.0);
+            let core_r = (3.0 * vp.zoom).clamp(2.2, 5.0);
+            let core_diam = (core_r * 2.0).round().clamp(5.0, 10.0) as i16;
+            let core_rad = (core_diam / 2).max(2) as u8;
+            let core_half = core_diam as f32 * 0.5;
+            for (idx, e) in pulse_edges.iter().enumerate() {
+                let (plx, ply) = eval_cubic_bezier(e.p0, e.p1, e.p2, e.p3, pt_t);
+                let cx_f = plx - core_half;
+                let cy_f = ply - core_half;
+                let cix = cx_f.floor() as i16;
+                let ciy = cy_f.floor() as i16;
+                if cix + core_diam < 0 || cix > self.width || ciy + core_diam < 0 || ciy > self.height {
+                    continue;
+                }
+                root = root.child(
+                    cx,
+                    div()
+                        .id(713_900 + idx as u32)
+                        .pos(cix, ciy)
+                        .w(core_diam)
+                        .h(core_diam)
+                        .rounded(core_rad)
+                        .bg(Color::WHITE)
+                        .translate(cx_f - cix as f32, cy_f - ciy as f32),
+                );
+            }
         }
 
         if let Some(cb) = self.on_wheel {

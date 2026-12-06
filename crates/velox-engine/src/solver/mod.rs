@@ -138,7 +138,9 @@ pub(crate) fn solve_and_flatten_retained_with_pool<
     if let Some(p) = pool {
         p.begin_layout_pass();
     }
-    let root_node = arena.alloc_temp(build_layout_tree_with_pool(arena, root, pool, true, true));
+    let root_node = arena.alloc_temp(build_layout_tree_with_pool(
+        arena, root, pool, true, true, false,
+    ));
 
     // Pass 1：水平约束汇总（自底向上，未脏 SubView 直接复用 pass1 缓存）
     pass1_horizontal_measure_with_pool(root_node, pool);
@@ -252,6 +254,7 @@ pub(crate) fn try_relayout_dirty_subviews_in_place<'a>(
 
         let parent_non_auto_w = pool.subview_parent_non_auto_w(dirty_id);
         let parent_non_auto_h = pool.subview_parent_non_auto_h(dirty_id);
+        let parent_in_v_scroll = pool.subview_in_v_scroll(dirty_id);
         let child_non_auto_w = match new_elem {
             Element::Div(d) => {
                 let scroll_horizontal = d.style.flex_dir() == crate::style::FlexDir::Row
@@ -285,6 +288,7 @@ pub(crate) fn try_relayout_dirty_subviews_in_place<'a>(
             Some(pool),
             child_non_auto_w,
             child_non_auto_h,
+            parent_in_v_scroll,
         );
         let new_prop = new_node.subview_flags & NODE_FLAG_PROPAGATED_MASK;
         let old_prop = old_node.subview_flags & NODE_FLAG_PROPAGATED_MASK;
@@ -346,7 +350,10 @@ pub(crate) fn try_relayout_dirty_subviews_in_place<'a>(
 
         new_node.y = old_y;
         new_node.h = old_h;
-        if !parent_non_auto_h && node_baseline_offset(&new_node) != node_baseline_offset(old_node) {
+        if !parent_non_auto_h
+            && !parent_in_v_scroll
+            && node_baseline_offset(&new_node) != node_baseline_offset(old_node)
+        {
             unsafe {
                 arena.rollback_speculative_marks(saved_mark, saved_temp);
             }
@@ -475,4 +482,421 @@ pub(crate) fn reflatten_pass4_only<'a, 'b, const MAX_OPS: usize, const MAX_HITS:
     motion.end_frame_with_ghosts(arena, out_ops, &mut dropped_ops);
     dropped_ops
 }
+
+#[cfg(all(test, feature = "std"))]
+mod perf_opt_tests {
+    use super::types::NODE_FLAG_DEFERRED_SUBTREE;
+    use super::*;
+    use crate::element::{div, text, Element, IntoElement, View};
+    use crate::motion::DrawPayload;
+    use crate::pod::{FrameScope, Handle, PodPool, Scope};
+    use crate::style::{Color, Styled};
+    use std::vec::Vec;
+
+    fn alloc_fmt<'a>(cx: &'a FrameScope, s: &str) -> &'a str {
+        let buf = cx.arena().alloc_bytes(s.len());
+        buf.copy_from_slice(s.as_bytes());
+        unsafe { core::str::from_utf8_unchecked(buf) }
+    }
+
+    struct DeferredListSubView {
+        count: usize,
+        reversed: bool,
+    }
+
+    impl View for DeferredListSubView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            let mut list = div().w_full().flex_col();
+            for i in 0..self.count {
+                let row_idx = if self.reversed {
+                    self.count - 1 - i
+                } else {
+                    i
+                };
+                let label = alloc_fmt(cx, &std::format!("Row #{row_idx}"));
+                let row = div()
+                    .id(10_000 + row_idx as u32)
+                    .w_full()
+                    .h(40)
+                    .flex_col()
+                    .bg(Color::rgb(240, 240, 240))
+                    .hover_bg(Color::rgb(210, 220, 255))
+                    .child(
+                        cx,
+                        div()
+                            .w_full()
+                            .h(39)
+                            .flex_row()
+                            .items_center()
+                            .px(12)
+                            .child(cx, text(label).size(14).color(Color::rgb(20, 20, 20)).nowrap()),
+                    )
+                    .child(cx, div().w_full().h(1).bg(Color::rgb(220, 220, 220)));
+                list = list.child(cx, row);
+            }
+            // 模拟 `card().w_full().child(cx, list)`（默认 FlexDir::Row 单子包装容器）
+            div()
+                .w_full()
+                .bg(Color::rgb(255, 255, 255))
+                .child(cx, list)
+                .into_element(cx)
+        }
+    }
+
+    struct DeferredRootView {
+        list: Handle<DeferredListSubView>,
+    }
+
+    impl View for DeferredRootView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            div()
+                .size_full()
+                .flex_col()
+                .child(
+                    cx,
+                    div()
+                        .id(9001)
+                        .flex_1()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .child(cx, div().w_full().flex_col().child(cx, self.list)),
+                )
+                .into_element(cx)
+        }
+    }
+
+    fn count_deferred_rows(node: &LayoutNode<'_, '_>) -> usize {
+        let mut n = usize::from(
+            (node.subview_flags & (SUBVIEW_FLAG_ROOT | NODE_FLAG_DEFERRED_SUBTREE))
+                == NODE_FLAG_DEFERRED_SUBTREE,
+        );
+        for c in node.children.iter() {
+            n += count_deferred_rows(c);
+        }
+        n
+    }
+
+    #[test]
+    fn test_deferred_scroll_rows_materialize_and_l2_relayout() {
+        let mut pool = PodPool::new();
+        let list_h = pool.insert(DeferredListSubView {
+            count: 120,
+            reversed: false,
+        });
+        let root_h = pool.insert(DeferredRootView { list: list_h });
+
+        let mut frame = FrameScope::new();
+        let mut motion = MotionCache::new();
+        let mut cache = SubViewPass4Cache::default();
+        let viewport = Region::new(0, 0, 640, 240);
+
+        let retained_ptr = {
+            let (root_elem, arena) = pool.render_pod_in_arena(root_h.id, &mut frame).unwrap();
+            let mut ops: SmallVec<DrawOp<'_>, 512> = SmallVec::new();
+            let mut hits: SmallVec<HitRegion<'_>, 256> = SmallVec::new();
+            cache.begin_frame(false, &[], 0);
+            let (retained_ptr, dropped) = solve_and_flatten_retained_with_pool(
+                arena,
+                root_elem,
+                Some(&pool),
+                viewport,
+                InteractionState::default(),
+                &mut motion,
+                &mut ops,
+                &mut hits,
+                Some(&mut cache),
+            );
+            cache.finish_frame(ops.as_slice(), hits.as_slice());
+            assert_eq!(dropped, 0);
+
+            // 视口仅高 240px（约 6 行可见），120 行中绝大多数离屏行必须保持延迟状态
+            let root_node = unsafe { &mut *(retained_ptr as *mut LayoutNode<'_, '_>) };
+            let deferred_after_f1 = count_deferred_rows(root_node);
+            assert!(
+                deferred_after_f1 >= 105,
+                "expected >=105 deferred rows after frame 1, got {deferred_after_f1}"
+            );
+            assert!(ops.as_slice().iter().any(|op| matches!(
+                op.payload,
+                DrawPayload::TextRun { text, .. } if text.as_str() == "Row #0"
+            )));
+            assert!(!ops.as_slice().iter().any(|op| matches!(
+                op.payload,
+                DrawPayload::TextRun { text, .. } if text.as_str() == "Row #60"
+            )));
+
+            // 向下滚动 2400px（落入 Row #60..#66），验证目标行就地物化并输出精确文本与坐标
+            motion.set_scroll_offset(9001, 2400);
+            ops.clear();
+            hits.clear();
+            cache.begin_frame(true, &[], 1);
+            let dropped2 = reflatten_pass4_only(
+                arena,
+                root_node,
+                viewport,
+                InteractionState::default(),
+                &mut motion,
+                &mut ops,
+                &mut hits,
+                Some(&mut cache),
+            );
+            cache.finish_frame(ops.as_slice(), hits.as_slice());
+            assert_eq!(dropped2, 0);
+
+            let row60_text = ops.as_slice().iter().find(|op| {
+                matches!(
+                    op.payload,
+                    DrawPayload::TextRun { text, .. } if text.as_str() == "Row #60"
+                )
+            });
+            let row60_text = row60_text.expect("Row #60 must materialize when scrolled into view");
+            assert!(
+                row60_text.bounds.w > 0 && row60_text.bounds.h > 0,
+                "materialized Row #60 text must have valid bounds: {:?}",
+                row60_text.bounds
+            );
+            let deferred_after_scroll = count_deferred_rows(root_node);
+            assert!(
+                deferred_after_scroll < deferred_after_f1 && deferred_after_scroll >= 95,
+                "expected newly visible rows materialized while others stay deferred: before={deferred_after_f1}, after={deferred_after_scroll}"
+            );
+            retained_ptr
+        };
+
+        // 仅修改 ListSubView 状态（模拟 click-sort 的 L2 就地重排），验证 in_v_scroll 标志延续且离屏行仍延迟
+        pool.clear_dirty();
+        let _ = pool.update(list_h, |v| v.reversed = true);
+        let dirty_ids = [list_h.id];
+        let (_root_elem2, arena2) = pool.render_pod_in_arena(root_h.id, &mut frame).unwrap();
+        let l2_ok = try_relayout_dirty_subviews_in_place(arena2, &pool, &dirty_ids);
+        assert!(l2_ok, "L2 in-place relayout must succeed on fixed-count sort");
+
+        let root_node2 = unsafe { &mut *(retained_ptr as *mut LayoutNode<'_, '_>) };
+        let deferred_after_l2_before_p4 = count_deferred_rows(root_node2);
+        assert_eq!(
+            deferred_after_l2_before_p4, 120,
+            "all 120 rows must be deferred after L2 relayout before Pass 4"
+        );
+
+        let mut ops2: SmallVec<DrawOp<'_>, 512> = SmallVec::new();
+        let mut hits2: SmallVec<HitRegion<'_>, 256> = SmallVec::new();
+        cache.begin_frame(true, &dirty_ids, 1);
+        let _ = reflatten_pass4_only(
+            arena2,
+            root_node2,
+            viewport,
+            InteractionState::default(),
+            &mut motion,
+            &mut ops2,
+            &mut hits2,
+            Some(&mut cache),
+        );
+        cache.finish_frame(ops2.as_slice(), hits2.as_slice());
+        // 滚动位置仍在 2400px（第 60 行），反转后应显示 Row #59（119 - 60）
+        assert!(ops2.as_slice().iter().any(|op| matches!(
+            op.payload,
+            DrawPayload::TextRun { text, .. } if text.as_str() == "Row #59"
+        )));
+        let deferred_after_l2_p4 = count_deferred_rows(root_node2);
+        assert!(
+            deferred_after_l2_p4 >= 105,
+            "off-screen rows must remain deferred after L2 Pass 4, got {deferred_after_l2_p4}"
+        );
+    }
+
+    struct HoverCardSubView;
+
+    impl View for HoverCardSubView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            div()
+                .w(400)
+                .h(120)
+                .flex_row()
+                .p(20)
+                .bg(Color::rgb(245, 245, 245))
+                .child(
+                    cx,
+                    div()
+                        .id(77)
+                        .w(100)
+                        .h(30)
+                        .bg(Color::rgb(20, 80, 200))
+                        .hover_bg(Color::rgb(220, 40, 40)),
+                )
+                .into_element(cx)
+        }
+    }
+
+    struct HoverRootView {
+        card: Handle<HoverCardSubView>,
+    }
+
+    impl View for HoverRootView {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            div()
+                .size_full()
+                .flex_col()
+                .child(cx, self.card)
+                .into_element(cx)
+        }
+    }
+
+    #[test]
+    fn test_subview_pass4_cache_preserves_pointer_without_hover_flip() {
+        let mut pool = PodPool::new();
+        let card_h = pool.insert(HoverCardSubView);
+        let root_h = pool.insert(HoverRootView { card: card_h });
+
+        let mut frame = FrameScope::new();
+        let mut motion = MotionCache::new();
+        let mut cache = SubViewPass4Cache::default();
+        let viewport = Region::new(0, 0, 500, 200);
+
+        let (root_elem, arena) = pool.render_pod_in_arena(root_h.id, &mut frame).unwrap();
+        let mut ops: SmallVec<DrawOp<'_>, 64> = SmallVec::new();
+        let mut hits: SmallVec<HitRegion<'_>, 32> = SmallVec::new();
+
+        // Frame 1: 指针在 SubView 外部，建立初始缓存
+        cache.begin_frame(false, &[], 0);
+        let (retained_ptr, _) = solve_and_flatten_retained_with_pool(
+            arena,
+            root_elem,
+            Some(&pool),
+            viewport,
+            InteractionState::default(),
+            &mut motion,
+            &mut ops,
+            &mut hits,
+            Some(&mut cache),
+        );
+        cache.finish_frame(ops.as_slice(), hits.as_slice());
+        let root_node = unsafe { &mut *(retained_ptr as *mut LayoutNode<'_, '_>) };
+
+        let find_btn_bg = |ops: &[DrawOp<'_>]| -> Color {
+            ops.iter()
+                .find_map(|op| match (op.id, op.payload) {
+                    (Some(77), DrawPayload::Quad { bg, .. }) => Some(bg),
+                    _ => None,
+                })
+                .expect("button id=77 quad must exist")
+        };
+        assert_eq!(find_btn_bg(ops.as_slice()), Color::rgb(20, 80, 200));
+
+        // Frame 2 & 3: 指针在 SubView 内空白区域移动（未触发任何 hover/active 翻转）→ 必须命中缓存
+        for pos in [(220, 35), (260, 40)] {
+            ops.clear();
+            hits.clear();
+            let before_hits = cache.hit_count;
+            cache.begin_frame(true, &[], 0);
+            let _ = reflatten_pass4_only(
+                arena,
+                root_node,
+                viewport,
+                InteractionState {
+                    pointer_pos: Some(pos),
+                    ..InteractionState::default()
+                },
+                &mut motion,
+                &mut ops,
+                &mut hits,
+                Some(&mut cache),
+            );
+            cache.finish_frame(ops.as_slice(), hits.as_slice());
+            assert_eq!(
+                cache.hit_count,
+                before_hits + 1,
+                "SubViewPass4Cache must hit when pointer moves inside blank area {pos:?}"
+            );
+            assert_eq!(find_btn_bg(ops.as_slice()), Color::rgb(20, 80, 200));
+        }
+
+        // Frame 4: 指针进入按钮 (50, 35) → hover 状态翻转，缓存必须失效并立即切换悬停红
+        ops.clear();
+        hits.clear();
+        let before_enter = cache.hit_count;
+        cache.begin_frame(true, &[], 0);
+        let _ = reflatten_pass4_only(
+            arena,
+            root_node,
+            viewport,
+            InteractionState {
+                pointer_pos: Some((50, 35)),
+                ..InteractionState::default()
+            },
+            &mut motion,
+            &mut ops,
+            &mut hits,
+            Some(&mut cache),
+        );
+        cache.finish_frame(ops.as_slice(), hits.as_slice());
+        assert_eq!(cache.hit_count, before_enter);
+        assert_eq!(find_btn_bg(ops.as_slice()), Color::rgb(220, 40, 40));
+
+        // Frame 5: 指针在同一按钮内微移 (80, 38) → hover 状态未翻转，缓存再次命中且保持悬停红
+        ops.clear();
+        hits.clear();
+        let before_inside = cache.hit_count;
+        cache.begin_frame(true, &[], 0);
+        let _ = reflatten_pass4_only(
+            arena,
+            root_node,
+            viewport,
+            InteractionState {
+                pointer_pos: Some((80, 38)),
+                ..InteractionState::default()
+            },
+            &mut motion,
+            &mut ops,
+            &mut hits,
+            Some(&mut cache),
+        );
+        cache.finish_frame(ops.as_slice(), hits.as_slice());
+        assert_eq!(cache.hit_count, before_inside + 1);
+        assert_eq!(find_btn_bg(ops.as_slice()), Color::rgb(220, 40, 40));
+
+        // Frame 6: 指针离开按钮回到空白区 (220, 35) → hover 状态翻转，缓存失效并恢复默认蓝
+        ops.clear();
+        hits.clear();
+        let before_leave = cache.hit_count;
+        cache.begin_frame(true, &[], 0);
+        let _ = reflatten_pass4_only(
+            arena,
+            root_node,
+            viewport,
+            InteractionState {
+                pointer_pos: Some((220, 35)),
+                ..InteractionState::default()
+            },
+            &mut motion,
+            &mut ops,
+            &mut hits,
+            Some(&mut cache),
+        );
+        cache.finish_frame(ops.as_slice(), hits.as_slice());
+        assert_eq!(cache.hit_count, before_leave);
+        assert_eq!(find_btn_bg(ops.as_slice()), Color::rgb(20, 80, 200));
+    }
+
+    #[test]
+    fn test_text_metric_cache_deterministic_and_high_capacity() {
+        let mut expected = Vec::with_capacity(600);
+        for i in 0..600 {
+            let s = std::format!("ORD-{i:04} Customer Name #{i}");
+            let m = crate::display::measure_text_px(&s, 14);
+            assert!(m.0 > 0 && m.1 > 0);
+            expected.push((s, m));
+        }
+        // 再次查询 600 条不同文本（远超旧 256 槽上限），应全部精确一致
+        for (s, exp) in &expected {
+            assert_eq!(crate::display::measure_text_px(s, 14), *exp);
+        }
+        // 不同首尾字符的等长短串不得互相污染
+        let a = crate::display::measure_text_px("iiii", 14);
+        let b = crate::display::measure_text_px("WWWW", 14);
+        assert_ne!(a, b);
+        assert_eq!(crate::display::measure_text_px("iiii", 14), a);
+        assert_eq!(crate::display::measure_text_px("WWWW", 14), b);
+    }
+}
+
 

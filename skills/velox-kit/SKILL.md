@@ -26,7 +26,7 @@ description: >-
 
 # Velox Kit (`velox-kit` v0.5)
 
-应用程序只需依赖唯一入口 Crate：`velox-kit = "0.5.4"`。常用类型与构建器通过 `use velox_kit::prelude::*;` 一次性导入，同时各分层命名空间也可按需显式访问：
+应用程序只需依赖唯一入口 Crate：`velox-kit = "0.5.5"`。常用类型与构建器通过 `use velox_kit::prelude::*;` 一次性导入，同时各分层命名空间也可按需显式访问：
 
 - `velox_kit::core`（`velox-engine`）：帧级零堆 UI 引擎内核（`ScratchArena`、`PodPool`、`Signal<T>`、24B `Style` / `Styled`、四步一维弹性布局求解器、动效 2.0 `MotionCache`、`DamageTracker`、Paint 特效管线、`RichText`、`VectorCanvas`、`i18n`、`a11y`），默认开启 `gpu`（自研 `wgpu` 2D SDF 窗口级持久局刷 + 混合 Slug 2.0 曲线字形渲染器，可选 `swash` / `gpu-interop` / `custom-shader`）
 - `velox_kit::app`（由 `velox_kit::*` 与 `prelude` 重导出）：极简桌面启动层（`application()`、`init(cx)`、`open_window(...)`、`WindowOptions`、`Application::build_headless`）

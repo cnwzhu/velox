@@ -219,6 +219,8 @@ pub const fn text_line_height_px(font_size: u8) -> i16 {
 #[derive(Copy, Clone)]
 struct TextMetricCacheEntry {
     key_hash: u64,
+    head_tail: u64,
+    font_gen: u64,
     text_len: u32,
     font_size: u8,
     avail_w: i16,
@@ -232,6 +234,8 @@ struct TextMetricCacheEntry {
 impl TextMetricCacheEntry {
     const EMPTY: Self = Self {
         key_hash: 0,
+        head_tail: 0,
+        font_gen: 0,
         text_len: u32::MAX,
         font_size: 0,
         avail_w: 0,
@@ -243,21 +247,42 @@ impl TextMetricCacheEntry {
     };
 }
 
-const TEXT_CACHE_SLOTS: usize = 256;
+const TEXT_CACHE_SLOTS: usize = 4096;
 
 std::thread_local! {
-    static TLS_TEXT_METRICS: core::cell::RefCell<[TextMetricCacheEntry; TEXT_CACHE_SLOTS]> =
-        const { core::cell::RefCell::new([TextMetricCacheEntry::EMPTY; TEXT_CACHE_SLOTS]) };
+    static TLS_TEXT_METRICS: core::cell::RefCell<std::vec::Vec<TextMetricCacheEntry>> =
+        const { core::cell::RefCell::new(std::vec::Vec::new()) };
 }
 
 #[inline]
-fn hash_text_key(text: &str) -> u64 {
+fn ensure_tls_text_cache(cache: &mut std::vec::Vec<TextMetricCacheEntry>) {
+    if cache.len() != TEXT_CACHE_SLOTS {
+        cache.clear();
+        cache.resize(TEXT_CACHE_SLOTS, TextMetricCacheEntry::EMPTY);
+    }
+}
+
+#[inline]
+fn hash_text_key(text: &str) -> (u64, u64) {
+    let bytes = text.as_bytes();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in text.as_bytes() {
+    for &b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    h
+    let n = bytes.len();
+    let mut ht = 0u64;
+    if n > 0 {
+        let head_n = n.min(4);
+        for (i, &b) in bytes[..head_n].iter().enumerate() {
+            ht |= (b as u64) << (i * 8);
+        }
+        let tail_start = n.saturating_sub(4);
+        for (i, &b) in bytes[tail_start..].iter().enumerate() {
+            ht |= (b as u64) << (32 + i * 8);
+        }
+    }
+    (h, ht)
 }
 
 /// 统计文本在给定可用宽度 `avail_w` 下自动折行后的行数（支持 `\n` 与英文单词边界折行，带跨帧度量缓存）。
@@ -265,17 +290,22 @@ pub fn count_text_lines(text: &str, font_size: u8, avail_w: i16, single_line: bo
     if text.is_empty() || single_line || avail_w <= 0 {
         return 1;
     }
-    let (key_hash, slot_idx, atlas_ptr) = {
-        let kh = hash_text_key(text);
+    let (key_hash, head_tail, font_gen, slot_idx, atlas_ptr) = {
+        let (kh, ht) = hash_text_key(text);
+        let fg = font_ttf::custom_font_generation();
         let ap = 0usize;
-        let idx = ((kh as usize)
-            ^ ((font_size as usize) << 4)
-            ^ ((avail_w as usize) << 1)
+        let folded = (kh ^ (kh >> 32)) as usize;
+        let idx = (folded
+            ^ ((font_size as usize).wrapping_mul(0x9E37_79B9))
+            ^ ((avail_w as usize).wrapping_mul(0x85EB_CA6B))
             ^ (single_line as usize))
             & (TEXT_CACHE_SLOTS - 1);
         if let Some(cached_lines) = TLS_TEXT_METRICS.with(|tls| {
-            let e = &tls.borrow()[idx];
+            let borrow = tls.borrow();
+            let e = borrow.get(idx)?;
             if e.key_hash == kh
+                && e.head_tail == ht
+                && e.font_gen == fg
                 && e.text_len == text.len() as u32
                 && e.font_size == font_size
                 && e.avail_w == avail_w
@@ -290,7 +320,7 @@ pub fn count_text_lines(text: &str, font_size: u8, avail_w: i16, single_line: bo
         }) {
             return cached_lines;
         }
-        (kh, idx, ap)
+        (kh, ht, fg, idx, ap)
     };
 
     let mut lines: i16 = 0;
@@ -307,8 +337,11 @@ pub fn count_text_lines(text: &str, font_size: u8, avail_w: i16, single_line: bo
 
     TLS_TEXT_METRICS.with(|tls| {
         let mut borrow = tls.borrow_mut();
+        ensure_tls_text_cache(&mut borrow);
         borrow[slot_idx] = TextMetricCacheEntry {
             key_hash,
+            head_tail,
+            font_gen,
             text_len: text.len() as u32,
             font_size,
             avail_w,
@@ -330,13 +363,19 @@ pub fn measure_text_px(text: &str, font_size: u8) -> (i16, i16) {
         return (2, h);
     }
 
-    let (key_hash, slot_idx, atlas_ptr) = {
-        let kh = hash_text_key(text);
+    let (key_hash, head_tail, font_gen, slot_idx, atlas_ptr) = {
+        let (kh, ht) = hash_text_key(text);
+        let fg = font_ttf::custom_font_generation();
         let ap = 0usize;
-        let idx = ((kh as usize) ^ ((font_size as usize) << 3) ^ 0x5A) & (TEXT_CACHE_SLOTS - 1);
+        let folded = (kh ^ (kh >> 32)) as usize;
+        let idx = (folded ^ ((font_size as usize).wrapping_mul(0x9E37_79B9)) ^ 0x5A)
+            & (TEXT_CACHE_SLOTS - 1);
         if let Some(hit) = TLS_TEXT_METRICS.with(|tls| {
-            let e = &tls.borrow()[idx];
+            let borrow = tls.borrow();
+            let e = borrow.get(idx)?;
             if e.key_hash == kh
+                && e.head_tail == ht
+                && e.font_gen == fg
                 && e.text_len == text.len() as u32
                 && e.font_size == font_size
                 && e.avail_w == -1
@@ -350,7 +389,7 @@ pub fn measure_text_px(text: &str, font_size: u8) -> (i16, i16) {
         }) {
             return hit;
         }
-        (kh, idx, ap)
+        (kh, ht, fg, idx, ap)
     };
 
     let mut max_w: i16 = 0;
@@ -363,8 +402,11 @@ pub fn measure_text_px(text: &str, font_size: u8) -> (i16, i16) {
 
     TLS_TEXT_METRICS.with(|tls| {
         let mut borrow = tls.borrow_mut();
+        ensure_tls_text_cache(&mut borrow);
         borrow[slot_idx] = TextMetricCacheEntry {
             key_hash,
+            head_tail,
+            font_gen,
             text_len: text.len() as u32,
             font_size,
             avail_w: -1,

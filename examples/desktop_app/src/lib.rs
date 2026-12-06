@@ -24,6 +24,8 @@ use i18n::{next_demo_locale, DESKTOP_CATALOG};
 pub use stories::canvas::{CanvasDemoState, CanvasPreset, CanvasSuiteMode};
 pub use stories::chat::{ChatDemoState, ChatEntry, ChatStreamPhase};
 pub use stories::window_drop::{ChildCounterWindowView, DropBatchRecord, WindowDropDemoState};
+#[cfg(feature = "frame-metrics")]
+pub use reactive::{FpsBadgeView, HudMetricsLineView};
 pub use reactive::{GallerySignals, OverviewPlaygroundView, StatusBarView};
 use velox_kit::component::{
     AlertDialog, Button, CalendarState, ColorPickerState, ContextMenu, DateSelection, Dialog, Edit,
@@ -284,6 +286,14 @@ pub struct GalleryApp {
     pub overview_playground: Option<Handle<OverviewPlaygroundView>>,
     /// `Overview` 故事页独立后台 `async/await` 异步任务演示子视图句柄（命中 L2 原地局部重排）。
     pub async_task_view: Option<Handle<AsyncTaskView>>,
+    /// `Canvas -> AI NodeGraph` 独立流光脉冲圆点子视图句柄（命中 L2 原地局部重排，0 根视图重绘、0 矢量画布重光栅）。
+    pub node_graph_pulse_view: Option<Handle<demos::node_graph::NodeGraphPulseView>>,
+    /// 顶栏实时 FPS 徽章独立子视图句柄（仅 `frame-metrics` 开启，活跃动画期间 5Hz 节流走 L2 局部重排）。
+    #[cfg(feature = "frame-metrics")]
+    pub fps_badge_view: Option<Handle<FpsBadgeView>>,
+    /// DevTools HUD 实时性能指标行独立子视图句柄（仅 `frame-metrics` 开启，走 L2 局部重排）。
+    #[cfg(feature = "frame-metrics")]
+    pub hud_metrics_view: Option<Handle<HudMetricsLineView>>,
     last_synced_root_events: u32,
 
     // Overview & Sliders
@@ -439,6 +449,11 @@ impl GalleryApp {
             status_bar_view: None,
             overview_playground: None,
             async_task_view: None,
+            node_graph_pulse_view: None,
+            #[cfg(feature = "frame-metrics")]
+            fps_badge_view: None,
+            #[cfg(feature = "frame-metrics")]
+            hud_metrics_view: None,
             last_synced_root_events: 0,
             cpu_load_pct: 42,
             frame_budget_pct: 65,
@@ -1165,37 +1180,73 @@ impl View for GalleryApp {
 
         // 7.5 内置 DevTools Inspector HUD 实时浮层条（带弹簧下滑入场与上滑幽灵退场）
         if self.inspector_enabled {
-            root = root.child(
-                cx,
-                div()
-                    .id(860)
-                    .pos(236, 52)
-                    .overlay()
-                    .slide_in(0, -10, Duration::from_millis(180))
-                    .ease_spring()
-                    .slide_out(0, -10, Duration::from_millis(150))
-                    .px(10)
-                    .py(5)
-                    .rounded(6)
-                    .bg(Color::rgba(15, 23, 42, 235))
-                    .border(1, theme.primary)
-                    .flex_row()
-                    .gap(12)
-                    .items_center()
-                    .child(
+            #[cfg_attr(not(feature = "frame-metrics"), allow(unused_mut))]
+            let mut hud_box = div()
+                .id(860)
+                .pos(236, 52)
+                .overlay()
+                .slide_in(0, -10, Duration::from_millis(180))
+                .ease_spring()
+                .slide_out(0, -10, Duration::from_millis(150))
+                .px(10)
+                .py(5)
+                .rounded(6)
+                .bg(Color::rgba(15, 23, 42, 235))
+                .border(1, theme.primary)
+                .flex_col()
+                .gap(3)
+                .child(
+                    cx,
+                    text(fmt!(
+                        cx,
+                        "DEVTOOLS HUD  |  Story: {:?}  |  Springs: {} active  |  Events: {}  |  Preset: {}",
+                        self.active_story,
+                        self.spring_anim.active_count(),
+                        self.event_count,
+                        self.spring_anim.preset().label()
+                    ))
+                    .size(11)
+                    .color(Color::rgb(125, 211, 252)),
+                );
+            #[cfg(feature = "frame-metrics")]
+            {
+                if let Some(metrics_handle) = self.hud_metrics_view {
+                    hud_box = hud_box.child(cx, metrics_handle);
+                } else {
+                    let perf = cx.frame_perf();
+                    let backend_tag = if perf.is_gpu_backend { "GPU" } else { "SW" };
+                    let repaint_tag = if perf.partial_repaint { "Partial" } else { "Full" };
+                    let fps_str = if perf.fps_x10 > 0 {
+                        fmt!(cx, "{}.{}", perf.fps_x10 / 10, perf.fps_x10 % 10)
+                    } else {
+                        fmt!(cx, "--")
+                    };
+                    let draw_us = perf.gpu_us.saturating_sub(perf.acquire_us);
+                    hud_box = hud_box.child(
                         cx,
                         text(fmt!(
                             cx,
-                            "DEVTOOLS HUD  |  Story: {:?}  |  Springs: {} active  |  Events: {}  |  Preset: {}",
-                            self.active_story,
-                            self.spring_anim.active_count(),
-                            self.event_count,
-                            self.spring_anim.preset().label()
+                            "FPS: {}/{}Hz  |  {} ({})  |  Path: {}  |  step: {}.{:02}ms  |  gpu: {}.{:02}ms  |  acq: {}.{:02}ms  |  P95: {}.{}ms",
+                            fps_str,
+                            perf.refresh_hz,
+                            backend_tag,
+                            repaint_tag,
+                            perf.frame_path_name(),
+                            perf.step_us / 1000,
+                            (perf.step_us % 1000) / 10,
+                            draw_us / 1000,
+                            (draw_us % 1000) / 10,
+                            perf.acquire_us / 1000,
+                            (perf.acquire_us % 1000) / 10,
+                            perf.p95_gap_us / 1000,
+                            (perf.p95_gap_us % 1000) / 100,
                         ))
                         .size(11)
-                        .color(Color::rgb(125, 211, 252)),
-                    ),
-            );
+                        .color(Color::rgb(134, 239, 172)),
+                    );
+                }
+            }
+            root = root.child(cx, hud_box);
         }
 
         // 8. 输入框 / 代码编辑器全局右键上下文菜单（自由剪切 / 复制 / 粘贴 / 全选）
@@ -1313,9 +1364,24 @@ pub fn mount_desktop_app(engine: &mut VeloxEngine, mut app: GalleryApp) -> Handl
     let async_task_view = engine.insert_view(
         AsyncTaskView::new(app.signals).with_scheduler_label(engine.scheduler_name()),
     );
+    let node_graph_pulse_view = engine.insert_view(demos::node_graph::NodeGraphPulseView::new(
+        app.canvas_demo.node_graph_pulse_shared.clone(),
+    ));
+    #[cfg(feature = "frame-metrics")]
+    {
+        let fps_badge_view = engine.insert_view(FpsBadgeView::new(app.signals));
+        let hud_metrics_view = engine.insert_view(HudMetricsLineView::new(app.signals));
+        app.fps_badge_view = Some(fps_badge_view);
+        app.hud_metrics_view = Some(hud_metrics_view);
+        let perf_epoch = app.signals.frame_perf_epoch;
+        engine.set_frame_perf_observer(move |_snap| {
+            perf_epoch.update(|e| *e = e.wrapping_add(1));
+        });
+    }
     app.status_bar_view = Some(status_bar);
     app.overview_playground = Some(overview_playground);
     app.async_task_view = Some(async_task_view);
+    app.node_graph_pulse_view = Some(node_graph_pulse_view);
     engine.mount_root(app)
 }
 

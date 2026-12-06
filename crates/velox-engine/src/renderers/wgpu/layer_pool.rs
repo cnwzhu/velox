@@ -46,14 +46,20 @@ pub(crate) struct CachedPathMask {
 
 const MAX_POOLED_TARGETS: usize = 32;
 const MAX_CACHED_MASKS: usize = 64;
-/// 默认空闲离屏纹理池显存预算（16 MiB：兼顾热点毛玻璃/离屏复用与低显存占用，多特效页切换时立即压回预算内）。
-pub(crate) const DEFAULT_IDLE_TARGET_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+/// 跨帧毛玻璃模糊小纹理最大同时钉住数量（防止持续滚动产生数十个不同 `sy` 键挤占整个 32 槽池）。
+const MAX_PINNED_BACKDROPS: usize = 8;
+/// 默认空闲离屏纹理池显存预算（64 MiB：在 2K/4K 2× HiDPI 窗口下也能稳定保留根离屏目标与热点毛玻璃/图层纹理，
+/// 彻底避免单张 2560×1664（16.25 MiB）根纹理超预算导致每帧反复 `create_texture` 引发 6~8ms DX12 停顿；
+/// 切回普通单 Pass 页面后仍会在 `idle_target_max_age_frames` 后自动归零释放）。
+pub(crate) const DEFAULT_IDLE_TARGET_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// 默认空闲离屏纹理最大滞留帧数（切回普通页约 1 秒 @60fps 后自动全部释放）。
 pub(crate) const DEFAULT_IDLE_TARGET_MAX_AGE_FRAMES: u64 = 60;
 /// 默认 SVG Path `R8Unorm` 遮罩缓存字节预算（8 MiB）。
 pub(crate) const DEFAULT_MASK_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 /// 默认跨帧毛玻璃模糊小纹理缓存字节预算（8 MiB）。
 pub(crate) const DEFAULT_BACKDROP_CACHE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+/// 自动热帧保护硬上限（128 MiB：防止 4K/5K 多图层帧每帧驱逐当前帧刚用过的离屏目标，同时限制峰值显存）。
+const AUTO_HOT_FRAME_HARD_CAP_BYTES: usize = 128 * 1024 * 1024;
 
 #[inline]
 fn format_bytes_per_pixel(format: wgpu::TextureFormat) -> usize {
@@ -82,12 +88,14 @@ pub(crate) struct LayerTargetPool {
     frame_index: u64,
     total_target_bytes: usize,
     idle_target_budget_bytes: usize,
+    custom_idle_budget: bool,
     idle_target_max_age_frames: u64,
     white_mask: CachedPathMask,
     path_masks: HashMap<u64, CachedPathMask>,
     total_mask_bytes: usize,
     mask_budget_bytes: usize,
     masks_evicted: bool,
+    targets_evicted: bool,
     backdrop_cache_budget_bytes: usize,
     backdrop_cache_hits: u64,
     backdrop_cache_misses: u64,
@@ -136,6 +144,7 @@ impl LayerTargetPool {
             frame_index: 0,
             total_target_bytes: 0,
             idle_target_budget_bytes: DEFAULT_IDLE_TARGET_BUDGET_BYTES,
+            custom_idle_budget: false,
             idle_target_max_age_frames: DEFAULT_IDLE_TARGET_MAX_AGE_FRAMES,
             white_mask: CachedPathMask {
                 _texture: white_tex,
@@ -147,6 +156,7 @@ impl LayerTargetPool {
             total_mask_bytes: 0,
             mask_budget_bytes: DEFAULT_MASK_BUDGET_BYTES,
             masks_evicted: false,
+            targets_evicted: false,
             backdrop_cache_budget_bytes: DEFAULT_BACKDROP_CACHE_BUDGET_BYTES,
             backdrop_cache_hits: 0,
             backdrop_cache_misses: 0,
@@ -220,13 +230,15 @@ impl LayerTargetPool {
             pinned_backdrop: None,
         };
 
-        // 若池已达数量上限，按最久未用优先回收一个空闲槽位重建（优先非 pinned 槽位）
+        // 若池已达数量上限，仅允许原地替换「之前帧遗留且本帧从未被引用」的空闲槽位（`last_used_frame < self.frame_index`）。
+        // 绝不可覆写本帧已录制的 `GpuPassStep` 仍以索引引用的槽位（否则会导致 `tex_sizes` / 视口尺寸错配与黑屏花屏）；
+        // 若当前帧活跃槽位本身超过 `MAX_POOLED_TARGETS`，先临时追加并在帧末 `end_frame_reclaim()` 统一回收。
         if self.targets.len() >= MAX_POOLED_TARGETS {
             if let Some((evict, _)) = self
                 .targets
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| !t.in_use)
+                .filter(|(_, t)| !t.in_use && t.last_used_frame < self.frame_index)
                 .min_by_key(|(_, t)| {
                     (
                         t.pinned_backdrop.is_some(),
@@ -241,6 +253,7 @@ impl LayerTargetPool {
                     .saturating_sub(old_bytes)
                     .saturating_add(byte_size);
                 self.targets[evict] = entry;
+                self.targets_evicted = true;
                 return evict;
             }
         }
@@ -298,14 +311,19 @@ impl LayerTargetPool {
             t.in_use = false;
             t.last_used_frame = self.frame_index;
         }
-        // 若钉住的毛玻璃小纹理总字节超预算，按最久未用解除旧钉住标记
+        // 若钉住的毛玻璃小纹理总字节超预算或数量超过 `MAX_PINNED_BACKDROPS`，按最久未用解除旧钉住标记
         let mut pinned_bytes: usize = self
             .targets
             .iter()
             .filter(|t| t.pinned_backdrop.is_some())
             .map(|t| t.byte_size)
             .sum();
-        while pinned_bytes > self.backdrop_cache_budget_bytes {
+        let mut pinned_count: usize = self
+            .targets
+            .iter()
+            .filter(|t| t.pinned_backdrop.is_some())
+            .count();
+        while pinned_bytes > self.backdrop_cache_budget_bytes || pinned_count > MAX_PINNED_BACKDROPS {
             let Some((victim, b)) = self
                 .targets
                 .iter()
@@ -318,6 +336,7 @@ impl LayerTargetPool {
             };
             self.targets[victim].pinned_backdrop = None;
             pinned_bytes = pinned_bytes.saturating_sub(b);
+            pinned_count = pinned_count.saturating_sub(1);
         }
     }
 
@@ -339,7 +358,7 @@ impl LayerTargetPool {
         for t in &mut self.targets {
             t.in_use = false;
         }
-        self.reclaim_idle()
+        self.reclaim_idle_inner(!self.custom_idle_budget)
     }
 
     /// 普通单 Pass 帧（无特效/图层）推进帧计数并按年龄与字节预算回收闲置离屏纹理。
@@ -348,11 +367,15 @@ impl LayerTargetPool {
         for t in &mut self.targets {
             t.in_use = false;
         }
-        self.reclaim_idle()
+        self.reclaim_idle_inner(false)
     }
 
     /// 按闲置年龄与字节预算回收空闲离屏纹理与 SVG 遮罩缓存。
     fn reclaim_idle(&mut self) -> bool {
+        self.reclaim_idle_inner(false)
+    }
+
+    fn reclaim_idle_inner(&mut self, protect_hot_frame: bool) -> bool {
         let mut evicted = false;
 
         // 1. 回收超过最大闲置帧数的陈旧空闲纹理
@@ -372,7 +395,8 @@ impl LayerTargetPool {
             }
         }
 
-        // 2. 若空闲纹理总字节仍超过预算，按「最久未用优先、同帧下最大纹理优先」逐个回收
+        // 2. 若空闲纹理总字节仍超过预算，按「最久未用优先、同帧下最大纹理优先」逐个回收；
+        // 默认自动预算下保护当前帧刚使用过的热纹理（除非触及 128 MiB 硬上限），彻底杜绝 2K/4K HiDPI 帧间抖动重建。
         let mut idle_bytes: usize = self
             .targets
             .iter()
@@ -380,11 +404,12 @@ impl LayerTargetPool {
             .map(|t| t.byte_size)
             .sum();
         while idle_bytes > self.idle_target_budget_bytes {
+            let allow_evict_hot = !protect_hot_frame || idle_bytes > AUTO_HOT_FRAME_HARD_CAP_BYTES;
             let Some((victim, _)) = self
                 .targets
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| !t.in_use)
+                .filter(|(_, t)| !t.in_use && (allow_evict_hot || t.last_used_frame < cur_frame))
                 .min_by_key(|(_, t)| (t.last_used_frame, core::cmp::Reverse(t.byte_size)))
             else {
                 break;
@@ -401,6 +426,10 @@ impl LayerTargetPool {
         }
         if self.masks_evicted {
             self.masks_evicted = false;
+            evicted = true;
+        }
+        if self.targets_evicted {
+            self.targets_evicted = false;
             evicted = true;
         }
 
@@ -515,6 +544,7 @@ impl LayerTargetPool {
     #[inline]
     pub(crate) fn set_idle_target_budget_bytes(&mut self, bytes: usize) -> bool {
         self.idle_target_budget_bytes = bytes;
+        self.custom_idle_budget = true;
         self.reclaim_idle()
     }
 

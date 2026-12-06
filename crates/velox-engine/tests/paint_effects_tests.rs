@@ -1146,4 +1146,180 @@ mod std_effects_tests {
             );
         }
     }
+
+    #[test]
+    fn test_wgpu_backdrop_acrylic_srgb_lcd_multi_frame_and_scroll() {
+        use velox_engine::renderers::wgpu::{wgpu, PreparedWgpuContext, WgpuRenderer};
+
+        let Some(mut ctx) = PreparedWgpuContext::init_headless() else {
+            return;
+        };
+        let fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let device = ctx.device().clone();
+        let queue = ctx.queue().clone();
+        let mut renderer = ctx.take_or_create_renderer(fmt);
+        let w = 512u32;
+        let h = 256u32;
+        let sf = 1.25f32;
+        let pw = (w as f32 * sf).round() as u32;
+        let ph = (h as f32 * sf).round() as u32;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("backdrop_diag_rt"),
+            size: wgpu::Extent3d {
+                width: pw,
+                height: ph,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("backdrop_diag_rb"),
+            size: (pw * ph * 4) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let build_and_render = |renderer: &mut WgpuRenderer, y_off: i16, blur: u8, with_extra: bool, dirty: Option<&[Region]>| -> Vec<u8> {
+            static BG_STOPS: [ColorStop; 3] = [
+                ColorStop::new(0.0, Color::rgb(15, 23, 42)),
+                ColorStop::new(0.5, Color::rgb(79, 70, 229)),
+                ColorStop::new(1.0, Color::rgb(14, 116, 144)),
+            ];
+            let cx = FrameScope::new();
+            let frosted = div()
+                .id(2160)
+                .pos(74, 18)
+                .w(342)
+                .h(92)
+                .p(14)
+                .flex_col()
+                .justify_between()
+                .rounded(14)
+                .border(1, Color::rgba(255, 255, 255, 115))
+                .backdrop_acrylic(blur, Color::rgba(18, 22, 34, 72))
+                .child(
+                    &cx,
+                    text("Acrylic Frosted Glass Surface")
+                        .size(13)
+                        .color(Color::WHITE),
+                )
+                .child(
+                    &cx,
+                    text("Live background sampling • Dual Kawase on GPU")
+                        .size(11)
+                        .color(Color::rgba(241, 245, 249, 210)),
+                );
+            let stage = div()
+                .id(2159)
+                .pos(10, y_off)
+                .w(490)
+                .h(128)
+                .rounded(12)
+                .overflow_hidden()
+                .bg_linear_gradient(&cx, 120.0, &BG_STOPS)
+                .bg_gradient_space(GradientSpace::Oklab)
+                .child(&cx, div().pos(24, 16).w(110).h(96).rounded(48).bg(Color::rgb(249, 115, 22)))
+                .child(&cx, div().pos(170, 10).w(130).h(52).rounded(14).bg(Color::rgb(16, 185, 129)))
+                .child(&cx, div().pos(240, 62).w(150).h(56).rounded(18).bg(Color::rgb(236, 72, 153)))
+                .child(&cx, div().pos(390, 22).w(80).h(84).rounded(40).bg(Color::rgb(250, 204, 21)))
+                .child(&cx, frosted);
+            let mut root_div = div()
+                .w(w as i16)
+                .h(h as i16)
+                .bg(Color::rgb(15, 23, 42))
+                .child(&cx, stage);
+            if with_extra {
+                // 模拟滚动使 Section 3/4 新尺寸图层首次进入视口，在 targets.len() == 32 时触发池满淘汰
+                let extra_shadow = div()
+                    .pos(20, 155)
+                    .w(210)
+                    .h(84)
+                    .rounded(10)
+                    .bg(Color::rgb(56, 189, 248))
+                    .drop_shadow(4, 6, 8, Color::rgba(0, 0, 0, 180));
+                root_div = root_div.child(&cx, extra_shadow);
+            }
+            let root = root_div.into_element(&cx);
+
+            let vp = Region::new(0, 0, w as i16, h as i16);
+            let mut ops: SmallVec<DrawOp<'_>, 256> = SmallVec::new();
+            let mut hits: SmallVec<HitRegion<'_>, 256> = SmallVec::new();
+            let mut motion = MotionCache::new();
+            solve_and_flatten(cx.arena(), &root, vp, &mut motion, &mut ops, &mut hits);
+            renderer.render_to_view_with_damage_hints(
+                &device,
+                &queue,
+                ops.as_slice(),
+                vp,
+                sf,
+                &view,
+                pw,
+                ph,
+                wgpu::Color::BLACK,
+                dirty,
+            );
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(pw * 4),
+                        rows_per_image: Some(ph),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([enc.finish()]);
+            let sl = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            sl.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let data = sl.get_mapped_range().unwrap().to_vec();
+            readback.unmap();
+            data
+        };
+
+        let sample = |buf: &[u8], lx: u32, ly: u32| -> (u8, u8, u8) {
+            let px = ((lx as f32) * sf).round() as usize;
+            let py = ((ly as f32) * sf).round() as usize;
+            let off = (py * pw as usize + px) * 4;
+            (buf[off + 2], buf[off + 1], buf[off])
+        };
+
+        // 连续滚动 36 帧（产生 36 个不同 sy 的毛玻璃缓存键，突破 MAX_POOLED_TARGETS=32），
+        // 第 30 帧起引入新尺寸的 DropShadow 图层（模拟滚入 Section 4），断言毛玻璃绝不因帧内覆写已引用槽位而变黑花屏！
+        for step in 0..36i16 {
+            let y_off = 4 + (step % 36);
+            let with_extra = step >= 28;
+            let frame = build_and_render(
+                &mut renderer,
+                y_off,
+                10,
+                with_extra,
+                Some(&[Region::new(0, 0, w as i16, h as i16)]),
+            );
+            let mid = sample(&frame, 260, (y_off + 18 + 46) as u32);
+            let right = sample(&frame, 350, (y_off + 18 + 46) as u32);
+            assert!(
+                mid.0 as u16 + mid.1 as u16 + mid.2 as u16 > 180
+                    && right.0 as u16 + right.1 as u16 + right.2 as u16 > 180,
+                "step={step}: frosted glass corrupted to black/stale texture! mid={mid:?} right={right:?}"
+            );
+        }
+    }
 }

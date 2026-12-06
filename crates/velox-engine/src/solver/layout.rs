@@ -7,16 +7,16 @@ use crate::style::{AlignItems, FlexDir, Justify, Length};
 
 use super::types::{
     child_is_overlay, child_margin, child_pos, clamp_h, clamp_w, count_children, div_padding,
-    LayoutNode, NODE_FLAG_HAS_FOCUSABLE, NODE_FLAG_HAS_OVERLAY, NODE_FLAG_HAS_SPECIAL_PASS4,
-    NODE_FLAG_PROPAGATED_MASK, SUBVIEW_FLAG_CACHED_PASS1, SUBVIEW_FLAG_OWNER, SUBVIEW_FLAG_ROOT,
-    SUBVIEW_FLAG_SKIP_PASS3,
+    LayoutNode, NODE_FLAG_DEFERRED_SUBTREE, NODE_FLAG_HAS_FOCUSABLE, NODE_FLAG_HAS_OVERLAY,
+    NODE_FLAG_HAS_SPECIAL_PASS4, NODE_FLAG_PROPAGATED_MASK, SUBVIEW_FLAG_CACHED_PASS1,
+    SUBVIEW_FLAG_OWNER, SUBVIEW_FLAG_ROOT, SUBVIEW_FLAG_SKIP_PASS3,
 };
 
 pub(super) fn build_layout_tree<'a, 'b>(
     arena: &'b ScratchArena,
     elem: &'a Element<'a>,
 ) -> LayoutNode<'a, 'b> {
-    build_layout_tree_with_pool(arena, elem, None, true, true)
+    build_layout_tree_with_pool(arena, elem, None, true, true, false)
 }
 
 pub(super) fn build_layout_tree_with_pool<'a, 'b>(
@@ -25,10 +25,66 @@ pub(super) fn build_layout_tree_with_pool<'a, 'b>(
     pool: Option<&crate::pod::PodPool>,
     parent_non_auto_w: bool,
     parent_non_auto_h: bool,
+    in_v_scroll: bool,
 ) -> LayoutNode<'a, 'b> {
-    build_layout_tree_inner(arena, elem, pool, parent_non_auto_w, parent_non_auto_h, false, false)
+    let mut has_subview = false;
+    build_layout_tree_inner(
+        arena,
+        elem,
+        pool,
+        parent_non_auto_w,
+        parent_non_auto_h,
+        false,
+        false,
+        in_v_scroll,
+        &mut has_subview,
+    )
 }
 
+#[inline]
+fn can_defer_v_scroll_row(
+    child: &LayoutNode<'_, '_>,
+    parent_div: &crate::element::DivNode<'_>,
+    child_has_subview: bool,
+) -> bool {
+    if child_has_subview || child.children.is_empty() {
+        return false;
+    }
+    if (child.subview_flags
+        & (SUBVIEW_FLAG_ROOT
+            | SUBVIEW_FLAG_OWNER
+            | NODE_FLAG_HAS_OVERLAY
+            | NODE_FLAG_HAS_SPECIAL_PASS4
+            | NODE_FLAG_HAS_FOCUSABLE))
+        != 0
+    {
+        return false;
+    }
+    let Element::Div(cd) = child.element else {
+        return false;
+    };
+    if cd.pos().is_some()
+        || cd.scrollable_max().is_some()
+        || cd.items_baseline()
+        || cd.style.flex_grow() != 0
+        || cd.z_index != 0
+        || !matches!(cd.style.height, Length::Px(_))
+    {
+        return false;
+    }
+    let align = cd.align_self().unwrap_or_else(|| parent_div.style.items_align());
+    match cd.style.width {
+        Length::Full | Length::Px(_) | Length::Pct(_) => true,
+        Length::Auto => {
+            matches!(align, AlignItems::Stretch)
+                || (cd.align_self().is_none()
+                    && (matches!(cd.style.justify(), Justify::Between)
+                        || cd.style.flex_dir() == FlexDir::Row))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_layout_tree_inner<'a, 'b>(
     arena: &'b ScratchArena,
     elem: &'a Element<'a>,
@@ -37,9 +93,12 @@ fn build_layout_tree_inner<'a, 'b>(
     parent_non_auto_h: bool,
     self_grows_w: bool,
     self_grows_h: bool,
+    in_v_scroll: bool,
+    out_has_subview: &mut bool,
 ) -> LayoutNode<'a, 'b> {
     match elem {
         Element::SubView { id, resolved, .. } => {
+            *out_has_subview = true;
             if let Some(inner) = resolved.get() {
                 if matches!(inner, Element::SubView { .. }) {
                     return build_layout_tree_inner(
@@ -50,12 +109,18 @@ fn build_layout_tree_inner<'a, 'b>(
                         parent_non_auto_h,
                         self_grows_w,
                         self_grows_h,
+                        in_v_scroll,
+                        out_has_subview,
                     );
                 }
                 let mut claimed = false;
                 if let Some(p) = pool {
-                    claimed =
-                        p.try_claim_subview_layout(*id, parent_non_auto_w, parent_non_auto_h);
+                    claimed = p.try_claim_subview_layout(
+                        *id,
+                        parent_non_auto_w,
+                        parent_non_auto_h,
+                        in_v_scroll,
+                    );
                     if claimed {
                         if let Some((cached_ptr, min_w, pref_w)) =
                             p.get_clean_subview_layout(*id, arena)
@@ -93,6 +158,7 @@ fn build_layout_tree_inner<'a, 'b>(
                         }
                     }
                 }
+                let mut inner_has_subview = false;
                 let mut node = build_layout_tree_inner(
                     arena,
                     inner,
@@ -101,6 +167,8 @@ fn build_layout_tree_inner<'a, 'b>(
                     parent_non_auto_h,
                     self_grows_w,
                     self_grows_h,
+                    in_v_scroll,
+                    &mut inner_has_subview,
                 );
                 node.subview_pod = id.0;
                 node.subview_flags |= SUBVIEW_FLAG_OWNER;
@@ -145,7 +213,15 @@ fn build_layout_tree_inner<'a, 'b>(
                 && div.grid_cols == 0
                 && !div.style.flex_wrap();
             let is_col = div.style.flex_dir() == FlexDir::Col && div.grid_cols == 0;
+            let is_v_scroll_here = div.scrollable_max().is_some() && !scroll_horizontal;
+            // 只要处于纵向滚动视口内且宽度链确定，允许穿透非折行/非横滚包装层（如 `card().w_full()`）向下传递。
+            let child_in_v_scroll = (is_v_scroll_here || in_v_scroll)
+                && child_non_auto_w
+                && !blocks_w_by_scroll
+                && !div.style.flex_wrap()
+                && !div.items_baseline();
             let count = count_children(div.first_child);
+            let allow_defer_rows = child_in_v_scroll && is_col && count >= 16;
             let mut cur = div.first_child;
             let children = arena.alloc_temp_iter_exact(
                 count,
@@ -160,7 +236,8 @@ fn build_layout_tree_inner<'a, 'b>(
                     let child_grows_h = is_col
                         && child_non_auto_h
                         && matches!(node.element, Element::Div(ref cd) if cd.style.flex_grow() > 0);
-                    build_layout_tree_inner(
+                    let mut c_has_subview = false;
+                    let mut built = build_layout_tree_inner(
                         arena,
                         &node.element,
                         pool,
@@ -168,7 +245,16 @@ fn build_layout_tree_inner<'a, 'b>(
                         child_non_auto_h,
                         child_grows_w,
                         child_grows_h,
-                    )
+                        child_in_v_scroll,
+                        &mut c_has_subview,
+                    );
+                    if c_has_subview {
+                        *out_has_subview = true;
+                    }
+                    if allow_defer_rows && can_defer_v_scroll_row(&built, div, c_has_subview) {
+                        built.subview_flags |= NODE_FLAG_DEFERRED_SUBTREE;
+                    }
+                    built
                 }),
             );
             let mut propagated: u8 = 0;
@@ -274,6 +360,21 @@ fn pass1_horizontal_measure_inner(
             node.min_size = min_w;
             node.pref_size = pref_w;
             p.record_relayout_boundary_hit();
+            return;
+        }
+    }
+
+    // 滚动容器内定高定/满宽子行懒布局：跳过离屏子树 Pass 1 文本测宽，待 Pass 4 落入可视区时再就地物化。
+    if (node.subview_flags & (SUBVIEW_FLAG_ROOT | NODE_FLAG_DEFERRED_SUBTREE))
+        == NODE_FLAG_DEFERRED_SUBTREE
+    {
+        if let Element::Div(div) = node.element {
+            let w = match div.style.width {
+                Length::Px(px) => clamp_w(node.element, px),
+                _ => clamp_w(node.element, 0),
+            };
+            node.min_size = w;
+            node.pref_size = w;
             return;
         }
     }
@@ -476,6 +577,13 @@ pub(super) fn pass2_horizontal_assign_with_pool(
     let Element::Div(div) = node.element else {
         return;
     };
+
+    // 懒布局子行本身已由父容器分配好最终 `(x, w)`，跳过离屏子树 Pass 2 递归。
+    if (node.subview_flags & (SUBVIEW_FLAG_ROOT | NODE_FLAG_DEFERRED_SUBTREE))
+        == NODE_FLAG_DEFERRED_SUBTREE
+    {
+        return;
+    }
 
     let pad = div_padding(div);
     let pad_l = pad.left;
@@ -909,17 +1017,36 @@ fn pass3_vertical_measure_inner(
     commit_cache: bool,
     inherited_text_size: Option<u8>,
 ) {
-    if (node.subview_flags & SUBVIEW_FLAG_SKIP_PASS3) != 0 {
+    if (node.subview_flags & (SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_SKIP_PASS3))
+        == (SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_SKIP_PASS3)
+    {
         if let Some(p) = pool {
             let id = crate::pod::PodId(node.subview_pod);
             let (min_h, pref_h) = p.get_subview_pass3(id);
             node.min_size = min_h;
             node.pref_size = pref_h;
-            node.subview_flags = SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_CACHED_PASS1;
+            node.subview_flags = (node.subview_flags
+                & (NODE_FLAG_PROPAGATED_MASK | SUBVIEW_FLAG_OWNER))
+                | SUBVIEW_FLAG_ROOT
+                | SUBVIEW_FLAG_CACHED_PASS1;
             if commit_cache {
                 p.update_subview_node_ptr(id, node as *mut LayoutNode<'_, '_> as *mut u8);
             }
             return;
+        }
+    }
+
+    // 懒布局定高子行：直接返回固定高度 `Length::Px(px)`，跳过离屏子树 Pass 3 折行测量。
+    if (node.subview_flags & (SUBVIEW_FLAG_ROOT | NODE_FLAG_DEFERRED_SUBTREE))
+        == NODE_FLAG_DEFERRED_SUBTREE
+    {
+        if let Element::Div(div) = node.element {
+            if let Length::Px(px) = div.style.height {
+                let h = clamp_h(node.element, px);
+                node.min_size = h;
+                node.pref_size = h;
+                return;
+            }
         }
     }
 
@@ -1133,5 +1260,28 @@ fn pass3_vertical_measure_inner(
             }
         }
     }
+}
+
+/// 在 Pass 4 可视区裁剪命中某个懒布局定高子行时，就地补齐其子树的 Pass 1–3 测量与水平分配（零 Arena 分配）。
+pub(super) fn materialize_deferred_subtree(
+    node: &mut LayoutNode<'_, '_>,
+    inherited_text_size: Option<u8>,
+) {
+    let (sx, sy, sw, sh) = (node.x, node.y, node.w, node.h);
+    let next_ts = match node.element {
+        Element::Div(d) => d.text_size().or(inherited_text_size),
+        _ => inherited_text_size,
+    };
+    for child in node.children.iter_mut() {
+        pass1_horizontal_measure_inner(child, None, next_ts);
+    }
+    pass2_horizontal_assign_with_pool(node, None);
+    for child in node.children.iter_mut() {
+        pass3_vertical_measure_inner(child, None, false, next_ts);
+    }
+    node.x = sx;
+    node.y = sy;
+    node.w = sw;
+    node.h = sh;
 }
 

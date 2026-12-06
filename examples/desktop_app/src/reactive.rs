@@ -25,6 +25,9 @@ pub struct GallerySignals {
     pub damage_overlay_hint: Signal<bool>,
     /// 派生高负载标记（`cpu_load_pct >= 80`），具备 Memoization 与 Early Cutoff 剪枝。
     pub high_load_alert: Computed<bool>,
+    /// 平台宿主周期性推送的实时帧率刷新纪元信号（4 字节零堆标量，仅 `frame-metrics` 开启，驱动顶栏 FPS 徽章与 HUD 走 L2 局部重排）。
+    #[cfg(feature = "frame-metrics")]
+    pub frame_perf_epoch: Signal<u32>,
 }
 
 impl GallerySignals {
@@ -42,6 +45,8 @@ impl GallerySignals {
             vsync_enabled: signal(true),
             damage_overlay_hint: signal(true),
             high_load_alert,
+            #[cfg(feature = "frame-metrics")]
+            frame_perf_epoch: signal(0u32),
         }
     }
 }
@@ -84,13 +89,44 @@ impl View for StatusBarView {
                 .as_str(),
         )
         .color(theme.primary);
-        let right_item = StatusBarItem::new(
-            cx.t_args(
-                "status.right",
-                &[("events", events.into()), ("theme", theme_name.into())],
-            )
-            .as_str(),
+        let right_base = cx.t_args(
+            "status.right",
+            &[("events", events.into()), ("theme", theme_name.into())],
         );
+        #[cfg(feature = "frame-metrics")]
+        let right_label = {
+            let _ = self.signals.frame_perf_epoch.get();
+            let perf = cx.frame_perf();
+            if perf.presented_frames > 0 {
+                let backend_tag = if perf.is_gpu_backend { "GPU" } else { "SW" };
+                if perf.fps_x10 > 0 {
+                    fmt!(
+                        cx,
+                        "{}  ·  {}.{}/{} FPS ({} {}.{}ms)",
+                        right_base.as_str(),
+                        perf.fps_x10 / 10,
+                        perf.fps_x10 % 10,
+                        perf.refresh_hz,
+                        backend_tag,
+                        perf.step_us / 1000,
+                        (perf.step_us % 1000) / 100,
+                    )
+                } else {
+                    fmt!(
+                        cx,
+                        "{}  ·  --/{}Hz ({})",
+                        right_base.as_str(),
+                        perf.refresh_hz,
+                        backend_tag,
+                    )
+                }
+            } else {
+                right_base
+            }
+        };
+        #[cfg(not(feature = "frame-metrics"))]
+        let right_label = right_base;
+        let right_item = StatusBarItem::new(right_label.as_str());
 
         div()
             .id(600)
@@ -111,6 +147,126 @@ impl View for StatusBarView {
                     .child(cx, text(left_item.label).size(11).color(theme.muted_foreground))
                     .child(cx, text(center_item.label).size(11).color(theme.foreground))
                     .child(cx, text(right_item.label).size(11).color(theme.muted_foreground)),
+            )
+            .into_element(cx)
+    }
+}
+
+/// 顶栏实时 FPS 徽章独立子视图（固定边界 `104×22`）：
+/// 仅订阅 `theme_mode` 与 `frame_perf`，活跃动画期间以 ~5Hz 走 L2 原地局部重排，
+/// 0 次触碰 `GalleryApp::render()`，动画结束立即归零 0% CPU 休眠。
+#[cfg(feature = "frame-metrics")]
+pub struct FpsBadgeView {
+    pub signals: GallerySignals,
+}
+
+#[cfg(feature = "frame-metrics")]
+impl FpsBadgeView {
+    #[inline]
+    pub const fn new(signals: GallerySignals) -> Self {
+        Self { signals }
+    }
+}
+
+#[cfg(feature = "frame-metrics")]
+impl View for FpsBadgeView {
+    fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+        let theme = self.signals.theme_mode.get().to_theme();
+        let _ = self.signals.frame_perf_epoch.get();
+        let perf = cx.frame_perf();
+        let backend_tag = if perf.is_gpu_backend { "GPU" } else { "SW" };
+        let fps_label = if perf.fps_x10 > 0 {
+            fmt!(
+                cx,
+                "{}.{} FPS · {}",
+                perf.fps_x10 / 10,
+                perf.fps_x10 % 10,
+                backend_tag
+            )
+        } else if perf.presented_frames > 0 {
+            fmt!(cx, "--/{}Hz · {}", perf.refresh_hz, backend_tag)
+        } else {
+            fmt!(cx, "--/{}Hz", perf.refresh_hz)
+        };
+        let fps_color = if perf.fps_x10 > 0 {
+            theme.primary
+        } else {
+            theme.muted_foreground
+        };
+        div()
+            .id(116)
+            .w(104)
+            .h(22)
+            .px(7)
+            .rounded(5)
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .bg(theme
+                .primary
+                .scale_alpha(if perf.fps_x10 > 0 { 22 } else { 10 }))
+            .child(cx, text(fps_label).size(11).color(fps_color).nowrap())
+            .into_element(cx)
+    }
+}
+
+/// DevTools HUD 实时性能指标行独立子视图（固定边界 `640×15`）：
+/// 仅订阅 `frame_perf`，确保在 `AI NodeGraph`（L2）或 `Motion`（Pass4）等跳过根视图渲染的场景下，
+/// 依然能够每 200ms 实时刷新真实 `FPS`、`Partial/Full`、`Path`、`step`、`gpu`、`acq` 与 `P95`。
+#[cfg(feature = "frame-metrics")]
+pub struct HudMetricsLineView {
+    pub signals: GallerySignals,
+}
+
+#[cfg(feature = "frame-metrics")]
+impl HudMetricsLineView {
+    #[inline]
+    pub const fn new(signals: GallerySignals) -> Self {
+        Self { signals }
+    }
+}
+
+#[cfg(feature = "frame-metrics")]
+impl View for HudMetricsLineView {
+    fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+        let _ = self.signals.frame_perf_epoch.get();
+        let perf = cx.frame_perf();
+        let backend_tag = if perf.is_gpu_backend { "GPU" } else { "SW" };
+        let repaint_tag = if perf.partial_repaint { "Partial" } else { "Full" };
+        let fps_str = if perf.fps_x10 > 0 {
+            fmt!(cx, "{}.{}", perf.fps_x10 / 10, perf.fps_x10 % 10)
+        } else {
+            fmt!(cx, "--")
+        };
+        let draw_us = perf.gpu_us.saturating_sub(perf.acquire_us);
+        div()
+            .id(861)
+            .w(640)
+            .h(15)
+            .flex_row()
+            .items_center()
+            .child(
+                cx,
+                text(fmt!(
+                    cx,
+                    "FPS: {}/{}Hz  |  {} ({})  |  Path: {}  |  step: {}.{:02}ms  |  gpu: {}.{:02}ms  |  acq: {}.{:02}ms  |  P95: {}.{}ms",
+                    fps_str,
+                    perf.refresh_hz,
+                    backend_tag,
+                    repaint_tag,
+                    perf.frame_path_name(),
+                    perf.step_us / 1000,
+                    (perf.step_us % 1000) / 10,
+                    draw_us / 1000,
+                    (draw_us % 1000) / 10,
+                    perf.acquire_us / 1000,
+                    (perf.acquire_us % 1000) / 10,
+                    perf.p95_gap_us / 1000,
+                    (perf.p95_gap_us % 1000) / 100,
+                ))
+                .size(11)
+                .color(Color::rgb(134, 239, 172))
+                .nowrap(),
             )
             .into_element(cx)
     }

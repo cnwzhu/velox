@@ -14,7 +14,7 @@ name = "desktop_app"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["frame-metrics"]
 custom-shader = ["velox-kit/custom-shader"]
 frame-metrics = ["velox-kit/frame-metrics"]
 

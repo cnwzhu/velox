@@ -102,8 +102,11 @@ pub(super) struct WinitWindowSlot {
     pub(super) resumed_from_hidden: bool,
     /// 同轮事件批中合并后的待应用尺寸/缩放，推迟到 `RedrawRequested` 绘制前一次性应用。
     pub(super) pending_resize: Option<(u32, u32, Option<f64>)>,
-    /// 仅在 `VELOX_FRAME_TRACE=1` 时记录的连续活跃帧呈现间隔统计。
+    /// 仅在 `VELOX_FRAME_TRACE=1` 或 `frame-metrics` 时记录的连续活跃帧呈现间隔统计。
     pub(super) frame_trace: FrameTraceStats,
+    /// `frame-metrics` 活跃动画期间向应用层观察者节流推送快照的上次时间戳（避免每帧重复唤醒 HUD）。
+    #[cfg(feature = "frame-metrics")]
+    pub(super) last_perf_notify_at: Option<Instant>,
     pub(super) last_ime_area: Option<Region>,
     pub(super) last_cursor: CursorShape,
     /// 同次 OS 拖放事件批次中缓冲的多文件路径（在 `RedrawRequested` / `about_to_wait` 合并为单次 `FileDropEvent` 派发）。
@@ -353,6 +356,9 @@ impl WinitWindowSlot {
                 self.pending_gpu_full_repaint = true;
             }
             if self.pending_gpu_damage.is_empty() && !self.pending_gpu_full_repaint {
+                // 空脏区跳过呈现（如光标闪烁等待期或低速整数平台期）：重置连续呈现间隔链，
+                // 避免下一次真实变化时将整段静默等待时间误记为单帧严重掉帧。
+                self.frame_trace.reset_chain();
                 self.sync_ime_cursor_area();
                 self.sync_cursor_shape();
                 return false;
@@ -530,6 +536,7 @@ impl WinitWindowSlot {
                     && src_h == dst_h)
                     || self.driver.front_pixels().is_empty()
                 {
+                    self.frame_trace.reset_chain();
                     return false;
                 }
                 let src_u32: &[u32] = unsafe {
