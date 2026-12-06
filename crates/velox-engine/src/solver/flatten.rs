@@ -6,9 +6,12 @@ use crate::motion::{DrawOp, DrawPayload, MotionCache, MotionState};
 use crate::paint::{compute_flip_transform, BlendMode, CornerRadii, LayerSpec, Paint, StyledQuad};
 use crate::style::{AlignItems, Color, FlexDir, Justify, Length};
 
+use super::types::{SubViewPass4Cache, SubViewPass4Entry};
 use super::types::{
     child_is_overlay, child_margin, child_pos, clamp_h, div_padding, HitRegion, InteractionState,
-    LayoutNode, Region, SUBVIEW_FLAG_OWNER, SUBVIEW_FLAG_ROOT,
+    LayoutNode, Region, NODE_FLAG_HAS_FOCUSABLE, NODE_FLAG_HAS_OVERLAY,
+    NODE_FLAG_HAS_SPECIAL_PASS4, NODE_FLAG_V_LAYOUT_MONOTONIC, SUBVIEW_FLAG_OWNER,
+    SUBVIEW_FLAG_ROOT,
 };
 
 /// Pass 4 遍历期间不变/共享的可变上下文（打包为单指针传入递归，大幅压缩每层栈帧）。
@@ -23,6 +26,7 @@ pub(super) struct Pass4Ctx<'a, 'm, const MAX_OPS: usize, const MAX_HITS: usize> 
     pub motion: &'m mut MotionCache,
     pub out_ops: &'m mut SmallVec<DrawOp<'a>, MAX_OPS>,
     pub out_hits: &'m mut SmallVec<HitRegion<'a>, MAX_HITS>,
+    pub subview_cache: Option<&'m mut SubViewPass4Cache>,
 }
 
 /// Pass 4 逐层下传的紧凑继承状态（仅约 32 Bytes）。
@@ -493,7 +497,174 @@ fn try_push_div_external_texture<'a, const MAX_OPS: usize, const MAX_HITS: usize
 }
 
 /// Pass 4（自顶向下）：求解所有节点的最终 `y` 与 `h`，并在同一次遍历中将层级树拍平为一维连续的 `DrawOp` 数组。
+///
+/// 在 `std` 下对未脏 `SubView` 执行安全的 O(1) 区间缓存复用：当几何、裁剪、滚动签名、指针与键盘焦点状态均未影响该子树时，
+/// 直接批量复制上一帧纯净的 `DrawOp` / `HitRegion` 切片并跳过整个子树遍历。
 pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const MAX_HITS: usize>(
+    ctx: &mut Pass4Ctx<'a, '_, MAX_OPS, MAX_HITS>,
+    node: &mut LayoutNode<'a, '_>,
+    inh: Pass4Inherit,
+    inherited_transition: Option<&(u32, TransitionSpec)>,
+) {
+    {
+        let is_subview_root = (node.subview_flags & SUBVIEW_FLAG_ROOT) != 0;
+        if is_subview_root && !ctx.overlay_pass && !inh.in_overlay && ctx.subview_cache.is_some() {
+            let pod_id = node.subview_pod;
+            let parent_pod = inh.owner_pod;
+            let node_bounds = Region::new(node.x, node.y, node.w, node.h);
+            let vis_box = translate_region(node_bounds, inh.offset).intersect(inh.parent_clip);
+            let pointer_inside_now = ctx
+                .interaction
+                .pointer_pos
+                .is_some_and(|(px, py)| vis_box.contains(px, py));
+            let cacheable_flags = (node.subview_flags
+                & (NODE_FLAG_HAS_OVERLAY | NODE_FLAG_HAS_SPECIAL_PASS4))
+                == 0
+                && inherited_transition.is_none();
+
+            // 1. 尝试命中 Clean SubView 区间缓存
+            if cacheable_flags {
+                let mut hit_entry: Option<SubViewPass4Entry> = None;
+                if let Some(cache) = ctx.subview_cache.as_deref() {
+                    if cache.reuse_enabled && !cache.is_blocked(pod_id) {
+                        if let Some(&entry) = cache.prev_entries.get(pod_id as usize) {
+                            let pointer_ok = (!pointer_inside_now && !entry.pointer_inside_prev)
+                                || (ctx.interaction.pointer_pos == entry.prev_pointer
+                                    && ctx.interaction.is_pressed == entry.prev_pressed);
+                            let focus_ok = entry.focus_delta == 0
+                                || (ctx.focus_counter == entry.focus_start
+                                    && ctx.interaction.focused_index == entry.prev_focused_index
+                                    && ctx.interaction.focus_visible == entry.prev_focus_visible
+                                    && ctx.interaction.focus_ring_color
+                                        == entry.prev_focus_ring_color);
+                            if entry.valid
+                                && entry.bounds == node_bounds
+                                && entry.parent_clip == inh.parent_clip
+                                && entry.parent_clip_radius == inh.parent_clip_radius
+                                && entry.opacity == inh.opacity
+                                && entry.offset == inh.offset
+                                && entry.subpx_q4 == inh.subpx_q4
+                                && entry.path_hash == inh.path_hash
+                                && entry.text_size == inh.text_size
+                                && entry.text_color == inh.text_color
+                                && entry.scroll_hash == cache.scroll_hash
+                                && pointer_ok
+                                && focus_ok
+                            {
+                                hit_entry = Some(entry);
+                            }
+                        }
+                    }
+                }
+                if let Some(entry) = hit_entry {
+                    let new_op_start = ctx.out_ops.len() as u32;
+                    let new_hit_start = ctx.out_hits.len() as u32;
+                    let cache = ctx.subview_cache.as_deref_mut().unwrap();
+                    let os = entry.op_start as usize;
+                    let oe = entry.op_end as usize;
+                    let hs = entry.hit_start as usize;
+                    let he = entry.hit_end as usize;
+                    if oe <= cache.prev_raw_ops.len() && he <= cache.prev_hits.len() {
+                        // SAFETY: 本帧处于 `reuse_enabled == true`（ScratchArena 未 rewind）且该 SubView
+                        // 未脏，录制时已校验其 `arena.save_mark()` 未增长，故切片内所有引用均在 `'a` 内有效。
+                        let src_ops: &[DrawOp<'a>] = unsafe {
+                            core::slice::from_raw_parts(
+                                cache.prev_raw_ops.as_ptr().add(os) as *const DrawOp<'a>,
+                                oe - os,
+                            )
+                        };
+                        for &op in src_ops {
+                            if !ctx.out_ops.push(op) {
+                                ctx.dropped_ops = ctx.dropped_ops.saturating_add(1);
+                            }
+                        }
+                        let src_hits: &[HitRegion<'a>] = unsafe {
+                            core::slice::from_raw_parts(
+                                cache.prev_hits.as_ptr().add(hs) as *const HitRegion<'a>,
+                                he - hs,
+                            )
+                        };
+                        for &hr in src_hits {
+                            let _ = ctx.out_hits.push(hr);
+                        }
+                        ctx.focus_counter = ctx.focus_counter.saturating_add(entry.focus_delta);
+                        let mut updated = entry;
+                        updated.parent_pod = parent_pod;
+                        updated.op_start = new_op_start;
+                        updated.op_end = ctx.out_ops.len() as u32;
+                        updated.hit_start = new_hit_start;
+                        updated.hit_end = ctx.out_hits.len() as u32;
+                        updated.prev_pointer = ctx.interaction.pointer_pos;
+                        updated.prev_pressed = ctx.interaction.is_pressed;
+                        updated.pointer_inside_prev = pointer_inside_now;
+                        cache.hit_count = cache.hit_count.saturating_add(1);
+                        cache.record_next(pod_id, updated);
+                        return;
+                    }
+                }
+            }
+
+            // 2. 未命中：正常执行 Pass 4，并在离开时记录干净区间（严格校验 Arena 零新分配）
+            if let Some(cache) = ctx.subview_cache.as_deref_mut() {
+                cache.record_parent(pod_id, parent_pod);
+            }
+            let op_start = ctx.out_ops.len() as u32;
+            let hit_start = ctx.out_hits.len() as u32;
+            let focus_start = ctx.focus_counter;
+            let dropped_before = ctx.dropped_ops;
+            let overlays_before = ctx.has_overlays;
+            let arena_mark_before = ctx.arena.save_mark();
+
+            pass4_vertical_assign_and_flatten_inner(ctx, node, inh, inherited_transition);
+
+            let can_record = cacheable_flags
+                && ctx.dropped_ops == dropped_before
+                && ctx.has_overlays == overlays_before
+                && (ctx.arena.is_bump_backed() || ctx.arena.save_mark() == arena_mark_before);
+            if can_record {
+                let op_end = ctx.out_ops.len() as u32;
+                let hit_end = ctx.out_hits.len() as u32;
+                let focus_delta = ctx.focus_counter.saturating_sub(focus_start);
+                if let Some(cache) = ctx.subview_cache.as_deref_mut() {
+                    let sh = cache.scroll_hash;
+                    cache.record_next(
+                        pod_id,
+                        SubViewPass4Entry {
+                            valid: true,
+                            parent_pod,
+                            op_start,
+                            op_end,
+                            hit_start,
+                            hit_end,
+                            bounds: node_bounds,
+                            parent_clip: inh.parent_clip,
+                            parent_clip_radius: inh.parent_clip_radius,
+                            opacity: inh.opacity,
+                            offset: inh.offset,
+                            subpx_q4: inh.subpx_q4,
+                            path_hash: inh.path_hash,
+                            text_size: inh.text_size,
+                            text_color: inh.text_color,
+                            prev_pointer: ctx.interaction.pointer_pos,
+                            prev_pressed: ctx.interaction.is_pressed,
+                            pointer_inside_prev: pointer_inside_now,
+                            focus_start,
+                            focus_delta,
+                            prev_focused_index: ctx.interaction.focused_index,
+                            prev_focus_visible: ctx.interaction.focus_visible,
+                            prev_focus_ring_color: ctx.interaction.focus_ring_color,
+                            scroll_hash: sh,
+                        },
+                    );
+                }
+            }
+            return;
+        }
+    }
+    pass4_vertical_assign_and_flatten_inner(ctx, node, inh, inherited_transition);
+}
+
+fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_HITS: usize>(
     ctx: &mut Pass4Ctx<'a, '_, MAX_OPS, MAX_HITS>,
     node: &mut LayoutNode<'a, '_>,
     inh: Pass4Inherit,
@@ -506,9 +677,61 @@ pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const 
     };
     match node.element {
         Element::Div(div) => {
+            // Overlay 第二遍扫描剪枝：子树不含任何 `.overlay()` 节点时整树零遍历跳过。
+            if ctx.overlay_pass
+                && !inh.in_overlay
+                && (node.subview_flags & NODE_FLAG_HAS_OVERLAY) == 0
+            {
+                return;
+            }
+            // 正常扫描视口裁剪（Viewport Culling）：
+            // 对完全滚出父裁剪视口、且不含 overlay / 过渡动画 / 吸顶 / IME / 越界定位的常规子树，
+            // 在执行子级纵向布局与 DrawOp/HitRegion 扁平化之前直接早退跳过。
+            if !ctx.overlay_pass
+                && !inh.in_overlay
+                && inherited_transition.is_none()
+                && (node.subview_flags & (NODE_FLAG_HAS_OVERLAY | NODE_FLAG_HAS_SPECIAL_PASS4)) == 0
+                && ((node.subview_flags & NODE_FLAG_HAS_FOCUSABLE) == 0
+                    || ctx.interaction.focused_index.is_none())
+                && (div.clip_children() || (node.w > 0 && node.h > 0))
+            {
+                let rough_bounds =
+                    translate_region(Region::new(node.x, node.y, node.w, node.h), inh.offset);
+                let vis_bounds = if let Some((blur, ox, oy, _)) = div.shadow() {
+                    let b = blur as i16;
+                    let sh = Region::new(
+                        rough_bounds.x.saturating_add(ox as i16).saturating_sub(b),
+                        rough_bounds.y.saturating_add(oy as i16).saturating_sub(b),
+                        rough_bounds.w.saturating_add(b.saturating_mul(2)),
+                        rough_bounds.h.saturating_add(b.saturating_mul(2)),
+                    );
+                    rough_bounds.union(sh)
+                } else {
+                    rough_bounds
+                };
+                if vis_bounds.intersect(inh.parent_clip).is_empty() {
+                    return;
+                }
+            }
             let effective_id = div.id().unwrap_or(inh.path_hash | 0x8000_0000);
             if !ctx.overlay_pass || inh.in_overlay {
-                layout_div_children_vertical(node, div);
+                let monotonic_valid = if (node.subview_flags & NODE_FLAG_V_LAYOUT_MONOTONIC) != 0 {
+                    if let Some(first) = node.children.first() {
+                        let expected_y = node
+                            .y
+                            .saturating_add(div_padding(div).top)
+                            .saturating_add(child_margin(first.element).top);
+                        first.y == expected_y
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !monotonic_valid {
+                    node.subview_flags &= !NODE_FLAG_V_LAYOUT_MONOTONIC;
+                    layout_div_children_vertical(node, div);
+                }
             }
             let resolved_scroll_max = resolve_div_scroll_max(node, div);
             if div.is_overlay() && !inh.in_overlay {
@@ -950,10 +1173,14 @@ pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const 
                 None
             };
 
-            let has_custom_z = node
-                .children
-                .iter()
-                .any(|c| matches!(c.element, Element::Div(d) if d.z_index != 0));
+            let is_monotonic_col = (node.subview_flags & NODE_FLAG_V_LAYOUT_MONOTONIC) != 0;
+            let has_custom_z = if is_monotonic_col {
+                false
+            } else {
+                node.children
+                    .iter()
+                    .any(|c| matches!(c.element, Element::Div(d) if d.z_index != 0))
+            };
 
             let child_stable_slot = |elem: &Element<'_>, unkeyed_ord: u32| -> u32 {
                 match elem {
@@ -988,7 +1215,56 @@ pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const 
                 in_overlay: now_in_overlay,
             };
 
-            if !has_custom_z {
+            let tail_focus_free = (node.subview_flags & (SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_OWNER))
+                == 0
+                && node.subview_pod > 0;
+            let focus_bsearch_ok = (node.subview_flags & NODE_FLAG_HAS_FOCUSABLE) == 0
+                || ctx.interaction.focused_index.is_none()
+                || tail_focus_free;
+            let can_bsearch_vis_children = is_monotonic_col
+                && !ctx.overlay_pass
+                && !inh.in_overlay
+                && base_transition.is_none()
+                && (node.subview_flags & (NODE_FLAG_HAS_OVERLAY | NODE_FLAG_HAS_SPECIAL_PASS4))
+                    == 0
+                && focus_bsearch_ok;
+
+            if can_bsearch_vis_children {
+                // O(log N) 二分定位垂直单调列表的可见子项区间（含 32px 卡片阴影安全外扩边距），
+                // 将 3,000 行容器的 Pass 4 遍历复杂度从 O(N) 压缩至 O(log N + visible_rows)。
+                const SHADOW_PAD: i16 = 32;
+                let vis_top = my_clip
+                    .y
+                    .saturating_sub(child_offset.1)
+                    .saturating_sub(SHADOW_PAD);
+                let vis_bot = my_clip
+                    .bottom()
+                    .saturating_sub(child_offset.1)
+                    .saturating_add(SHADOW_PAD);
+                let start_idx = node
+                    .children
+                    .partition_point(|c| c.y.saturating_add(c.h) <= vis_top);
+                if tail_focus_free
+                    && (start_idx > 0
+                        || node.children.first().is_some_and(|c| c.y >= vis_bot))
+                {
+                    ctx.focus_counter = ctx.focus_counter.saturating_add(node.subview_pod - 1);
+                }
+                for (offset_i, child) in node.children[start_idx..].iter_mut().enumerate() {
+                    if child.y >= vis_bot {
+                        break;
+                    }
+                    let child_idx = start_idx + offset_i;
+                    let slot_key =
+                        child_stable_slot(child.element, (child_idx as u32).wrapping_add(1));
+                    let child_hash = effective_id
+                        .wrapping_mul(0x0100_0193)
+                        .wrapping_add(slot_key);
+                    let mut c_inh = base_child_inh;
+                    c_inh.path_hash = child_hash;
+                    pass4_vertical_assign_and_flatten(ctx, child, c_inh, None);
+                }
+            } else if !has_custom_z {
                 let mut unkeyed_ord = 1u32;
                 for (child_idx, child) in node.children.iter_mut().enumerate() {
                     let is_keyed = matches!(
@@ -1371,6 +1647,20 @@ fn resolve_div_scroll_max(node: &LayoutNode<'_, '_>, div: &DivNode<'_>) -> Optio
         Some(content_w.saturating_sub(inner_w).max(0))
     } else {
         let inner_h = node.h.saturating_sub(pad.top).saturating_sub(pad.bottom).max(0);
+        if (node.subview_flags & NODE_FLAG_V_LAYOUT_MONOTONIC) != 0 {
+            if let Some(last) = node.children.last() {
+                let inner_y = node.y.saturating_add(pad.top);
+                let last_mb = child_margin(last.element).bottom;
+                let content_h = last
+                    .y
+                    .saturating_add(last.h)
+                    .saturating_add(last_mb)
+                    .saturating_sub(inner_y)
+                    .max(0);
+                return Some(content_h.saturating_sub(inner_h).max(0));
+            }
+            return Some(0);
+        }
         let mut flow_count = 0i16;
         let mut sum_h = 0i16;
         for c in node.children.iter() {
@@ -1392,6 +1682,20 @@ fn resolve_div_scroll_max(node: &LayoutNode<'_, '_>, div: &DivNode<'_>) -> Optio
         let content_h = sum_h.saturating_add(total_gap);
         Some(content_h.saturating_sub(inner_h).max(0))
     }
+}
+
+fn count_focusable_nodes(node: &LayoutNode<'_, '_>) -> u16 {
+    if (node.subview_flags & NODE_FLAG_HAS_FOCUSABLE) == 0 {
+        return 0;
+    }
+    let mut total: u16 = match node.element {
+        Element::Div(d) if d.focusable() => 1,
+        _ => 0,
+    };
+    for child in node.children.iter() {
+        total = total.saturating_add(count_focusable_nodes(child));
+    }
+    total
 }
 
 fn layout_div_children_vertical(node: &mut LayoutNode<'_, '_>, div: &DivNode<'_>) {
@@ -1600,18 +1904,71 @@ fn layout_div_children_vertical(node: &mut LayoutNode<'_, '_>, div: &DivNode<'_>
                 }
             };
 
-            for child in node.children.iter_mut() {
+            let mut monotonic_ok = matches!(div.style.justify(), Justify::Start)
+                && node.children.len() > 8
+                && total_grow == 0
+                && (div.scrollable_max().is_some() || used_h <= inner_h)
+                && gap >= 0;
+            let mut prev_bottom = i16::MIN;
+            let mut tail_has_focusable = false;
+
+            for (idx, child) in node.children.iter_mut().enumerate() {
+                if idx > 0 && (child.subview_flags & NODE_FLAG_HAS_FOCUSABLE) != 0 {
+                    tail_has_focusable = true;
+                }
                 if child_pos(child.element).is_some() {
+                    monotonic_ok = false;
                     continue;
                 }
                 let m = child_margin(child.element);
                 child.y = cur_y.saturating_add(m.top);
+                if monotonic_ok {
+                    let child_dep_parent_h = matches!(
+                        child.element,
+                        Element::Div(d) if matches!(d.style.height, Length::Pct(_) | Length::Full)
+                    );
+                    let child_has_z =
+                        matches!(child.element, Element::Div(d) if d.z_index != 0);
+                    let child_large_shadow = matches!(
+                        child.element,
+                        Element::Div(d) if d.shadow().is_some_and(|(blur, _, oy, _)| (blur as i16) + (oy as i16).abs() > 32)
+                    );
+                    if child_dep_parent_h
+                        || child_has_z
+                        || child_large_shadow
+                        || m.top < 0
+                        || m.bottom < 0
+                        || child.h < 0
+                        || child.y < prev_bottom
+                    {
+                        monotonic_ok = false;
+                    } else {
+                        prev_bottom = child.y.saturating_add(child.h);
+                    }
+                }
                 cur_y = cur_y
                     .saturating_add(m.top)
                     .saturating_add(child.h)
                     .saturating_add(m.bottom)
                     .saturating_add(gap)
                     .saturating_add(extra_gap);
+            }
+            if monotonic_ok {
+                node.subview_flags |= NODE_FLAG_V_LAYOUT_MONOTONIC;
+                if (node.subview_flags & (SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_OWNER)) == 0 {
+                    if !tail_has_focusable {
+                        let head_focus = node
+                            .children
+                            .first()
+                            .map(count_focusable_nodes)
+                            .unwrap_or(0);
+                        node.subview_pod = head_focus.saturating_add(1);
+                    } else {
+                        node.subview_pod = 0;
+                    }
+                }
+            } else if (node.subview_flags & (SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_OWNER)) == 0 {
+                node.subview_pod = 0;
             }
         }
         FlexDir::Row if div.style.flex_wrap() => {

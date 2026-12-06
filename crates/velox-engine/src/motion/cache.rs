@@ -467,6 +467,23 @@ impl Default for MotionCache {
 }
 
 impl MotionCache {
+    /// 计算当前所有活跃滚动条偏移与橡皮筋位移的轻量级 FNV-1a 签名（供 Clean SubView 缓存零遗漏校验）。
+    #[inline]
+    pub(crate) fn scroll_state_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut h, self.scroll_offsets.len() as u64);
+        for e in self.scroll_offsets.iter() {
+            mix(&mut h, e.id as u64);
+            mix(&mut h, (e.offset_y as u16) as u64);
+            mix(&mut h, (e.overscroll_q4 as u32) as u64);
+        }
+        h
+    }
+
     /// 创建空的跨帧状态缓存池。
     pub const fn new() -> Self {
         Self {

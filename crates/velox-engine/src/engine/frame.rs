@@ -36,7 +36,10 @@ impl VeloxEngine {
         self.damage.clear();
         self.last_arena_truncations = 0;
         self.frame_scope.file_drop_hover = self.file_drop_hover;
-        self.frame_scope.frame_perf = self.frame_perf;
+        #[cfg(feature = "frame-metrics")]
+        {
+            self.frame_scope.frame_perf = self.frame_perf;
+        }
         let now = self.frame_scope.now_ms.wrapping_add(dt_ms as u32);
         self.frame_scope.set_now_ms(now);
         self.motion.set_clock_ms(now);
@@ -121,7 +124,7 @@ impl VeloxEngine {
         // `PodPool` 已按槽位精确追踪 `cx.request_frame()`（`STATE_FLAG_NEEDS_NEXT_FRAME`），
         // 因此只要脏视图已入队（`pool.has_dirty()`），即便子视图包含连续动画（如闪烁光标 / Spinner），
         // 依然可以保留未脏的根视图与兄弟子视图缓存，仅原地局部重排该动画子视图！
-        const SUBVIEW_RETAIN_WATERMARK: usize = 512 * 1024;
+        const SUBVIEW_RETAIN_WATERMARK: usize = 32 * 1024 * 1024;
 
         let frame_requested = self.frame_scope.frame_requested.get();
         let can_retain_subviews = if !self.first_frame
@@ -164,6 +167,7 @@ impl VeloxEngine {
         };
 
         if !can_retain_subviews {
+            self.subview_pass4_cache.clear();
             self.frame_scope.arena_mut().rewind();
             self.pool.invalidate_all_cached_elements();
         } else {
@@ -175,13 +179,10 @@ impl VeloxEngine {
         // 清除上一帧的连续动画请求（本帧渲染期间视图可通过 `cx.request_frame()` 重新请求）
         self.frame_scope.frame_requested.set(false);
 
-        if let Some((root_ref, arena, hud_override)) =
-            self.pool
-                .render_pod_in_arena_with_hud(root_id, &mut self.frame_scope)
+        if let Some((root_ref, arena)) = self
+            .pool
+            .render_pod_in_arena(root_id, &mut self.frame_scope)
         {
-            if let Some(enabled) = hud_override {
-                self.perf_hud_enabled = enabled;
-            }
             let mut ops: SmallVec<DrawOp<'_>, MAX_DRAW_OPS> = SmallVec::new();
             let mut hits: SmallVec<HitRegion<'_>, MAX_HIT_REGIONS> = SmallVec::new();
             let in_place_ok = can_try_in_place
@@ -190,6 +191,14 @@ impl VeloxEngine {
                     &self.pool,
                     dirty_subview_ids.as_slice(),
                 );
+            {
+                let scroll_hash = self.motion.scroll_state_hash();
+                self.subview_pass4_cache.begin_frame(
+                    can_retain_subviews && in_place_ok,
+                    dirty_subview_ids.as_slice(),
+                    scroll_hash,
+                );
+            }
             let (layout_ptr, dropped) = if in_place_ok {
                 let d = unsafe {
                     let root_node = &mut *(prev_layout_ptr as *mut LayoutNode<'_, '_>);
@@ -201,10 +210,14 @@ impl VeloxEngine {
                         &mut self.motion,
                         &mut ops,
                         &mut hits,
+                        Some(&mut self.subview_pass4_cache),
                     )
                 };
                 self.partial_relayout_count = self.partial_relayout_count.wrapping_add(1);
-                self.last_frame_path = 2;
+                #[cfg(feature = "frame-metrics")]
+                {
+                    self.last_frame_path = 2;
+                }
                 (prev_layout_ptr, d)
             } else {
                 let (lp, d) = solve_and_flatten_retained_with_pool(
@@ -216,9 +229,13 @@ impl VeloxEngine {
                     &mut self.motion,
                     &mut ops,
                     &mut hits,
+                    Some(&mut self.subview_pass4_cache),
                 );
                 self.solve_count = self.solve_count.wrapping_add(1);
-                self.last_frame_path = 3;
+                #[cfg(feature = "frame-metrics")]
+                {
+                    self.last_frame_path = 3;
+                }
                 (lp, d)
             };
             self.dropped_draw_ops = self.dropped_draw_ops.saturating_add(dropped);
@@ -227,7 +244,6 @@ impl VeloxEngine {
 
             let needed_tail = ops
                 .len()
-                .saturating_add(if self.perf_hud_enabled { 4 } else { 0 })
                 .saturating_mul(core::mem::size_of::<DrawOp<'static>>())
                 .saturating_add(
                     hits.len()
@@ -236,7 +252,10 @@ impl VeloxEngine {
                 .saturating_add(32);
             if arena.can_alloc_slice::<u8>(needed_tail) {
                 self.cached_layout_ptr = layout_ptr;
+                self.subview_pass4_cache
+                    .finish_frame(ops.as_slice(), hits.as_slice());
             } else {
+                self.subview_pass4_cache.clear();
                 unsafe {
                     arena.reset_temp();
                 }
@@ -245,18 +264,6 @@ impl VeloxEngine {
                 self.tree_temp_mark = 0;
             }
             self.ops_cursor_mark = arena.save_mark() as u32;
-
-            if self.perf_hud_enabled {
-                let scene_op_count = ops.len();
-                crate::devtools::append_perf_hud_ops(
-                    arena,
-                    self.viewport,
-                    &self.frame_perf,
-                    self.last_frame_path,
-                    scene_op_count,
-                    &mut ops,
-                );
-            }
 
             // 原地流式对比并覆写 prev_snapshots（省去 curr_snapshots 第二份缓冲）
             self.damage.diff_and_update_in_place(
@@ -307,6 +314,11 @@ impl VeloxEngine {
             let arena = self.frame_scope.arena();
             let mut ops: SmallVec<DrawOp<'_>, MAX_DRAW_OPS> = SmallVec::new();
             let mut hits: SmallVec<HitRegion<'_>, MAX_HIT_REGIONS> = SmallVec::new();
+            {
+                let scroll_hash = self.motion.scroll_state_hash();
+                self.subview_pass4_cache
+                    .begin_frame(true, &[], scroll_hash);
+            }
             let dropped = unsafe {
                 reflatten_pass4_only(
                     arena,
@@ -316,23 +328,18 @@ impl VeloxEngine {
                     &mut self.motion,
                     &mut ops,
                     &mut hits,
+                    Some(&mut self.subview_pass4_cache),
                 )
             };
             self.dropped_draw_ops = self.dropped_draw_ops.saturating_add(dropped);
             self.fast_paint_count = self.fast_paint_count.wrapping_add(1);
-            self.last_frame_path = 1;
-
-            if self.perf_hud_enabled {
-                let scene_op_count = ops.len();
-                crate::devtools::append_perf_hud_ops(
-                    arena,
-                    self.viewport,
-                    &self.frame_perf,
-                    self.last_frame_path,
-                    scene_op_count,
-                    &mut ops,
-                );
+            #[cfg(feature = "frame-metrics")]
+            {
+                self.last_frame_path = 1;
             }
+
+            self.subview_pass4_cache
+                .finish_frame(ops.as_slice(), hits.as_slice());
 
             self.damage.diff_and_update_in_place(
                 &mut self.prev_snapshots,
@@ -382,7 +389,7 @@ impl VeloxEngine {
         root_id: PodId,
         interaction: crate::solver::InteractionState,
     ) {
-        const SUBVIEW_RETAIN_WATERMARK: usize = 512 * 1024;
+        const SUBVIEW_RETAIN_WATERMARK: usize = 32 * 1024 * 1024;
 
         let can_retain_subviews = if !self.first_frame
             && self.tree_temp_mark > 0
@@ -430,13 +437,10 @@ impl VeloxEngine {
             self.invalidate_frame_cache();
             self.cached_layout_ptr = core::ptr::null_mut();
         }
-        if let Some((root_ref, arena, hud_override)) =
-            self.pool
-                .render_pod_in_arena_with_hud(root_id, &mut self.frame_scope)
+        if let Some((root_ref, arena)) = self
+            .pool
+            .render_pod_in_arena(root_id, &mut self.frame_scope)
         {
-            if let Some(enabled) = hud_override {
-                self.perf_hud_enabled = enabled;
-            }
             let mut ops: SmallVec<DrawOp<'_>, MAX_DRAW_OPS> = SmallVec::new();
             let mut hits: SmallVec<HitRegion<'_>, MAX_HIT_REGIONS> = SmallVec::new();
             let in_place_ok = can_try_in_place
@@ -445,6 +449,14 @@ impl VeloxEngine {
                     &self.pool,
                     dirty_subview_ids.as_slice(),
                 );
+            {
+                let scroll_hash = self.motion.scroll_state_hash();
+                self.subview_pass4_cache.begin_frame(
+                    can_retain_subviews && in_place_ok,
+                    dirty_subview_ids.as_slice(),
+                    scroll_hash,
+                );
+            }
             let (layout_ptr, dropped) = if in_place_ok {
                 let d = unsafe {
                     let root_node = &mut *(prev_layout_ptr as *mut LayoutNode<'_, '_>);
@@ -456,10 +468,14 @@ impl VeloxEngine {
                         &mut self.motion,
                         &mut ops,
                         &mut hits,
+                        Some(&mut self.subview_pass4_cache),
                     )
                 };
                 self.partial_relayout_count = self.partial_relayout_count.wrapping_add(1);
-                self.last_frame_path = 2;
+                #[cfg(feature = "frame-metrics")]
+                {
+                    self.last_frame_path = 2;
+                }
                 (prev_layout_ptr, d)
             } else {
                 let (lp, d) = solve_and_flatten_retained_with_pool(
@@ -471,9 +487,13 @@ impl VeloxEngine {
                     &mut self.motion,
                     &mut ops,
                     &mut hits,
+                    Some(&mut self.subview_pass4_cache),
                 );
                 self.solve_count = self.solve_count.wrapping_add(1);
-                self.last_frame_path = 3;
+                #[cfg(feature = "frame-metrics")]
+                {
+                    self.last_frame_path = 3;
+                }
                 (lp, d)
             };
             self.dropped_draw_ops = self.dropped_draw_ops.saturating_add(dropped);
@@ -481,7 +501,6 @@ impl VeloxEngine {
             self.tree_temp_mark = arena.save_temp_mark() as u32;
             let needed_tail = ops
                 .len()
-                .saturating_add(if self.perf_hud_enabled { 4 } else { 0 })
                 .saturating_mul(core::mem::size_of::<DrawOp<'static>>())
                 .saturating_add(
                     hits.len()
@@ -490,7 +509,10 @@ impl VeloxEngine {
                 .saturating_add(32);
             if arena.can_alloc_slice::<u8>(needed_tail) {
                 self.cached_layout_ptr = layout_ptr;
+                self.subview_pass4_cache
+                    .finish_frame(ops.as_slice(), hits.as_slice());
             } else {
+                self.subview_pass4_cache.clear();
                 unsafe {
                     arena.reset_temp();
                 }
@@ -499,17 +521,6 @@ impl VeloxEngine {
                 self.tree_temp_mark = 0;
             }
             self.ops_cursor_mark = arena.save_mark() as u32;
-            if self.perf_hud_enabled {
-                let scene_op_count = ops.len();
-                crate::devtools::append_perf_hud_ops(
-                    arena,
-                    self.viewport,
-                    &self.frame_perf,
-                    self.last_frame_path,
-                    scene_op_count,
-                    &mut ops,
-                );
-            }
             Self::cache_ops_and_hits_into(
                 arena,
                 ops.as_mut_slice(),

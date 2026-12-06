@@ -204,6 +204,9 @@ impl WinitAppHandler {
             #[cfg(feature = "gpu")]
             gpu_memory_trimmed: false,
             surface: None,
+            prev_sw_damage: Vec::new(),
+            prev_sw_full_present: true,
+            scroll_px_accum_y: 0.0,
             window: win.clone(),
             window_shown: false,
             window_focused: true,

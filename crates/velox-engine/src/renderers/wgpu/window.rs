@@ -1014,6 +1014,28 @@ impl WgpuWindowRenderer {
             == SurfacePresentOutcome::Presented
     }
 
+    /// 专供宿主窗口在提交 `VeloxEngine::cached_draw_ops()`（已由引擎完成前向遮挡预裁剪）时调用，
+    /// 避免 GPU 侧对整屏 `ops` 重复构建 `SpatialOcclusionGrid`。
+    pub(crate) fn render_cached_ops_dirty_status(
+        &mut self,
+        ops: &[DrawOp<'_>],
+        viewport: Region,
+        scale_factor: f32,
+        clear: Color,
+        dirty_regions: &[Region],
+    ) -> SurfacePresentOutcome {
+        self.renderer.set_ops_pre_occluded(true);
+        let outcome = self.render_scaled_with_clear_dirty_status(
+            ops,
+            viewport,
+            scale_factor,
+            clear,
+            dirty_regions,
+        );
+        self.renderer.set_ops_pre_occluded(false);
+        outcome
+    }
+
     /// 面向窗口 Swapchain 的带精确状态回传提交入口（区分 `Presented` / `Occluded` / `RetryableFailure` 防止窗口被遮挡时后台空转）：
     /// - 当本帧为局部脏更新（面积占比 ≤ 60%、不透明全屏底、无多 Pass 毛玻璃或 `SceneCanvas`）且 Surface 支持 `COPY_DST` 时，
     ///   惰性启用持久主纹理执行 `LoadOp::Load + set_scissor_rect` 局部重绘并在同一 `CommandEncoder` 内拷贝上屏；
@@ -1066,17 +1088,21 @@ impl WgpuWindowRenderer {
                 (c.w.max(0) as u64).saturating_mul(c.h.max(0) as u64)
             })
             .sum();
-        let has_opaque_bg = ops.first().is_some_and(|op| {
-            matches!(
-                op.payload,
-                crate::motion::DrawPayload::Quad {
-                    rounded: 0,
-                    border_width: 0,
-                    ..
-                }
-            ) && op.clip_radius == 0
-                && crate::renderers::software::opaque_core_rect(op).intersect(viewport) == viewport
-        });
+        let has_opaque_clear = self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::Opaque
+            && clear.a() == 255;
+        let has_opaque_bg = has_opaque_clear
+            || ops.first().is_some_and(|op| {
+                matches!(
+                    op.payload,
+                    crate::motion::DrawPayload::Quad {
+                        rounded: 0,
+                        border_width: 0,
+                        ..
+                    }
+                ) && op.clip_radius == 0
+                    && crate::renderers::software::opaque_core_rect(op).intersect(viewport)
+                        == viewport
+            });
         let has_layers_or_blend = crate::renderers::software::ops_have_layers_or_blend(ops);
         let has_scene_canvas = ops
             .iter()

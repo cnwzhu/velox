@@ -277,25 +277,40 @@ impl WinitWindowSlot {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let sy = match delta {
-                    MouseScrollDelta::LineDelta(_x, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 20.0,
-                };
-                if sy.abs() > 0.01 {
-                    let step = if sy > 0.0 { -20 } else { 20 };
-                    let (px, py) = self.cursor_pos;
-                    let handled = self.core.dispatch_event(InputEvent::Scroll {
-                        x: px,
-                        y: py,
-                        delta_y: step,
-                    });
-                    if !handled {
-                        if let Some(list_id) = self.scroll_list_id {
-                            self.core.scroll(list_id, step);
-                        }
+                // `LineDelta`: 标准鼠标滚轮每格按 20px 逻辑位移换算；
+                // `PixelDelta`: 触控板 / 高精度 Wayland axis 按真实逻辑像素 1:1 透传并保留亚像素余数，
+                // 彻底消除微小像素步长被量化放大至 ±20px 导致的滚速漂移。
+                let raw_dy = match delta {
+                    MouseScrollDelta::LineDelta(_x, y) => -y * 20.0,
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        -(pos.y as f32) / self.input_scale_factor.max(0.5)
                     }
-                    if self.core.needs_redraw() {
-                        self.request_redraw_paced();
+                };
+                if raw_dy.abs() > 1e-4 {
+                    if (self.scroll_px_accum_y > 0.0 && raw_dy < 0.0)
+                        || (self.scroll_px_accum_y < 0.0 && raw_dy > 0.0)
+                    {
+                        self.scroll_px_accum_y = 0.0;
+                    }
+                    self.scroll_px_accum_y += raw_dy;
+                    let step_i32 = self.scroll_px_accum_y.trunc() as i32;
+                    if step_i32 != 0 {
+                        self.scroll_px_accum_y -= step_i32 as f32;
+                        let step = step_i32.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                        let (px, py) = self.cursor_pos;
+                        let handled = self.core.dispatch_event(InputEvent::Scroll {
+                            x: px,
+                            y: py,
+                            delta_y: step,
+                        });
+                        if !handled {
+                            if let Some(list_id) = self.scroll_list_id {
+                                self.core.scroll(list_id, step);
+                            }
+                        }
+                        if self.core.needs_redraw() {
+                            self.request_redraw_paced();
+                        }
                     }
                 }
             }

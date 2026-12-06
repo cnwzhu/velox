@@ -249,8 +249,8 @@ fn main() {
         return;
     }
 
-    // 桌面交互窗口默认开启调试 HUD 与实时帧率/耗时诊断浮层（可通过 `--no-hud` 或顶栏 HUD 按钮随时开关）
-    if !disable_hud {
+    // 默认关闭调试 HUD，保持画廊原生界面清爽（可通过 `--hud` 或顶栏 HUD 按钮按需开启）
+    if force_hud && !disable_hud {
         app_state = app_state.with_inspector(true);
     }
 

@@ -585,7 +585,6 @@ impl View for GalleryApp {
         cx.override_theme(theme);
         cx.override_locale(self.locale);
         cx.override_i18n_catalog(&DESKTOP_CATALOG);
-        cx.set_perf_hud(self.inspector_enabled);
 
         // 顶部工具栏回调
         let on_cycle_locale = cx.listener(|this, _: ClickEvent, _acx| {

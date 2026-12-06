@@ -22,6 +22,9 @@ gpu-interop = ["gpu", "velox-engine/gpu-interop"]
 custom-shader = ["gpu", "velox-engine/custom-shader", "velox-canvas?/custom-shader"]
 swash = ["std", "velox-engine/swash"]
 
+# 可选实时帧率与分阶段渲染耗时指标导出（默认关闭；仅导出 FramePerfSnapshot 供应用自行读取，不内置 UI 组件）
+frame-metrics = ["velox-engine/frame-metrics"]
+
 # 组件层与 2D 空间画布基座（关闭 default-features 即仅使用 velox-engine）
 base = ["dep:velox-base"]
 component = ["base", "dep:velox-component"]
@@ -32,8 +35,8 @@ tokio = ["std", "dep:velox-async", "velox-async/tokio"]
 smol = ["std", "dep:velox-async", "velox-async/smol"]
 
 [dependencies]
-velox-engine = { version = "0.5.3", path = "../velox-engine", default-features = false }
-velox-base = { version = "0.5.3", path = "../velox-base", default-features = false, optional = true }
-velox-component = { version = "0.5.3", path = "../velox-component", default-features = false, optional = true }
-velox-canvas = { version = "0.5.3", path = "../velox-canvas", optional = true }
-velox-async = { version = "0.5.3", path = "../velox-async", default-features = false, optional = true }
+velox-engine = { version = "0.5.4", path = "../velox-engine", default-features = false }
+velox-base = { version = "0.5.4", path = "../velox-base", default-features = false, optional = true }
+velox-component = { version = "0.5.4", path = "../velox-component", default-features = false, optional = true }
+velox-canvas = { version = "0.5.4", path = "../velox-canvas", optional = true }
+velox-async = { version = "0.5.4", path = "../velox-async", default-features = false, optional = true }

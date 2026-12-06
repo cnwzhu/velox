@@ -74,6 +74,12 @@ pub(super) struct WinitWindowSlot {
     #[cfg(feature = "gpu")]
     pub(super) gpu_memory_trimmed: bool,
     pub(super) surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    /// 上一帧通过 `softbuffer` 提交给合成器的物理像素脏区（供双缓冲 `buffer.age() == 2` 增量拷贝复用）。
+    pub(super) prev_sw_damage: Vec<softbuffer::Rect>,
+    /// 上一帧软件呈现是否为全屏提交（首次/缩放后强制刷新，防止 `age == 2` 时漏拷）。
+    pub(super) prev_sw_full_present: bool,
+    /// 高频触控板/滚轮 `PixelDelta` 垂直亚像素余数累加器（逻辑像素）。
+    pub(super) scroll_px_accum_y: f32,
     pub(super) window: Arc<Window>,
     pub(super) window_shown: bool,
     pub(super) window_focused: bool,
@@ -210,6 +216,8 @@ impl WinitWindowSlot {
                     let _ = surf.resize(nw, nh);
                 }
                 self.surface = Some(surf);
+                self.prev_sw_damage.clear();
+                self.prev_sw_full_present = true;
             }
         }
     }
@@ -278,6 +286,8 @@ impl WinitWindowSlot {
             self.gpu_surface = Some(gpu_surf);
             self.driver.resize(1, 1);
             self.wl_surface = WlSurface::new();
+        self.prev_sw_damage.clear();
+        self.prev_sw_full_present = true;
         } else {
             self.attach_softbuffer_surface();
             self.force_present_once = true;
@@ -321,7 +331,6 @@ impl WinitWindowSlot {
         #[cfg(feature = "gpu")]
         if let Some(gpu_surf) = &mut self.gpu_surface {
             let trace = frame_trace_enabled();
-            let hud_active = self.core.perf_hud_enabled();
             let viewport = self.core.viewport_region();
             let t_step = Instant::now();
             let curr_damage: Vec<Region> = self.core.step_frame_dt(dt_ms.max(1)).to_vec();
@@ -368,7 +377,7 @@ impl WinitWindowSlot {
                 self.pending_gpu_damage.as_slice()
             };
             let t_gpu = Instant::now();
-            let outcome = gpu_surf.render_scaled_with_clear_dirty_status(
+            let outcome = gpu_surf.render_cached_ops_dirty_status(
                 ops,
                 viewport,
                 sf,
@@ -393,36 +402,44 @@ impl WinitWindowSlot {
                     self.window_occluded = false;
                     self.hidden_since = None;
                     self.gpu_memory_trimmed = false;
+                    #[cfg(feature = "frame-metrics")]
                     self.frame_trace
                         .record_configure_us(configure_us.min(u32::MAX as u64) as u32);
                     let (gap_ms, periodic) = self
                         .frame_trace
                         .record_present(Instant::now(), is_continuous_active_frame);
-                    let need_p95 = hud_active || self.core.perf_hud_enabled() || trace;
+                    let need_p95 = cfg!(feature = "frame-metrics") || trace;
                     let (p95, max_gap) = if need_p95 {
                         self.frame_trace.p95_max()
                     } else {
                         (0.0, 0.0)
                     };
-                    let refresh_hz = ((1_000_000u32 + self.refresh_period_us / 2)
-                        / self.refresh_period_us.max(2_000))
-                    .clamp(30, 500) as u16;
-                    self.core.set_frame_perf(crate::devtools::FramePerfSnapshot {
-                        fps_x10: self.frame_trace.smooth_fps_x10(),
-                        refresh_hz,
-                        present_gap_us: self.frame_trace.last_gap_us(),
-                        p95_gap_us: (p95 * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
-                        max_gap_us: (max_gap * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
-                        step_us: step_us.min(u32::MAX as u64) as u32,
-                        gpu_us: gpu_total_us.min(u32::MAX as u64) as u32,
-                        acquire_us: acquire_us.min(u32::MAX as u64) as u32,
-                        configure_us: configure_us.min(u32::MAX as u64) as u32,
-                        last_configure_us: self.frame_trace.last_nonzero_configure_us,
-                        presented_frames: self.frame_trace.presented_frames.min(u32::MAX as u64)
-                            as u32,
-                        partial_repaint: partial,
-                        is_gpu_backend: true,
-                    });
+                    #[cfg(feature = "frame-metrics")]
+                    {
+                        let refresh_hz = ((1_000_000u32 + self.refresh_period_us / 2)
+                            / self.refresh_period_us.max(2_000))
+                        .clamp(30, 500) as u16;
+                        self.core.set_frame_perf(crate::devtools::FramePerfSnapshot {
+                            fps_x10: self.frame_trace.smooth_fps_x10(),
+                            refresh_hz,
+                            present_gap_us: self.frame_trace.last_gap_us(),
+                            p95_gap_us: (p95 * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
+                            max_gap_us: (max_gap * 1000.0).round().clamp(0.0, u32::MAX as f32)
+                                as u32,
+                            step_us: step_us.min(u32::MAX as u64) as u32,
+                            gpu_us: gpu_total_us.min(u32::MAX as u64) as u32,
+                            acquire_us: acquire_us.min(u32::MAX as u64) as u32,
+                            configure_us: configure_us.min(u32::MAX as u64) as u32,
+                            last_configure_us: self.frame_trace.last_nonzero_configure_us,
+                            presented_frames: self
+                                .frame_trace
+                                .presented_frames
+                                .min(u32::MAX as u64) as u32,
+                            frame_path: 0,
+                            partial_repaint: partial,
+                            is_gpu_backend: true,
+                        });
+                    }
                     if trace {
                         let total_ms = (configure_us + step_us + gpu_total_us) as f32 / 1000.0;
                         if configure_us > 0 || total_ms >= 8.0 || periodic {
@@ -485,10 +502,12 @@ impl WinitWindowSlot {
         if let Some(old_id) = self.wl_surface.attached_buffer_id {
             self.driver.release_buffer(old_id);
         }
+        #[cfg(feature = "frame-metrics")]
         let t_sw_step = Instant::now();
         let updated =
             self.driver
                 .flush_frame_dt(&mut self.core, &mut self.wl_surface, dt_ms.max(1));
+        #[cfg(feature = "frame-metrics")]
         let sw_step_us = t_sw_step.elapsed().as_micros().min(u32::MAX as u128) as u32;
         let scene_bg = infer_scene_bg(self.core.cached_draw_ops(), self.core.theme().background);
         self.sync_window_theme(scene_bg);
@@ -496,6 +515,7 @@ impl WinitWindowSlot {
         self.sync_cursor_shape();
 
         if let Some(surf) = &mut self.surface {
+            #[cfg(feature = "frame-metrics")]
             let t_sw_present = Instant::now();
             if let Ok(mut buffer) = surf.buffer_mut() {
                 let dst_stride = buffer.width().get() as usize;
@@ -542,13 +562,8 @@ impl WinitWindowSlot {
                     })
                     .collect();
 
-                let copied_partial = if !force_present
-                    && age == 1
-                    && !damage_rects.is_empty()
-                    && src_stride == dst_stride
-                    && src_h == dst_h
-                {
-                    for rect in &damage_rects {
+                let copy_damage_rects = |buf: &mut [u32], rects: &[softbuffer::Rect]| {
+                    for rect in rects {
                         let rx = rect.x as usize;
                         let ry = rect.y as usize;
                         let rw = rect.width.get() as usize;
@@ -556,11 +571,32 @@ impl WinitWindowSlot {
                         for row in ry..ry.saturating_add(rh) {
                             let start = row.saturating_mul(dst_stride).saturating_add(rx);
                             let end = start.saturating_add(rw);
-                            if end <= buffer.len() && end <= src_u32.len() {
-                                buffer[start..end].copy_from_slice(&src_u32[start..end]);
+                            if end <= buf.len() && end <= src_u32.len() {
+                                buf[start..end].copy_from_slice(&src_u32[start..end]);
                             }
                         }
                     }
+                };
+
+                let can_present_damage = !force_present
+                    && updated
+                    && !damage_rects.is_empty()
+                    && src_stride == dst_stride
+                    && src_h == dst_h;
+
+                #[cfg_attr(not(feature = "frame-metrics"), allow(unused_variables))]
+                let copied_partial = if can_present_damage && age == 1 {
+                    copy_damage_rects(&mut buffer, &damage_rects);
+                    true
+                } else if can_present_damage
+                    && age == 2
+                    && !self.prev_sw_full_present
+                    && !self.prev_sw_damage.is_empty()
+                {
+                    // 双缓冲复用两帧前的旧缓冲：补齐上一帧变化区域 + 本帧变化区域即可与最新前缓冲完全一致，
+                    // 彻底省去 1280x800 整屏 memcpy。
+                    copy_damage_rects(&mut buffer, &self.prev_sw_damage);
+                    copy_damage_rects(&mut buffer, &damage_rects);
                     true
                 } else {
                     if src_stride == dst_stride {
@@ -583,38 +619,46 @@ impl WinitWindowSlot {
                     false
                 };
 
-                if copied_partial {
+                if can_present_damage {
                     let _ = buffer.present_with_damage(&damage_rects);
+                    self.prev_sw_damage = damage_rects;
+                    self.prev_sw_full_present = false;
                 } else {
                     let _ = buffer.present();
+                    self.prev_sw_damage.clear();
+                    self.prev_sw_full_present = true;
                 }
-                let sw_present_us = t_sw_present.elapsed().as_micros().min(u32::MAX as u128) as u32;
                 let _ = self
                     .frame_trace
                     .record_present(Instant::now(), is_continuous_active_frame);
-                let (p95, max_gap) = if self.core.perf_hud_enabled() {
-                    self.frame_trace.p95_max()
-                } else {
-                    (0.0, 0.0)
-                };
-                let refresh_hz = ((1_000_000u32 + self.refresh_period_us / 2)
-                    / self.refresh_period_us.max(2_000))
-                .clamp(30, 500) as u16;
-                self.core.set_frame_perf(crate::devtools::FramePerfSnapshot {
-                    fps_x10: self.frame_trace.smooth_fps_x10(),
-                    refresh_hz,
-                    present_gap_us: self.frame_trace.last_gap_us(),
-                    p95_gap_us: (p95 * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
-                    max_gap_us: (max_gap * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
-                    step_us: sw_step_us,
-                    gpu_us: sw_present_us,
-                    acquire_us: 0,
-                    configure_us: 0,
-                    last_configure_us: 0,
-                    presented_frames: self.frame_trace.presented_frames.min(u32::MAX as u64) as u32,
-                    partial_repaint: copied_partial,
-                    is_gpu_backend: false,
-                });
+                #[cfg(feature = "frame-metrics")]
+                {
+                    let sw_present_us =
+                        t_sw_present.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                    let (p95, max_gap) = self.frame_trace.p95_max();
+                    let refresh_hz = ((1_000_000u32 + self.refresh_period_us / 2)
+                        / self.refresh_period_us.max(2_000))
+                    .clamp(30, 500) as u16;
+                    self.core.set_frame_perf(crate::devtools::FramePerfSnapshot {
+                        fps_x10: self.frame_trace.smooth_fps_x10(),
+                        refresh_hz,
+                        present_gap_us: self.frame_trace.last_gap_us(),
+                        p95_gap_us: (p95 * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
+                        max_gap_us: (max_gap * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32,
+                        step_us: sw_step_us,
+                        gpu_us: sw_present_us,
+                        acquire_us: 0,
+                        configure_us: 0,
+                        last_configure_us: 0,
+                        presented_frames: self
+                            .frame_trace
+                            .presented_frames
+                            .min(u32::MAX as u64) as u32,
+                        frame_path: 0,
+                        partial_repaint: copied_partial,
+                        is_gpu_backend: false,
+                    });
+                }
                 return true;
             }
         }
@@ -705,6 +749,8 @@ impl WinitWindowSlot {
             self.driver.resize(self.phys_w, self.phys_h);
         }
         self.wl_surface = WlSurface::new();
+        self.prev_sw_damage.clear();
+        self.prev_sw_full_present = true;
 
         #[cfg(feature = "gpu")]
         {

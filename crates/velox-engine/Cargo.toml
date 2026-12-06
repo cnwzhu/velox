@@ -30,6 +30,9 @@ winit = ["std", "dep:winit", "dep:softbuffer", "dep:windows-sys"]
 # 可选零拷贝 OpenType GSUB/GPOS 高级塑形与可变字体（Variable Fonts）引擎（基于 swash）
 swash = ["std", "dep:swash"]
 
+# 可选实时帧率与分阶段渲染耗时指标导出（默认关闭，零字段与采样开销；仅导出 FramePerfSnapshot 数据，不内置 UI 浮层）
+frame-metrics = []
+
 [dependencies]
 bumpalo = { workspace = true }
 ttf-parser = { workspace = true }

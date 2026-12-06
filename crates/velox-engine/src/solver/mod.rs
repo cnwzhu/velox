@@ -22,9 +22,10 @@ use layout::{
 };
 pub use types::{HitRegion, InteractionState, Region};
 pub(crate) use types::LayoutNode;
+pub(crate) use types::SubViewPass4Cache;
 use types::{
-    clamp_h, clamp_w, outer_box_spec, SUBVIEW_FLAG_CACHED_PASS1, SUBVIEW_FLAG_OWNER,
-    SUBVIEW_FLAG_ROOT,
+    clamp_h, clamp_w, outer_box_spec, NODE_FLAG_PROPAGATED_MASK, SUBVIEW_FLAG_CACHED_PASS1,
+    SUBVIEW_FLAG_OWNER, SUBVIEW_FLAG_ROOT,
 };
 
 /// 执行完整的四步一维解耦布局求解，并将元素树拍平为 `DrawOp` 列表与 `HitRegion` 列表（返回本帧因容量上限丢弃的绘制指令数）。
@@ -87,6 +88,7 @@ pub fn solve_and_flatten_with_state<'a, const MAX_OPS: usize, const MAX_HITS: us
         motion,
         out_ops,
         out_hits,
+        None,
     )
 }
 
@@ -110,6 +112,7 @@ pub(crate) fn solve_and_flatten_retained<'a, const MAX_OPS: usize, const MAX_HIT
         motion,
         out_ops,
         out_hits,
+        None,
     )
 }
 
@@ -130,6 +133,7 @@ pub(crate) fn solve_and_flatten_retained_with_pool<
     motion: &mut MotionCache,
     out_ops: &mut SmallVec<DrawOp<'a>, MAX_OPS>,
     out_hits: &mut SmallVec<HitRegion<'a>, MAX_HITS>,
+    subview_cache: Option<&mut SubViewPass4Cache>,
 ) -> (*mut LayoutNode<'static, 'static>, u32) {
     if let Some(p) = pool {
         p.begin_layout_pass();
@@ -162,6 +166,7 @@ pub(crate) fn solve_and_flatten_retained_with_pool<
         motion,
         out_ops,
         out_hits,
+        subview_cache,
     );
     let raw_ptr = root_node as *mut LayoutNode<'a, '_> as *mut LayoutNode<'static, 'static>;
     (raw_ptr, dropped_ops)
@@ -281,7 +286,16 @@ pub(crate) fn try_relayout_dirty_subviews_in_place<'a>(
             child_non_auto_w,
             child_non_auto_h,
         );
-        new_node.subview_flags = SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_OWNER;
+        let new_prop = new_node.subview_flags & NODE_FLAG_PROPAGATED_MASK;
+        let old_prop = old_node.subview_flags & NODE_FLAG_PROPAGATED_MASK;
+        if (new_prop & !old_prop) != 0 {
+            // 新子树新增了此前未向上冒泡的 overlay / special / focusable 特征，回退全局重排以确保祖先剪枝位图一致。
+            unsafe {
+                arena.rollback_speculative_marks(saved_mark, saved_temp);
+            }
+            return false;
+        }
+        new_node.subview_flags = new_prop | SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_OWNER;
         new_node.subview_pod = dirty_id.0;
 
         pass1_horizontal_measure_with_pool(&mut new_node, Some(pool));
@@ -339,7 +353,10 @@ pub(crate) fn try_relayout_dirty_subviews_in_place<'a>(
             return false;
         }
 
-        new_node.subview_flags = SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_CACHED_PASS1 | SUBVIEW_FLAG_OWNER;
+        new_node.subview_flags = (new_node.subview_flags & NODE_FLAG_PROPAGATED_MASK)
+            | SUBVIEW_FLAG_ROOT
+            | SUBVIEW_FLAG_CACHED_PASS1
+            | SUBVIEW_FLAG_OWNER;
         let _ = commits.push(PendingCommit {
             id: dirty_id,
             target_ptr,
@@ -403,6 +420,7 @@ pub(crate) fn reflatten_pass4_only<'a, 'b, const MAX_OPS: usize, const MAX_HITS:
     motion: &mut MotionCache,
     out_ops: &mut SmallVec<DrawOp<'a>, MAX_OPS>,
     out_hits: &mut SmallVec<HitRegion<'a>, MAX_HITS>,
+    subview_cache: Option<&mut SubViewPass4Cache>,
 ) -> u32 {
     let root = root_node.element;
     root_node.y = viewport.y;
@@ -431,6 +449,7 @@ pub(crate) fn reflatten_pass4_only<'a, 'b, const MAX_OPS: usize, const MAX_HITS:
         motion,
         out_ops,
         out_hits,
+        subview_cache,
     };
     let root_inherit = Pass4Inherit {
         owner_pod: root_owner,

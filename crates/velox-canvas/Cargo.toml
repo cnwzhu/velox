@@ -14,4 +14,4 @@ default = []
 custom-shader = ["velox-engine/custom-shader"]
 
 [dependencies]
-velox-engine = { version = "0.5.3", path = "../velox-engine", default-features = false, features = ["std"] }
+velox-engine = { version = "0.5.4", path = "../velox-engine", default-features = false, features = ["std"] }

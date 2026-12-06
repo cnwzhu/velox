@@ -16,6 +16,7 @@ path = "src/main.rs"
 [features]
 default = []
 custom-shader = ["velox-kit/custom-shader"]
+frame-metrics = ["velox-kit/frame-metrics"]
 
 [dependencies]
 velox-kit = { path = "../../crates/velox-kit", default-features = false, features = ["gpu", "winit", "swash", "component", "canvas", "tokio"] }

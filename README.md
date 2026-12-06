@@ -4,7 +4,7 @@
 
 **Build fast, modern, native apps in pure Rust — with 75+ ready-to-use components and zero WebView bloat.**
 
-Write clean declarative Rust once and ship smooth 60–120fps native experiences across **Desktop, Mobile, and Web** — complete with **Dark/Light themes**, **live multi-language switching**, **borderless custom titlebars**, **system tray integration**, **native multi-window & file drag-and-drop**, **fluid animations**, and **0% CPU idle sleep**.
+Write clean declarative Rust once and ship smooth 60–144fps native experiences across **Desktop, Mobile, and Web** — complete with **Dark/Light themes**, **live multi-language switching**, **borderless custom titlebars**, **system tray integration**, **native multi-window & file drag-and-drop**, **fluid animations**, and **0% CPU idle sleep**.
 
 <p>
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
@@ -20,6 +20,7 @@ Write clean declarative Rust once and ship smooth 60–120fps native experiences
 
 <p>
   <a href="#why-velox">Why Velox</a> &nbsp;·&nbsp;
+  <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#gallery-showcase">Showcase</a> &nbsp;·&nbsp;
   <a href="#how-velox-compares">Comparison</a> &nbsp;·&nbsp;
@@ -39,10 +40,41 @@ Building a polished cross-platform desktop app usually means choosing between **
 
 - **🎨 75+ Modern Components Ready on Day One** — Clean Shadcn-inspired styling, smooth Dark/Light themes, and instant multi-language switching. Includes buttons, forms, dialogs, drawers, tables, interactive charts, a syntax-highlighted code editor, and AI chat streams.
 - **🪟 Complete Native Desktop Experience** — Open and manage multiple OS windows dynamically with shared live state, build borderless custom titlebars (with native window drag, snap, resize, and Windows right-click system menus), integrate a native system tray (with custom icon, right-click menu, hide-to-tray, and Explorer-restart recovery), and handle multi-file drag-and-drop directly from Explorer or Finder.
-- **⚡ Fast, Lightweight & Battery-Friendly** — GPU-accelerated rendering with automatic software fallback, partial screen updates for lower power draw, crisp text at any HiDPI scale, and **0% CPU usage** when idle.
+- **⚡ Fast, Lightweight & Battery-Friendly** — GPU-accelerated rendering with persistent-target partial scissor repaints and automatic software fallback, O(1) retained SubView caching, O(log N) binary-search list culling, crisp text at any HiDPI scale, **~2.4 KB/row** memory growth, and **0.01% CPU (`0.11 ms/s`)** when idle.
 - **✨ Smooth, Natural Animations** — Built-in spring physics, list reflow animations, smooth theme color transitions, and frosted-glass visual effects with minimal code.
 - **🗺️ Built-In Interactive 2D Canvas** — Pan, zoom, and pick across thousands of interactive shapes, node graphs, large spreadsheets, and real-time charts with a built-in minimap.
 - **🌍 Runs Everywhere & Free for Commercial Use** — Supports **Windows, macOS, Linux, Android, iOS, HarmonyOS, and Web**, embeds cleanly into existing desktop apps (Qt, WPF, WinUI 3, GTK4), and uses the royalty-free **`MPL-2.0`** license.
+
+---
+
+## Benchmarks
+
+Evaluated on the open-source [`gui-bench`](https://github.com/Zortax/gui-bench) (`fakeland` Wayland compositor, **1280×800 @ 144Hz**) stress suite across a full dashboard app (**3,000 real non-virtualized rows / 33,228 elements**) and a **1,000,000-row** virtualized list:
+
+> **Test Environment**: WSL2 Debian on Intel i7-12700H (pure CPU software renderer) & NVIDIA RTX 3060 Laptop GPU via Mesa Dozen (`/dev/dxg`, Vulkan-over-D3D12). Native Linux/Windows GPU drivers eliminate WSL2 translation overhead (~2.5–3 ms/frame floor) for even lower GPU latency.
+
+### 33,228-Element Dashboard (`app/144hz/3000`) & 1M-Row List (`list/1M`)
+
+| Workload | Velox CPU (Software) | Velox GPU (WSL2 RTX 3060) | Notes |
+| :--- | :---: | :---: | :--- |
+| **144Hz Live Animation (`live`)** | **`144.0 FPS`** (`0.69 ms/f`, **0% miss**) | **`131.0 FPS`** (`3.20 ms/f`) | Flat O(1) from 30 → 3,000 rows |
+| **Hover Nav / Row (`hover-nav` / `hover-row`)** | **`0.87 ms`** / **`3.12 ms`** | `3.06 ms` / `6.58 ms` | Scaling slope **`-0.023 ms / 1k`** elements (O(1)) |
+| **Text Input (`key-type`)** | **`1.43 ms`** (`1.60 ms/f`) | `8.61 ms` (`5.66 ms/f`) | Retained SubView skips 3k-row rebuild |
+| **Popup Menu (`click-menu`)** | **`3.94 ms`** (`4.86 ms/f`) | **`7.29 ms`** (`3.98 ms/f`) | Overlay isolated from main table |
+| **Page Switch (`messages` / `overview`)** | `19.21 ms` / `20.91 ms` | **`10.69 ms`** / **`8.90 ms`** | Flat O(1) across 30 → 3,000 rows on GPU |
+| **Search Filter (`hide` / `restore`)** | **`3.24 ms`** / `23.98 ms` | `8.54 ms` / `29.60 ms` | Instant hide; full 3k-row restore |
+| **Sort 3,000 Rows (`click-sort`)** | **`17.74 ms`** | `20.66 ms` | Full 3k-row reorder + layout solve |
+| **Window Resize (`resize`)** | **`14.30 ms`** | `55.57 ms` *(WSL2 swapchain)* | Responsive full-tree relayout |
+| **144Hz Smooth Scroll (`300` / `1k` / `3k` miss)** | `4.2%` / `3.5%` / `2.8%` | **`0.0%` / `0.0%` / `0.7%`** | Fling @ 3k rows: **`144.0 FPS` (0% miss)** |
+| **1M-Row Virtual List (`list/1M`)** | **`142–144 FPS`** (`4.81 ms/f`, `23.8 MiB`) | **`144.0 FPS`** (`2.80 ms/f`, **0% miss**) | Glide & fling both lock 144Hz |
+| **Memory Growth (`30 → 3,000` rows)** | **`2.45 KB / row`** (`20.4 → 27.5 MiB`) | **`2.40 KB / row`** (`128.2 → 135.1 MiB`) | Arena-backed compact layout tree |
+| **Idle CPU (`app/3000`)** | **`0.11 ms/s`** (~0.01% CPU) | *(WSL2 driver thread)* | Event-driven zero-polling sleep |
+
+**How Velox stays O(1) on large trees**:
+- **Clean SubView Pass-4 Caching (`SubViewPass4Cache`)**: Unchanged `SubView` subtrees copy their cached raw `DrawOp` and `HitRegion` slices directly without re-traversing descendants.
+- **Monotonic `FlexCol` Binary-Search Culling**: Monotonic vertical containers cache child layout and locate visible items in O(log N + visible) via `partition_point` — even when keyboard focus is active.
+- **Persistent-Target GPU Partial Repaint**: Single-pass 64×64 spatial occlusion culling + dirty-rect scissor blits skip redrawing clean regions and eliminate duplicate GPU occlusion passes.
+- **Zero-Allocation Frame Arena**: Bump-allocated layout trees with accurate live-byte watermarks recycle across tens of thousands of frames without heap churn.
 
 ---
 
@@ -52,7 +84,7 @@ Add `velox-kit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-velox-kit = "0.5.3"
+velox-kit = "0.5.4"
 ```
 
 Create your first native Rust app in ~35 lines:
@@ -190,7 +222,7 @@ Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)*
 | **Desktop Features** | **Multi-window, CSD titlebar, system tray, file drop** | Multi-window & drop | Multi-window | Multi-window & drop | Multi-viewport & drop | Full OS + Web |
 | **Animations & Effects** | **Built-in springs, auto-animate, glass** | Manual state | Built-in transitions | Lightweight | Manual | CSS / JS |
 | **2D Canvas & Data** | **Built-in canvas, minimap, charts** | Custom | Custom | Basic canvas | Basic plots | Canvas2D / WebGL |
-| **Memory & Idle CPU** | **Lightweight native · 0% idle CPU** | Lightweight | Lightweight | Lightweight | Lightweight | Higher WebView RAM |
+| **Memory & Idle CPU** | **~2.4 KB/row · 0.01% idle CPU** | Lightweight | Lightweight | ~22 KB/row | Lightweight | Higher WebView RAM |
 | **Platforms** | **Desktop, Mobile, HarmonyOS, Web** | Desktop | Desktop, Mobile, Web | Desktop, Web | Desktop, Web, Mobile | Desktop, Mobile |
 | **Commercial License** | **`MPL-2.0` (Free)** | Apache-2.0 | GPLv3 / Paid | MIT | MIT / Apache-2.0 | MIT / Apache-2.0 |
 
@@ -218,13 +250,13 @@ Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)*
 ```toml
 [dependencies]
 # Recommended all-in-one crate (GPU accelerated + 75+ widgets + multi-window + 2D canvas)
-velox-kit = "0.5.3"
+velox-kit = "0.5.4"
 
-# Optional extras: advanced OpenType shaping / variable fonts, Tokio async runtime, custom shaders
-# velox-kit = { version = "0.5.3", features = ["swash", "tokio", "custom-shader"] }
+# Optional extras: advanced OpenType shaping / variable fonts, Tokio async runtime, custom shaders, frame perf metrics
+# velox-kit = { version = "0.5.4", features = ["swash", "tokio", "custom-shader", "frame-metrics"] }
 
 # Lightweight pure-software mode (no GPU required)
-# velox-kit = { version = "0.5.3", default-features = false, features = ["winit", "component"] }
+# velox-kit = { version = "0.5.4", default-features = false, features = ["winit", "component"] }
 ```
 
 | Crate | Role |

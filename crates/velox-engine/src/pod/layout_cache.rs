@@ -221,26 +221,15 @@ impl PodPool {
         id: PodId,
         frame: &'a mut FrameScope,
     ) -> Option<(&'a Element<'a>, &'a ScratchArena)> {
-        let (root_ref, arena, _) = self.render_pod_in_arena_with_hud(id, frame)?;
-        Some((root_ref, arena))
-    }
-
-    pub(crate) fn render_pod_in_arena_with_hud<'a>(
-        &self,
-        id: PodId,
-        frame: &'a mut FrameScope,
-    ) -> Option<(&'a Element<'a>, &'a ScratchArena, Option<bool>)> {
-        frame.perf_hud_override.set(None);
         frame.pool_ptr = self as *const PodPool;
         let frame_ptr = frame as *mut FrameScope;
         let root_opt = unsafe { self.render_single_pod_raw(id, None, frame_ptr) };
         frame.pool_ptr = core::ptr::null();
-        let hud_override = frame.perf_hud_override.take();
         let root_static = root_opt?;
         let arena = frame.arena();
         let root_ref: &'a Element<'a> =
             unsafe { &*(root_static as *const Element<'static> as *const Element<'a>) };
-        Some((root_ref, arena, hud_override))
+        Some((root_ref, arena))
     }
 
     unsafe fn render_single_pod_raw(

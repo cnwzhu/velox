@@ -325,6 +325,9 @@ pub struct WgpuRenderer {
     text_layout_hits: u64,
     target_is_srgb: bool,
     lcd_subpixel: bool,
+    /// 调用方已对本帧 `ops` 执行过前向遮挡预裁剪（如 `VeloxEngine::cached_draw_ops()`）时为 `true`，
+    /// 跳过 GPU 侧二次 `SpatialOcclusionGrid` 建网与遮挡查询。
+    ops_pre_occluded: bool,
 }
 
 impl WgpuRenderer {
@@ -615,6 +618,7 @@ impl WgpuRenderer {
             text_layout_hits: 0,
             target_is_srgb: target_format.is_srgb(),
             lcd_subpixel,
+            ops_pre_occluded: false,
         }
     }
 
@@ -2103,7 +2107,17 @@ impl WgpuRenderer {
         phys_w: u32,
         phys_h: u32,
     ) -> Result<(), AtlasGrowNeed> {
-        self.try_encode_ops_filtered(device, queue, ops, viewport, scale_factor, phys_w, phys_h, None)
+        self.try_encode_ops_filtered(
+            device,
+            queue,
+            ops,
+            viewport,
+            scale_factor,
+            phys_w,
+            phys_h,
+            None,
+            None,
+        )
     }
 
     /// 将单条逻辑脏矩形转换为物理 Scissor 矩形 `(sx, sy, sw, sh)`：
@@ -2137,6 +2151,62 @@ impl WgpuRenderer {
         (sx, sy, sw, sh)
     }
 
+    /// 声明当前帧传入的 `ops` 是否已由引擎完成前向遮挡预裁剪（供 `WgpuWindowRenderer` 内部复用）。
+    #[inline]
+    pub(crate) fn set_ops_pre_occluded(&mut self, pre_occluded: bool) {
+        self.ops_pre_occluded = pre_occluded;
+    }
+
+    /// 将 `wgpu::Color` 清屏色转换回 `GpuPrimitive` 所用的直通 `[0.0..=1.0]` RGBA（若目标为 sRGB 则逆转回 sRGB，与 `shader.wgsl` 闭环零偏差）。
+    #[inline]
+    fn wgpu_clear_to_primitive_rgba(clear_color: wgpu::Color, target_is_srgb: bool) -> [f32; 4] {
+        let ch = |v: f64| -> f32 {
+            let c = v.clamp(0.0, 1.0);
+            if !target_is_srgb {
+                c as f32
+            } else if c <= 0.0031308 {
+                (c * 12.92) as f32
+            } else {
+                (1.055 * c.powf(1.0 / 2.4) - 0.055) as f32
+            }
+        };
+        [
+            ch(clear_color.r),
+            ch(clear_color.g),
+            ch(clear_color.b),
+            clear_color.a.clamp(0.0, 1.0) as f32,
+        ]
+    }
+
+    /// 构造局部 Scissor 重绘专用的不透明清屏垫底图元（在 `LoadOp::Load` 模式下安全覆写脏区旧像素，
+    /// 彻底规避前向遮挡裁剪缩小 `ops[0].clip` 或根容器无背景色导致的局部重绘误杀与残影）。
+    #[inline]
+    fn make_clear_backdrop_primitive(
+        dirty_phys_union: Region,
+        clear_color: wgpu::Color,
+        target_is_srgb: bool,
+    ) -> GpuPrimitive {
+        let rgba = Self::wgpu_clear_to_primitive_rgba(clear_color, target_is_srgb);
+        let x0 = dirty_phys_union.x.max(0) as f32;
+        let y0 = dirty_phys_union.y.max(0) as f32;
+        let w = dirty_phys_union.w.max(0) as f32;
+        let h = dirty_phys_union.h.max(0) as f32;
+        GpuPrimitive {
+            bounds: [x0, y0, w, h],
+            clip: [x0, y0, x0 + w, y0 + h],
+            uv: [0.0; 4],
+            color0: rgba,
+            color1: rgba,
+            border_color: [0.0; 4],
+            params: [0.0, 0.0, super::KIND_QUAD, 0.0],
+            extra: [0.0; 4],
+            radii: [0.0; 4],
+            grad_a: [0.0; 4],
+            grad_b: [0.0; 4],
+            xform: IDENTITY_XFORM,
+        }
+    }
+
     /// 支持按逻辑脏区包围盒 `dirty_union` 与物理脏区包围盒 `dirty_phys_union` 预过滤非脏区图元的编码路径
     /// （专供持久目标局部 Scissor 重绘，在保持遮挡裁剪与实际绘制边界 100% 同源的前提下跳过未触及脏区的 CPU 编码与 GPU 实例上传）。
     #[allow(clippy::too_many_arguments)]
@@ -2150,6 +2220,7 @@ impl WgpuRenderer {
         phys_w: u32,
         phys_h: u32,
         dirty_filter: Option<(Region, Region)>,
+        clear_backdrop: Option<GpuPrimitive>,
     ) -> Result<(), AtlasGrowNeed> {
         self.primitives.clear();
         self.ui_slug_segments.clear();
@@ -2159,100 +2230,146 @@ impl WgpuRenderer {
         if viewport.is_empty() {
             return Ok(());
         }
+        if let Some(bg) = clear_backdrop {
+            self.primitives.push(bg);
+        }
 
         let sf = scale_factor.clamp(0.5, 4.0);
         let use_ttf = crate::display::ttf_atlas::has_system_font();
         let mut batch_prim_start = 0u32;
 
-        with_spatial_occlusion(ops, |occlusion| {
-            for (idx, op) in ops.iter().enumerate() {
-                let raw_clip = match op.payload {
-                    DrawPayload::StyledQuad(sq) if sq.transform.is_some() => viewport.intersect(op.clip),
-                    _ => viewport.intersect(op.clip).intersect(op.bounds),
-                };
-                if raw_clip.is_empty() {
-                    continue;
-                }
-                let eff_clip = match occlusion {
-                    Some(grid) => grid.clip_region(raw_clip, idx),
-                    None => compute_unoccluded_clip(raw_clip, &ops[(idx + 1)..]),
-                };
-                if eff_clip.is_empty() {
-                    continue;
-                }
-                if let Some((du, du_phys)) = dirty_filter {
-                    let touches_dirty = match op.payload {
-                        DrawPayload::TextRun {
-                            text,
-                            color,
-                            font_size,
-                            text_flags,
-                        } => {
-                            if text.is_empty() || color.a() == 0 {
-                                false
-                            } else if viewport.intersect(op.clip).intersect(du).is_empty() {
-                                // 任何文本都不会绘制到父裁剪框之外：O(1) 零度量剔除
-                                false
-                            } else if !raw_clip.intersect(du).is_empty() {
-                                // 原始布局框已与脏区相交，直接放行
-                                true
-                            } else {
-                                // 无论 1x 还是 HiDPI、无论普通父裁剪还是圆角父裁剪（op.clip_radius > 0），
-                                // 均与 `encode_single_op` 完全同源地计算最终物理绘制裁剪框 `adj_sc` 再与 `du_phys` 求交：
-                                // - 1x 圆角父裁剪下 `clip_reg = op.clip`，`nowrap` 文本外溢进父容器绝不被误剔除；
-                                // - HiDPI 下 `compute_scaled_text_box` 横向/纵向扩展与实际编码严格一致。
-                                let sb_phys = snap_bounds_region_scaled(op.bounds, sf);
-                                let clip_reg = if op.clip_radius > 0 { op.clip } else { eff_clip };
-                                let sc_phys = snap_clip_region_scaled(clip_reg, sf);
-                                let (_, adj_sc, _, _, _) = compute_scaled_text_box(
-                                    op.bounds,
-                                    op.clip,
-                                    viewport,
-                                    sb_phys,
-                                    sc_phys,
-                                    text.as_str(),
-                                    font_size,
-                                    text_flags,
-                                    sf,
-                                );
-                                !adj_sc.intersect(du_phys).is_empty()
-                            }
-                        }
-                        DrawPayload::StyledQuad(sq) if sq.transform.is_some() => {
-                            !op.clip.intersect(du).is_empty()
-                        }
-                        _ => !eff_clip.intersect(du).is_empty(),
-                    };
-                    if !touches_dirty {
-                        continue;
+        // 局部重绘快路径：先按逻辑脏区 `du` O(1) 预筛选极稀疏的候选图元切片，
+        // 避免每帧为千级图元构建全屏 SpatialOcclusionGrid；与 `du` 相交的后续遮挡者均完整保留，遮挡语义严格等价。
+        let mut sparse_dirty_ops: Vec<DrawOp<'_>> = Vec::new();
+        let active_ops: &[DrawOp<'_>] = if let Some((du, _)) = dirty_filter {
+            sparse_dirty_ops.reserve(ops.len().min(64));
+            for op in ops {
+                let maybe_touches = match op.payload {
+                    DrawPayload::TextRun { text, color, .. } => {
+                        !text.is_empty()
+                            && color.a() > 0
+                            && !viewport.intersect(op.clip).intersect(du).is_empty()
                     }
-                }
-                let prim_before = self.primitives.len() as u32;
-                let slug_before = self
-                    .ui_slug_engine
-                    .as_ref()
-                    .map(|s| s.instance_count())
-                    .unwrap_or(0);
-                self.encode_single_op(
-                    device, queue, op, eff_clip, viewport, sf, use_ttf, 0.0, 0.0, phys_w, phys_h,
-                )?;
-                let slug_after = self
-                    .ui_slug_engine
-                    .as_ref()
-                    .map(|s| s.instance_count())
-                    .unwrap_or(0);
-                if slug_after > slug_before {
-                    self.ui_slug_segments.push((
-                        batch_prim_start,
-                        prim_before,
-                        slug_before,
-                        slug_after,
-                    ));
-                    batch_prim_start = prim_before;
+                    DrawPayload::StyledQuad(sq) if sq.transform.is_some() => {
+                        !viewport.intersect(op.clip).intersect(du).is_empty()
+                    }
+                    _ => !viewport
+                        .intersect(op.clip)
+                        .intersect(op.bounds)
+                        .intersect(du)
+                        .is_empty(),
+                };
+                if maybe_touches {
+                    sparse_dirty_ops.push(*op);
                 }
             }
-            Ok(())
-        })?;
+            sparse_dirty_ops.as_slice()
+        } else {
+            ops
+        };
+
+        let pre_occluded = self.ops_pre_occluded;
+        let mut encode_active =
+            |occlusion: Option<&crate::renderers::software::SpatialOcclusionGrid>, skip_occ: bool| -> Result<(), AtlasGrowNeed> {
+                for (idx, op) in active_ops.iter().enumerate() {
+                    let raw_clip = match op.payload {
+                        DrawPayload::StyledQuad(sq) if sq.transform.is_some() => {
+                            viewport.intersect(op.clip)
+                        }
+                        _ => viewport.intersect(op.clip).intersect(op.bounds),
+                    };
+                    if raw_clip.is_empty() {
+                        continue;
+                    }
+                    let eff_clip = if skip_occ {
+                        raw_clip
+                    } else {
+                        match occlusion {
+                            Some(grid) => grid.clip_region(raw_clip, idx),
+                            None => compute_unoccluded_clip(raw_clip, &active_ops[(idx + 1)..]),
+                        }
+                    };
+                    if eff_clip.is_empty() {
+                        continue;
+                    }
+                    if let Some((du, du_phys)) = dirty_filter {
+                        let touches_dirty = match op.payload {
+                            DrawPayload::TextRun {
+                                text,
+                                color,
+                                font_size,
+                                text_flags,
+                            } => {
+                                if text.is_empty() || color.a() == 0 {
+                                    false
+                                } else if viewport.intersect(op.clip).intersect(du).is_empty() {
+                                    // 任何文本都不会绘制到父裁剪框之外：O(1) 零度量剔除
+                                    false
+                                } else if !raw_clip.intersect(du).is_empty() {
+                                    // 原始布局框已与脏区相交，直接放行
+                                    true
+                                } else {
+                                    // 无论 1x 还是 HiDPI、无论普通父裁剪还是圆角父裁剪（op.clip_radius > 0），
+                                    // 均与 `encode_single_op` 完全同源地计算最终物理绘制裁剪框 `adj_sc` 再与 `du_phys` 求交：
+                                    // - 1x 圆角父裁剪下 `clip_reg = op.clip`，`nowrap` 文本外溢进父容器绝不被误剔除；
+                                    // - HiDPI 下 `compute_scaled_text_box` 横向/纵向扩展与实际编码严格一致。
+                                    let sb_phys = snap_bounds_region_scaled(op.bounds, sf);
+                                    let clip_reg = if op.clip_radius > 0 { op.clip } else { eff_clip };
+                                    let sc_phys = snap_clip_region_scaled(clip_reg, sf);
+                                    let (_, adj_sc, _, _, _) = compute_scaled_text_box(
+                                        op.bounds,
+                                        op.clip,
+                                        viewport,
+                                        sb_phys,
+                                        sc_phys,
+                                        text.as_str(),
+                                        font_size,
+                                        text_flags,
+                                        sf,
+                                    );
+                                    !adj_sc.intersect(du_phys).is_empty()
+                                }
+                            }
+                            DrawPayload::StyledQuad(sq) if sq.transform.is_some() => {
+                                !op.clip.intersect(du).is_empty()
+                            }
+                            _ => !eff_clip.intersect(du).is_empty(),
+                        };
+                        if !touches_dirty {
+                            continue;
+                        }
+                    }
+                    let prim_before = self.primitives.len() as u32;
+                    let slug_before = self
+                        .ui_slug_engine
+                        .as_ref()
+                        .map(|s| s.instance_count())
+                        .unwrap_or(0);
+                    self.encode_single_op(
+                        device, queue, op, eff_clip, viewport, sf, use_ttf, 0.0, 0.0, phys_w, phys_h,
+                    )?;
+                    let slug_after = self
+                        .ui_slug_engine
+                        .as_ref()
+                        .map(|s| s.instance_count())
+                        .unwrap_or(0);
+                    if slug_after > slug_before {
+                        self.ui_slug_segments.push((
+                            batch_prim_start,
+                            prim_before,
+                            slug_before,
+                            slug_after,
+                        ));
+                        batch_prim_start = prim_before;
+                    }
+                }
+                Ok(())
+            };
+        if pre_occluded {
+            encode_active(None, true)?;
+        } else {
+            with_spatial_occlusion(active_ops, |occlusion| encode_active(occlusion, false))?;
+        }
         if !self.ui_slug_segments.is_empty() {
             let final_prim = self.primitives.len() as u32;
             if final_prim > batch_prim_start {
@@ -3190,14 +3307,17 @@ impl WgpuRenderer {
             submit_present_only(self.present_blit.as_ref(), post_copy, post_blit);
             return false;
         }
-        // A load-and-repaint pass is safe only if it overwrites the previous
-        // destination before drawing transparent content.
-        let opaque_background = ops.first().is_some_and(|op| {
+        // A load-and-repaint pass is safe if either `ops[0]` already covers the full viewport
+        // opaquely, or `clear_color` is opaque (we then inject a single scissor-clipped opaque
+        // backdrop quad at `primitives[0]` to wipe prior pixels even when forward occlusion
+        // culling shrank `ops[0].clip` under sidebars/topbars).
+        let ops_cover_viewport = ops.first().is_some_and(|op| {
             matches!(op.payload, DrawPayload::Quad { rounded: 0, border_width: 0, .. })
                 && op.clip_radius == 0
                 && crate::renderers::software::opaque_core_rect(op).intersect(viewport) == viewport
         });
-        if !opaque_background
+        let clear_is_opaque = clear_color.a >= 0.999;
+        if (!ops_cover_viewport && !clear_is_opaque)
             || ops.iter().any(|op| matches!(op.payload, DrawPayload::SceneCanvas(_)))
         {
             self.render_to_view(
@@ -3260,6 +3380,16 @@ impl WgpuRenderer {
             phys_y1.saturating_sub(phys_y0).min(i16::MAX as u32) as i16,
         );
 
+        let clear_backdrop = if !ops_cover_viewport && clear_is_opaque {
+            Some(Self::make_clear_backdrop_primitive(
+                dirty_phys_union,
+                clear_color,
+                self.target_is_srgb,
+            ))
+        } else {
+            None
+        };
+
         let mut bind_group_dirty = false;
         for _attempt in 0..4 {
             match self.try_encode_ops_filtered(
@@ -3271,6 +3401,7 @@ impl WgpuRenderer {
                 pw,
                 ph,
                 Some((dirty_union, dirty_phys_union)),
+                clear_backdrop,
             ) {
                 Ok(()) => break,
                 Err(need) => {
@@ -5112,5 +5243,180 @@ mod present_blit_tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn test_wgpu_clear_to_primitive_rgba_roundtrip() {
+        let srgb_to_lin = |c: u8| -> f64 {
+            let s = (c as f64) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        for &(r, g, b) in &[(0u8, 0u8, 0u8), (248, 250, 252), (15, 23, 42), (79, 70, 229), (255, 255, 255)] {
+            let lin = wgpu::Color {
+                r: srgb_to_lin(r),
+                g: srgb_to_lin(g),
+                b: srgb_to_lin(b),
+                a: 1.0,
+            };
+            let back = WgpuRenderer::wgpu_clear_to_primitive_rgba(lin, true);
+            assert_eq!((back[0] * 255.0).round() as u8, r);
+            assert_eq!((back[1] * 255.0).round() as u8, g);
+            assert_eq!((back[2] * 255.0).round() as u8, b);
+            assert_eq!(back[3], 1.0);
+        }
+        let non_srgb = WgpuRenderer::wgpu_clear_to_primitive_rgba(
+            wgpu::Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 },
+            false,
+        );
+        assert!((non_srgb[0] - 0.25).abs() < 1e-6);
+        assert!((non_srgb[1] - 0.5).abs() < 1e-6);
+        assert!((non_srgb[2] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_dirty_partial_repaint_with_occluded_root_bg() {
+        let instance = crate::renderers::wgpu::create_wgpu_instance(wgpu::Backends::PRIMARY);
+        let Some(adapter) = crate::renderers::wgpu::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok() else {
+            return;
+        };
+        let (device, queue) = crate::renderers::wgpu::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("test_occluded_partial"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::default(),
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+        }))
+        .unwrap();
+
+        let (w, h) = (320u32, 200u32);
+        let vp = Region::new(0, 0, w as i16, h as i16);
+        let fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_persistent_rt"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = WgpuRenderer::new(&device, fmt);
+
+        let bg_col = Color::rgb(248, 250, 252);
+        let sidebar_col = Color::rgb(15, 23, 42);
+        let item_col_a = Color::rgb(30, 41, 59);
+        let item_col_b = Color::rgb(79, 70, 229);
+        let clear = wgpu::Color { r: 0.94, g: 0.96, b: 0.97, a: 1.0 };
+
+        // 模拟前向遮挡裁剪将 ops[0].clip 从全屏 (0,0,320,200) 缩小为 (80,0,240,200)
+        let make_ops = |item_col: Color| -> [DrawOp<'static>; 3] {
+            [
+                DrawOp {
+                    id: None,
+                    bounds: vp,
+                    clip: Region::new(80, 0, 240, 200),
+                    clip_radius: 0,
+                    subpx_q4: 0,
+                    payload: DrawPayload::Quad {
+                        bg: bg_col,
+                        bg_grad: bg_col,
+                        border_color: Color::TRANSPARENT,
+                        rounded: 0,
+                        border_width: 0,
+                    },
+                },
+                DrawOp {
+                    id: None,
+                    bounds: Region::new(0, 0, 80, 200),
+                    clip: vp,
+                    clip_radius: 0,
+                    subpx_q4: 0,
+                    payload: DrawPayload::Quad {
+                        bg: sidebar_col,
+                        bg_grad: sidebar_col,
+                        border_color: Color::TRANSPARENT,
+                        rounded: 0,
+                        border_width: 0,
+                    },
+                },
+                DrawOp {
+                    id: None,
+                    bounds: Region::new(10, 40, 60, 24),
+                    clip: Region::new(0, 0, 80, 200),
+                    clip_radius: 4,
+                    subpx_q4: 0,
+                    payload: DrawPayload::Quad {
+                        bg: item_col,
+                        bg_grad: item_col,
+                        border_color: Color::TRANSPARENT,
+                        rounded: 4,
+                        border_width: 0,
+                    },
+                },
+            ]
+        };
+
+        // 首帧整屏写入持久纹理
+        let ops_a = make_ops(item_col_a);
+        renderer.render_to_view(&device, &queue, &ops_a, vp, 1.0, &view, w, h, clear);
+
+        // 第二帧仅变更侧边栏条目，必须命中局部重绘（返回 true）而非误杀退化为整屏重绘
+        let ops_b = make_ops(item_col_b);
+        let dirty = [Region::new(10, 40, 60, 24)];
+        let used_partial = renderer.render_to_view_dirty_with_copy(
+            &device, &queue, &ops_b, vp, 1.0, &view, w, h, &dirty, clear, None,
+        );
+        assert!(used_partial, "occluded root bg must still hit GPU partial repaint");
+
+        // 回读验证：脏区内已更新为 item_col_b，脏区外侧边栏与主背景完好无损
+        let padded = (w * 4).div_ceil(256) * 256;
+        let rb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_occluded_partial_rb"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let slice = rb.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px_rgb = |x: u32, y: u32| -> [u8; 3] {
+            let p = (y * padded + x * 4) as usize;
+            [data[p + 2], data[p + 1], data[p]]
+        };
+        assert_eq!(px_rgb(40, 52), [79, 70, 229], "dirty item must update to new color");
+        assert_eq!(px_rgb(40, 120), [15, 23, 42], "outside dirty sidebar must remain intact");
+        assert_eq!(px_rgb(200, 100), [248, 250, 252], "outside dirty main bg must remain intact");
+        drop(data);
+        rb.unmap();
     }
 }

@@ -27,10 +27,11 @@ pub use crate::automation::{
     EventReplayer, RecordedEvent, RecordedStep, ReplayReport, SemanticAction, SemanticQuery,
 };
 pub use crate::damage::DamageTracker;
+#[cfg(feature = "frame-metrics")]
+pub use crate::devtools::FramePerfSnapshot;
 pub use crate::devtools::{
     build_inspector_overlay, build_live_devtools_panel, capture_telemetry, FrameBudgetRing,
-    FramePerfSnapshot, FrameTelemetry, InspectorConfig, LiveInspectorState, LiveStyleOverrides,
-    StyleOverride,
+    FrameTelemetry, InspectorConfig, LiveInspectorState, LiveStyleOverrides, StyleOverride,
 };
 pub use crate::display::{DisplaySurface, PixelFormat, Rgb565, Rgba8888, SpriteFormat, Xrgb8888};
 pub use crate::element::{

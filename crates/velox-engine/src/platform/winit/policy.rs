@@ -281,7 +281,7 @@ pub(super) fn physical_to_logical_coord(pos: f64, scale_factor: f32) -> i16 {
 }
 
 /// 计算呈现间隔滚动样本的 `(P95, Max)`（毫秒）。
-#[cfg(feature = "winit")]
+#[cfg(all(feature = "winit", any(feature = "gpu", feature = "frame-metrics", test)))]
 pub(super) fn present_interval_p95_max(samples: &[f32]) -> (f32, f32) {
     if samples.is_empty() {
         return (0.0, 0.0);
@@ -303,7 +303,9 @@ pub(super) fn present_interval_p95_max(samples: &[f32]) -> (f32, f32) {
 pub(super) struct FrameTraceStats {
     last_present_at: Option<Instant>,
     intervals_ms: Vec<f32>,
+    #[cfg(any(feature = "frame-metrics", test))]
     last_gap_ms: f32,
+    #[cfg(any(all(feature = "gpu", feature = "frame-metrics"), test))]
     pub(super) last_nonzero_configure_us: u32,
     pub(super) presented_frames: u64,
 }
@@ -318,7 +320,9 @@ impl FrameTraceStats {
         Self {
             last_present_at: None,
             intervals_ms: Vec::new(),
+            #[cfg(any(feature = "frame-metrics", test))]
             last_gap_ms: 0.0,
+            #[cfg(any(all(feature = "gpu", feature = "frame-metrics"), test))]
             last_nonzero_configure_us: 0,
             presented_frames: 0,
         }
@@ -339,6 +343,7 @@ impl FrameTraceStats {
         let raw_gap_ms = self
             .last_present_at
             .map(|prev| now.duration_since(prev).as_secs_f32() * 1000.0);
+        #[cfg(any(feature = "frame-metrics", test))]
         if let Some(ms) = raw_gap_ms {
             if is_continuous_active_frame || ms <= 250.0 {
                 self.last_gap_ms = ms;
@@ -359,7 +364,8 @@ impl FrameTraceStats {
         (gap_ms, periodic)
     }
 
-    /// 记录本帧 `surface.configure` 耗时（若非零则刷新最近峰值缓存，供 HUD 持续展示）。
+    /// 记录本帧 `surface.configure` 耗时（若非零则刷新最近峰值缓存，供 `frame-metrics` 快照导出）。
+    #[cfg(any(all(feature = "gpu", feature = "frame-metrics"), test))]
     #[inline]
     pub(super) fn record_configure_us(&mut self, configure_us: u32) {
         if configure_us > 0 {
@@ -368,12 +374,14 @@ impl FrameTraceStats {
     }
 
     /// 返回最近呈现间隔（微秒）。
+    #[cfg(any(feature = "frame-metrics", test))]
     #[inline]
     pub(super) fn last_gap_us(&self) -> u32 {
         (self.last_gap_ms * 1000.0).round().clamp(0.0, u32::MAX as f32) as u32
     }
 
     /// 基于最近最多 16 个连续活跃帧间隔（无连续样本时回退至最近有效交互间隔）计算平滑 FPS × 10。
+    #[cfg(any(feature = "frame-metrics", test))]
     pub(super) fn smooth_fps_x10(&self) -> u16 {
         let avg_ms = if !self.intervals_ms.is_empty() {
             let n = self.intervals_ms.len();
@@ -392,6 +400,7 @@ impl FrameTraceStats {
         ((10_000.0 / avg_ms).round().clamp(1.0, 9_999.0)) as u16
     }
 
+    #[cfg(any(feature = "gpu", feature = "frame-metrics", test))]
     #[inline]
     pub(super) fn p95_max(&self) -> (f32, f32) {
         present_interval_p95_max(&self.intervals_ms)
@@ -703,6 +712,7 @@ mod tests {
         // 单次交互帧间隔 20ms -> 50.0 FPS
         t += Duration::from_millis(20);
         let _ = stats.record_present(t, false);
+        assert_eq!(stats.last_gap_us(), 20_000);
         assert_eq!(stats.smooth_fps_x10(), 500);
 
         // 连续 16 帧 120Hz (8.333ms) -> ~120.0 FPS

@@ -7,7 +7,8 @@ use crate::style::{AlignItems, FlexDir, Justify, Length};
 
 use super::types::{
     child_is_overlay, child_margin, child_pos, clamp_h, clamp_w, count_children, div_padding,
-    LayoutNode, SUBVIEW_FLAG_CACHED_PASS1, SUBVIEW_FLAG_OWNER, SUBVIEW_FLAG_ROOT,
+    LayoutNode, NODE_FLAG_HAS_FOCUSABLE, NODE_FLAG_HAS_OVERLAY, NODE_FLAG_HAS_SPECIAL_PASS4,
+    NODE_FLAG_PROPAGATED_MASK, SUBVIEW_FLAG_CACHED_PASS1, SUBVIEW_FLAG_OWNER, SUBVIEW_FLAG_ROOT,
     SUBVIEW_FLAG_SKIP_PASS3,
 };
 
@@ -76,7 +77,9 @@ fn build_layout_tree_inner<'a, 'b>(
                                     min_size: min_w,
                                     pref_size: pref_w,
                                     flex_grow: cached_node.flex_grow,
-                                    subview_flags: SUBVIEW_FLAG_ROOT
+                                    subview_flags: (cached_node.subview_flags
+                                        & NODE_FLAG_PROPAGATED_MASK)
+                                        | SUBVIEW_FLAG_ROOT
                                         | SUBVIEW_FLAG_CACHED_PASS1
                                         | SUBVIEW_FLAG_OWNER,
                                     x: cached_node.x,
@@ -168,18 +171,68 @@ fn build_layout_tree_inner<'a, 'b>(
                     )
                 }),
             );
+            let mut propagated: u8 = 0;
+            if div.is_overlay() {
+                propagated |= NODE_FLAG_HAS_OVERLAY;
+            }
+            if div.focusable() {
+                propagated |= NODE_FLAG_HAS_FOCUSABLE;
+            }
+            let m = child_margin(elem);
+            if div.is_ime_caret()
+                || div.transition_spec().is_some()
+                || div.pos().is_some()
+                || m.left < 0
+                || m.right < 0
+                || m.top < 0
+                || m.bottom < 0
+                || div.layout_ext().is_some_and(|l| l.sticky_top.is_some())
+                || div.effects().is_some_and(|e| {
+                    e.transform.is_some()
+                        || e.filter.drop_shadow.is_some()
+                        || e.filter.blur_radius > 0
+                })
+            {
+                propagated |= NODE_FLAG_HAS_SPECIAL_PASS4;
+            }
+            for child in children.iter() {
+                propagated |= child.subview_flags & NODE_FLAG_PROPAGATED_MASK;
+            }
             LayoutNode {
                 element: elem,
                 min_size: 0,
                 pref_size: 0,
                 flex_grow: div.style.flex_grow(),
-                subview_flags: 0,
+                subview_flags: propagated,
                 x: 0,
                 y: 0,
                 w: 0,
                 h: 0,
                 subview_pod: 0,
                 children,
+            }
+        }
+        Element::Img(img) => {
+            let flags = if matches!(
+                img.source,
+                crate::element::SpriteSource::Arc { spin_period_ms, .. } if spin_period_ms > 0
+            ) {
+                NODE_FLAG_HAS_SPECIAL_PASS4
+            } else {
+                0
+            };
+            LayoutNode {
+                element: elem,
+                min_size: 0,
+                pref_size: 0,
+                flex_grow: 0,
+                subview_flags: flags,
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                subview_pod: 0,
+                children: &mut [],
             }
         }
         _ => LayoutNode {
@@ -1063,7 +1116,10 @@ fn pass3_vertical_measure_inner(
     }
 
     if (node.subview_flags & SUBVIEW_FLAG_ROOT) != 0 {
-        node.subview_flags = SUBVIEW_FLAG_ROOT | SUBVIEW_FLAG_CACHED_PASS1 | SUBVIEW_FLAG_OWNER;
+        node.subview_flags = (node.subview_flags & NODE_FLAG_PROPAGATED_MASK)
+            | SUBVIEW_FLAG_ROOT
+            | SUBVIEW_FLAG_CACHED_PASS1
+            | SUBVIEW_FLAG_OWNER;
         if commit_cache {
             if let Some(p) = pool {
                 let id = crate::pod::PodId(node.subview_pod);

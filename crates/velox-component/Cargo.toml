@@ -14,5 +14,5 @@ default = ["std"]
 std = ["velox-engine/std", "velox-base/std"]
 
 [dependencies]
-velox-engine = { version = "0.5.3", path = "../velox-engine", default-features = false }
-velox-base = { version = "0.5.3", path = "../velox-base", default-features = false }
+velox-engine = { version = "0.5.4", path = "../velox-engine", default-features = false }
+velox-base = { version = "0.5.4", path = "../velox-base", default-features = false }

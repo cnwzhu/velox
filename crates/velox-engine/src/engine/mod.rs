@@ -86,6 +86,7 @@ pub struct VeloxEngine {
     prev_snapshots: SmallVec<DrawOpSnapshot, MAX_DRAW_OPS>,
     cached_ops_buf: std::vec::Vec<DrawOp<'static>>,
     cached_hits_buf: std::vec::Vec<HitRegion<'static>>,
+    subview_pass4_cache: crate::solver::SubViewPass4Cache,
     cached_ops_ptr: *const DrawOp<'static>,
     cached_ops_len: u32,
     cached_hits_ptr: *const HitRegion<'static>,
@@ -136,8 +137,9 @@ pub struct VeloxEngine {
     window_id: crate::app::AppWindowId,
     window_cmds: Option<crate::app::WindowCommandQueue>,
     keymap: crate::keymap::Keymap<ENGINE_KEYMAP_CAP>,
-    perf_hud_enabled: bool,
+    #[cfg(feature = "frame-metrics")]
     last_frame_path: u8,
+    #[cfg(feature = "frame-metrics")]
     frame_perf: crate::devtools::FramePerfSnapshot,
 }
 
@@ -145,9 +147,6 @@ impl VeloxEngine {
 
     /// 创建指定屏幕宽高 `(width, height)` 的 Velox 核心引擎实例。
     pub fn new(width: i16, height: i16) -> Self {
-        let env_perf_hud = std::env::var("VELOX_PERF_HUD")
-            .map(|v| v != "0" && !v.is_empty() && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(false);
         Self {
             pool: PodPool::new(),
             frame_scope: FrameScope::new(),
@@ -157,6 +156,7 @@ impl VeloxEngine {
             prev_snapshots: SmallVec::new(),
             cached_ops_buf: std::vec::Vec::new(),
             cached_hits_buf: std::vec::Vec::new(),
+            subview_pass4_cache: crate::solver::SubViewPass4Cache::default(),
             cached_ops_ptr: core::ptr::null(),
             cached_ops_len: 0,
             cached_hits_ptr: core::ptr::null(),
@@ -207,35 +207,26 @@ impl VeloxEngine {
             window_id: crate::app::AppWindowId(1),
             window_cmds: None,
             keymap: crate::keymap::Keymap::new(),
-            perf_hud_enabled: env_perf_hud,
+            #[cfg(feature = "frame-metrics")]
             last_frame_path: 0,
+            #[cfg(feature = "frame-metrics")]
             frame_perf: crate::devtools::FramePerfSnapshot::ZERO,
         }
     }
 
-    /// 开启或关闭内置的右下角实时帧率与分阶段渲染耗时诊断 HUD 浮层（零布局开销、不干扰 Pass-4 快径与 0% CPU 空闲）。
-    #[inline]
-    pub fn set_perf_hud_enabled(&mut self, enabled: bool) {
-        if self.perf_hud_enabled != enabled {
-            self.perf_hud_enabled = enabled;
-            self.interaction_dirty = true;
+    /// 由平台宿主管线在呈现完成后写入最新一帧的真实帧率与分阶段耗时快照（需开启 `frame-metrics` feature；不触发额外脏区，绝不破坏 0% CPU 空闲）。
+    #[cfg(feature = "frame-metrics")]
+    #[inline(always)]
+    pub fn set_frame_perf(&mut self, mut perf: crate::devtools::FramePerfSnapshot) {
+        if perf.frame_path == 0 {
+            perf.frame_path = self.last_frame_path;
         }
-    }
-
-    /// 查询当前是否开启内置实时帧率与耗时诊断 HUD 浮层。
-    #[inline(always)]
-    pub const fn perf_hud_enabled(&self) -> bool {
-        self.perf_hud_enabled
-    }
-
-    /// 由平台宿主管线在呈现完成后写入最新一帧的真实帧率与分阶段耗时快照（不触发额外脏区，绝不破坏 0% CPU 空闲）。
-    #[inline(always)]
-    pub fn set_frame_perf(&mut self, perf: crate::devtools::FramePerfSnapshot) {
         self.frame_perf = perf;
         self.frame_scope.frame_perf = perf;
     }
 
-    /// 获取平台宿主最近一次提交的实时帧率与分阶段耗时快照。
+    /// 获取平台宿主最近一次提交的实时帧率与分阶段耗时快照（需开启 `frame-metrics` feature，仅导出纯数据供业务方自行消费）。
+    #[cfg(feature = "frame-metrics")]
     #[inline(always)]
     pub const fn frame_perf(&self) -> crate::devtools::FramePerfSnapshot {
         self.frame_perf
@@ -469,6 +460,7 @@ impl VeloxEngine {
     #[inline(always)]
     pub(super) fn invalidate_layout_cache(&mut self) {
         self.invalidate_frame_cache();
+        self.subview_pass4_cache.clear();
         self.cached_layout_ptr = core::ptr::null_mut();
         self.tree_cursor_mark = 0;
         self.tree_temp_mark = 0;

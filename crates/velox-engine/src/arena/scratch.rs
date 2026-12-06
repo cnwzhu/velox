@@ -13,6 +13,7 @@ pub const SCRATCH_CAPACITY: usize = 4992;
 pub struct ScratchArena<const CAP: usize = SCRATCH_CAPACITY> {
     inner: bumpalo::Bump,
     used: Cell<usize>,
+    bumped_since_rewind: Cell<usize>,
     peak_used: Cell<usize>,
     truncation_count: Cell<u32>,
 }
@@ -30,6 +31,7 @@ impl<const CAP: usize> ScratchArena<CAP> {
         Self {
             inner: bumpalo::Bump::with_capacity(CAP),
             used: Cell::new(0),
+            bumped_since_rewind: Cell::new(0),
             peak_used: Cell::new(0),
             truncation_count: Cell::new(0),
         }
@@ -37,6 +39,11 @@ impl<const CAP: usize> ScratchArena<CAP> {
 
     #[inline(always)]
     fn set_used_std(&self, next: usize) {
+        let prev = self.used.get();
+        if next > prev {
+            self.bumped_since_rewind
+                .set(self.bumped_since_rewind.get().saturating_add(next - prev));
+        }
         self.used.set(next);
         if next > self.peak_used.get() {
             self.peak_used.set(next);
@@ -173,6 +180,7 @@ impl<const CAP: usize> ScratchArena<CAP> {
     #[inline(always)]
     pub fn rewind(&mut self) {
         self.used.set(0);
+        self.bumped_since_rewind.set(0);
         self.peak_used.set(0);
         self.truncation_count.set(0);
         self.inner.reset();
@@ -222,10 +230,16 @@ impl<const CAP: usize> ScratchArena<CAP> {
         self.peak_used.set(self.used.get());
     }
 
-    /// 返回底层实际驻留字节数（`bumpalo::Bump::allocated_bytes()`，用于真实水位上限回收）。
+    /// 返回自上次 `rewind()` 以来实际向底层内存池推进写入的累计字节数（避免 `bumpalo::Bump::reset()` 保留大块容量后误触发永久水印失效）。
     #[inline(always)]
     pub(crate) fn real_allocated_bytes(&self) -> usize {
-        self.inner.allocated_bytes()
+        self.bumped_since_rewind.get()
+    }
+
+    /// 判断当前竞技场是否由 `bumpalo::Bump` 驱动（`restore_mark` 不覆写旧内存，直到 `rewind()` 才统一回收）。
+    #[inline(always)]
+    pub(crate) fn is_bump_backed(&self) -> bool {
+        true
     }
 
     /// 检查当前竞技场剩余空间是否足以容纳 `count` 个连续的 `T` 元素。

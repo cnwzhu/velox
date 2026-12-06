@@ -9,14 +9,14 @@
 ```toml
 # 桌面应用（零配置开箱即用：默认启用 gpu + winit + component + canvas，使用内置零依赖 NativeStdScheduler）
 [dependencies]
-velox-kit = "0.5.3"
+velox-kit = "0.5.4"
 
 # 按需启用 Tokio / smol 异步调度、swash OpenType 塑形/可变字体、自定义 WGSL 着色器或跨框架零拷贝 GPU 互操作：
-# velox-kit = { version = "0.5.3", features = ["tokio", "swash", "custom-shader"] }
-# velox-kit = { version = "0.5.3", features = ["gpu-interop"] }
+# velox-kit = { version = "0.5.4", features = ["tokio", "swash", "custom-shader"] }
+# velox-kit = { version = "0.5.4", features = ["gpu-interop"] }
 
 # 移动端 / WebAssembly 极简软光栅包体（关闭 default-features，按需加 "gpu" 或 "winit"）
-# velox-kit = { version = "0.5.3", default-features = false, features = ["component"] }
+# velox-kit = { version = "0.5.4", default-features = false, features = ["component"] }
 ```
 
 ### 常用 Feature 一览
