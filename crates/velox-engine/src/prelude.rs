@@ -26,7 +26,7 @@ pub use crate::automation::{
     compute_engine_frame_checksum, AutomationResult, AutomationSession, EventRecorder,
     EventReplayer, RecordedEvent, RecordedStep, ReplayReport, SemanticAction, SemanticQuery,
 };
-pub use crate::damage::DamageTracker;
+pub use crate::damage::{DamageTracker, ScrollBlitHint, ScrollBlitPlan};
 #[cfg(feature = "frame-metrics")]
 pub use crate::devtools::FramePerfSnapshot;
 pub use crate::devtools::{

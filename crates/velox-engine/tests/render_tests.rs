@@ -505,3 +505,149 @@ fn test_ttf_kerning_and_text_layout_cache() {
         }
     }
 }
+
+/// 回归验证：带 1px 边框 + 圆角 + `overflow_hidden` 的容器在嵌套滚动视口与底部状态栏时，
+/// 1) 所有子元素严格裁剪到边框内缘（CSS padding-box 语义：`r - bw`），绝不反咬四角 1px 蓝色圆角边框；
+/// 2) 嵌套 `scrollable_auto` 视口保留与父容器共享的顶部两圆角（行号槽与首行高亮不漏方角），
+///    同时在底部与状态栏分隔线交界处保持 100% 锐利直角（绝不裁出暗缺口）；
+/// 3) Software 与 wgpu GPU 后端像素级一致。
+#[test]
+fn test_rounded_bordered_container_with_nested_scroll_clip_preserves_border_and_corners() {
+    struct RoundedScrollCard;
+    impl View for RoundedScrollCard {
+        fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+            let canvas_bg = Color::rgb(12, 14, 18);
+            let card_bg = Color::rgb(24, 27, 34);
+            let gutter_bg = Color::rgb(140, 148, 165);
+            let active_row_bg = Color::rgb(160, 110, 60);
+            let border_blue = Color::rgb(48, 130, 246);
+            let divider_col = Color::rgb(52, 58, 70);
+
+            let mut scroll_inner = div().id(202).flex_col().w_full().h(200);
+            // 模拟 CodeEditor 全高左侧行号槽背景
+            scroll_inner = scroll_inner.child(cx, div().pos(0, 0).w(44).h(200).bg(gutter_bg));
+            // 首行全宽激活背景（触及顶左与顶右两圆角）
+            scroll_inner = scroll_inner.child(cx, div().w_full().h(20).bg(active_row_bg));
+
+            let scroll_vp = div()
+                .id(201)
+                .flex_col()
+                .w_full()
+                .h(94)
+                .scrollable_auto()
+                .child(cx, scroll_inner);
+
+            let status_bar = div().w_full().h(23).bg(gutter_bg);
+
+            let card = div()
+                .id(200)
+                .flex_col()
+                .w(180)
+                .h(120)
+                .p(1)
+                .rounded(8)
+                .border(1, border_blue)
+                .bg(card_bg)
+                .overflow_hidden()
+                .child(cx, scroll_vp)
+                .child(cx, div().w_full().h(1).bg(divider_col))
+                .child(cx, status_bar);
+
+            div()
+                .size_full()
+                .p(20)
+                .bg(canvas_bg)
+                .child(cx, card)
+                .into_element(cx)
+        }
+    }
+
+    let mut engine = VeloxEngine::new(220, 160);
+    let _ = engine.mount_root(RoundedScrollCard);
+    engine.step_frame();
+
+    let vp = engine.viewport_region();
+    let ops = engine.cached_draw_ops();
+    let mut fb = vec![Rgba8888::from_color(Color::BLACK); 220 * 160];
+    rasterize_region(ops, vp, 0, 0, 220, &mut fb);
+
+    let px = |x: usize, y: usize| fb[y * 220 + x].to_color();
+    let canvas_bg = Color::rgb(12, 14, 18);
+    let gutter_bg = Color::rgb(140, 148, 165);
+
+    // 卡片位于 (20, 20)..(200, 140)，外圆角 r=8，边框 1px 蓝色
+    // 1. 四角最外角像素必须保持纯粹外部画布底色，绝不允许子矩形方角漏出
+    for &(cx, cy) in &[(20, 20), (199, 20), (20, 139), (199, 139)] {
+        assert_eq!(
+            px(cx, cy),
+            canvas_bg,
+            "outer corner ({cx},{cy}) must remain canvas_bg without child corner bleed"
+        );
+    }
+
+    // 2. 四角 45° 圆弧外缘边框像素（距离圆心 ≈ r - 0.5 = 7.5，沿对角线距角点约 8 - 7.5/sqrt(2) ≈ 2.7px -> 偏移 2）
+    //    必须呈现明显蓝色边框（B 通道远高于 R 通道），证明行号槽/首行高亮/状态栏均未反覆盖 1px 蓝色圆角边框
+    for &(bx, by) in &[(22, 22), (197, 22), (22, 137), (197, 137)] {
+        let c = px(bx, by);
+        assert!(
+            c.b() > c.r().saturating_add(40) && c.b() >= 140,
+            "corner border pixel ({bx},{by}) must stay vibrant blue, got {c:?}"
+        );
+    }
+
+    // 3. 滚动视口底左角（紧邻水平分隔线上方 y = 20 + 1 + 94 - 1 = 114, x = 21）
+    //    必须保持 100% 锐利行号槽颜色，绝不能因为继承顶部圆角而在底左角误切圆弧缺口
+    assert_eq!(
+        px(21, 114),
+        gutter_bg,
+        "bottom-left of gutter above divider must stay sharp (no rounded notch)"
+    );
+    // 状态栏顶左角（紧邻水平分隔线下方 y = 20 + 1 + 94 + 1 = 116, x = 21）同样必须 100% 锐利
+    assert_eq!(
+        px(21, 116),
+        gutter_bg,
+        "top-left of status bar below divider must stay sharp"
+    );
+
+    // 4. 若本机具备 GPU，同样验证 wgpu 离屏渲染的四角像素完整性
+    #[cfg(feature = "gpu")]
+    {
+        let mut off = velox_engine::renderers::wgpu::WgpuOffscreenRenderer::new(220, 160);
+        if off.ensure_gpu() {
+            assert!(off.render_draw_ops_scaled(ops, vp, 1.0));
+            let gpx = |x: usize, y: usize| {
+                let i = (y * 220 + x) * 4;
+                Color::rgba(
+                    off.rgba_buffer[i],
+                    off.rgba_buffer[i + 1],
+                    off.rgba_buffer[i + 2],
+                    off.rgba_buffer[i + 3],
+                )
+            };
+            for &(cx, cy) in &[(20, 20), (199, 20), (20, 139), (199, 139)] {
+                assert_eq!(
+                    gpx(cx, cy),
+                    canvas_bg,
+                    "GPU outer corner ({cx},{cy}) must remain canvas_bg"
+                );
+            }
+            for &(bx, by) in &[(22, 22), (197, 22), (22, 137), (197, 137)] {
+                let c = gpx(bx, by);
+                assert!(
+                    c.b() > c.r().saturating_add(40) && c.b() >= 140,
+                    "GPU corner border pixel ({bx},{by}) must stay vibrant blue, got {c:?}"
+                );
+            }
+            assert_eq!(
+                gpx(21, 114),
+                gutter_bg,
+                "GPU bottom-left of gutter above divider must stay sharp"
+            );
+            assert_eq!(
+                gpx(21, 116),
+                gutter_bg,
+                "GPU top-left of status bar below divider must stay sharp"
+            );
+        }
+    }
+}

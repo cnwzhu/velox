@@ -236,7 +236,18 @@ impl WaylandSurfaceDriver {
                 }
             }
             DesktopRenderBackend::Software => {
+                core.set_scroll_blit_enabled(true);
                 let pixels = &mut self.slots[slot_idx].pixels;
+                if slot_age == 1 && (sf - 1.0).abs() < 0.001 {
+                    if let Some(plan) = core.last_scroll_blit().cloned() {
+                        crate::renderers::software::SoftwareRenderer::apply_scroll_blit(
+                            plan.blit,
+                            pixels,
+                            dst_stride,
+                        );
+                        raster_regions = plan.dirty.as_slice().to_vec();
+                    }
+                }
                 for reg in &raster_regions {
                     clear_transparent_region(pixels, dst_stride, self.height, sf, *reg);
                     core.rasterize_strip(*reg, 0, 0, dst_stride, pixels);

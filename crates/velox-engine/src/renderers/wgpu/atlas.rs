@@ -129,6 +129,8 @@ pub(crate) struct GlyphAtlas {
     lcd_subpixel: bool,
     packer: GuillotinePacker,
     entries: HashMap<(char, u16, u8), GlyphAtlasEntry>,
+    /// 图集重置/扩容代数，供 `TextLayoutCache` 的预打包字形切片 O(1) 校验 UV 有效性。
+    pub(crate) generation: u64,
     /// ASCII `0x20..=0x7E`（95 字符）`O(1)` 快速查表缓存（16px 与 32px 两档离散基准字号，专供画布 Zoom Font Lock 通道）。
     ascii_16: [Option<GlyphAtlasEntry>; 95],
     ascii_32: [Option<GlyphAtlasEntry>; 95],
@@ -167,21 +169,25 @@ impl GlyphAtlas {
             lcd_subpixel,
             packer: GuillotinePacker::new(size, size),
             entries: HashMap::with_capacity(256),
+            generation: 1,
             ascii_16: [None; 95],
             ascii_32: [None; 95],
         }
     }
 
     pub(crate) fn reset_or_grow(&mut self, device: &wgpu::Device) -> bool {
+        let next_gen = self.generation.wrapping_add(1).max(1);
         let next_size = (self.width * 2).min(GLYPH_ATLAS_MAX_SIZE);
         self.entries.clear();
         self.ascii_16 = [None; 95];
         self.ascii_32 = [None; 95];
         if next_size > self.width {
             *self = Self::new(device, next_size, self.lcd_subpixel);
+            self.generation = next_gen;
             true
         } else {
             self.packer.reset(self.width, self.height);
+            self.generation = next_gen;
             false
         }
     }

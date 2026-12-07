@@ -709,6 +709,12 @@ impl MotionCache {
             })
     }
 
+    /// 当前是否存在活跃的退场幽灵快照。
+    #[inline]
+    pub fn has_active_ghosts(&self) -> bool {
+        self.ghosts.iter().any(|g| g.active_exiting)
+    }
+
     /// 当前占用的过渡动画槽位数量（用于容量监控与测试）。
     #[inline]
     pub fn transition_count(&self) -> usize {

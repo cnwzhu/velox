@@ -3030,3 +3030,242 @@ fn test_ai_node_graph_pulse_visibility_and_frame_rate_stability() {
         assert!(has_live_hud, "DevTools HUD metrics line must update live to Path: L2");
     }
 }
+
+/// 回归验证：`CodeEditor` 聚焦态（蓝色圆角边框 + 左侧行号槽 + 顶部高亮行 + 底部状态栏）
+/// 四角外缘零方角溢出、四角 1px 蓝色弧线完整连续，且行号槽底端与状态栏顶端的平接交界保持锐利直角。
+#[test]
+fn test_gallery_code_editor_rounded_corners_and_border_integrity() {
+    let (mut engine, root) = create_desktop_app(DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT);
+    engine.view_mut(root).unwrap().active_story = GalleryStory::Editor;
+    engine.view_mut(root).unwrap().editor_focused = true;
+    settle_entrance(&mut engine);
+
+    let ed_op = engine
+        .cached_draw_ops()
+        .iter()
+        .find(|op| op.id == Some(320))
+        .expect("expected CodeEditor root DrawOp id=320")
+        .bounds;
+    assert!(ed_op.w > 200 && ed_op.h > 200, "unexpected editor bounds {ed_op:?}");
+
+    let w = DEFAULT_DESKTOP_WIDTH as usize;
+    let h = DEFAULT_DESKTOP_HEIGHT as usize;
+    let vp = engine.viewport_region();
+    let ops = engine.cached_draw_ops();
+    let mut fb = vec![Rgba8888::from_color(Color::BLACK); w * h];
+    rasterize_region(ops, vp, 0, 0, w, &mut fb);
+
+    let x0 = ed_op.x as usize;
+    let y0 = ed_op.y as usize;
+    let x1 = (ed_op.right() - 1) as usize;
+    let y1 = (ed_op.bottom() - 1) as usize;
+
+    // 采样编辑器紧外侧画布背景色
+    let bg_outside = fb[(y0 - 2) * w + (x0 + 20)].to_color();
+    let check_corners = |label: &str, px: &dyn Fn(usize, usize) -> Color| {
+        // 1. 四角最外角像素必须严格等于外部画布底色，绝无方角溢出
+        for &(cx, cy) in &[(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            assert_eq!(
+                px(cx, cy),
+                bg_outside,
+                "{label}: outer corner ({cx},{cy}) must match outer canvas {bg_outside:?}"
+            );
+        }
+        // 2. 四角 45° 圆弧处（r=6 -> 对角线偏移 1..=2）必须存在清晰蓝色聚焦边框像素
+        for &(bx, by) in &[
+            (x0 + 2, y0 + 2),
+            (x1 - 2, y0 + 2),
+            (x0 + 2, y1 - 2),
+            (x1 - 2, y1 - 2),
+        ] {
+            let best_blue = (0..=1)
+                .flat_map(|dy| (0..=1).map(move |dx| (dx, dy)))
+                .map(|(dx, dy)| {
+                    let sx = if bx < x0 + 10 { x0 + 1 + dx } else { x1 - 1 - dx };
+                    let sy = if by < y0 + 10 { y0 + 1 + dy } else { y1 - 1 - dy };
+                    px(sx, sy)
+                })
+                .max_by_key(|c| c.b().saturating_sub(c.r()))
+                .unwrap();
+            assert!(
+                best_blue.b() > best_blue.r().saturating_add(30),
+                "{label}: corner near ({bx},{by}) lost blue rounded border (best={best_blue:?})"
+            );
+        }
+    };
+
+    check_corners("software", &|x, y| fb[y * w + x].to_color());
+
+    let write_bmp_rgba = |path: &str, width: usize, height: usize, rgba: &[u8]| {
+        let row_stride = (width * 3 + 3) & !3;
+        let pixel_bytes = row_stride * height;
+        let file_size = 54 + pixel_bytes;
+        let mut buf = Vec::with_capacity(file_size);
+        buf.extend_from_slice(b"BM");
+        buf.extend_from_slice(&(file_size as u32).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&54u32.to_le_bytes());
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(&(width as i32).to_le_bytes());
+        buf.extend_from_slice(&(-(height as i32)).to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&24u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+        buf.extend_from_slice(&2835i32.to_le_bytes());
+        buf.extend_from_slice(&2835i32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let pad = row_stride - width * 3;
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y * width + x) * 4;
+                buf.push(rgba[i + 2]);
+                buf.push(rgba[i + 1]);
+                buf.push(rgba[i]);
+            }
+            buf.resize(buf.len() + pad, 0);
+        }
+        std::fs::write(path, buf).unwrap();
+    };
+
+    let dump_editor_views = |dump_dir: &str, tag: &str, rgba: &[u8]| {
+        let _ = std::fs::create_dir_all(dump_dir);
+        let patch = 28usize;
+        let scale = 8usize;
+        let gap = 16usize;
+        let cw = patch * scale * 2 + gap * 3;
+        let ch = patch * scale * 2 + gap * 3;
+        let mut out = vec![0u8; cw * ch * 4];
+        for p in out.chunks_exact_mut(4) {
+            p.copy_from_slice(&[24, 24, 28, 255]);
+        }
+        let regions = [
+            (x0.saturating_sub(4), y0.saturating_sub(4), gap, gap),
+            (x1 + 5 - patch, y0.saturating_sub(4), gap * 2 + patch * scale, gap),
+            (x0.saturating_sub(4), y1 + 5 - patch, gap, gap * 2 + patch * scale),
+            (x1 + 5 - patch, y1 + 5 - patch, gap * 2 + patch * scale, gap * 2 + patch * scale),
+        ];
+        for &(sx0, sy0, dx0, dy0) in &regions {
+            for py in 0..patch {
+                for px in 0..patch {
+                    let si = ((sy0 + py) * w + (sx0 + px)) * 4;
+                    let pix = &rgba[si..si + 4];
+                    for zy in 0..scale {
+                        for zx in 0..scale {
+                            let di = ((dy0 + py * scale + zy) * cw + (dx0 + px * scale + zx)) * 4;
+                            out[di..di + 4].copy_from_slice(pix);
+                        }
+                    }
+                }
+            }
+        }
+        write_bmp_rgba(&format!("{dump_dir}/editor_corners_{tag}_8x.bmp"), cw, ch, &out);
+
+        let ew = (ed_op.w as usize) + 16;
+        let eh = (ed_op.h as usize) + 16;
+        let mut full_crop = vec![0u8; ew * eh * 4];
+        for py in 0..eh {
+            for px in 0..ew {
+                let si = ((y0 - 8 + py) * w + (x0 - 8 + px)) * 4;
+                let di = (py * ew + px) * 4;
+                full_crop[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+            }
+        }
+        write_bmp_rgba(&format!("{dump_dir}/editor_full_{tag}.bmp"), ew, eh, &full_crop);
+    };
+
+    if let Ok(dump_dir) = std::env::var("VELOX_DUMP_EDITOR_CORNERS") {
+        let mut sw_rgba = vec![0u8; w * h * 4];
+        for (i, px) in fb.iter().enumerate() {
+            let c = px.to_color();
+            sw_rgba[i * 4] = c.r();
+            sw_rgba[i * 4 + 1] = c.g();
+            sw_rgba[i * 4 + 2] = c.b();
+            sw_rgba[i * 4 + 3] = 255;
+        }
+        dump_editor_views(&dump_dir, "software", &sw_rgba);
+    }
+
+    // 同步验证 GPU (wgpu) 离屏渲染的四角像素完整性
+    {
+        use velox_kit::core::renderers::wgpu::WgpuOffscreenRenderer;
+        let mut off = WgpuOffscreenRenderer::new(w, h);
+        if off.ensure_gpu() {
+            assert!(off.render_draw_ops_scaled(ops, vp, 1.0));
+            check_corners("gpu", &|x, y| {
+                let i = (y * w + x) * 4;
+                Color::rgba(
+                    off.rgba_buffer[i],
+                    off.rgba_buffer[i + 1],
+                    off.rgba_buffer[i + 2],
+                    off.rgba_buffer[i + 3],
+                )
+            });
+            if let Ok(dump_dir) = std::env::var("VELOX_DUMP_EDITOR_CORNERS") {
+                dump_editor_views(&dump_dir, "gpu", &off.rgba_buffer);
+            }
+        }
+        // 额外验证 150% HiDPI（sf = 1.5，Windows 常见缩放比例）下圆角边框的完整性
+        let sf = 1.5f32;
+        let pw = ((w as f32) * sf).round() as usize;
+        let ph = ((h as f32) * sf).round() as usize;
+        let mut off15 = WgpuOffscreenRenderer::new(pw, ph);
+        if off15.ensure_gpu() {
+            assert!(off15.render_draw_ops_scaled(ops, vp, sf));
+            let px0 = ((ed_op.x as f32) * sf).round() as usize;
+            let py0 = ((ed_op.y as f32) * sf).round() as usize;
+            let px1 = ((ed_op.right() as f32) * sf).round() as usize - 1;
+            let py1 = ((ed_op.bottom() as f32) * sf).round() as usize - 1;
+            let gpx15 = |x: usize, y: usize| {
+                let i = (y * pw + x) * 4;
+                Color::rgba(
+                    off15.rgba_buffer[i],
+                    off15.rgba_buffer[i + 1],
+                    off15.rgba_buffer[i + 2],
+                    off15.rgba_buffer[i + 3],
+                )
+            };
+            let bg15 = gpx15(px0 + 30, py0 - 3);
+            for &(cx, cy) in &[(px0, py0), (px1, py0), (px0, py1), (px1, py1)] {
+                assert_eq!(
+                    gpx15(cx, cy),
+                    bg15,
+                    "gpu@1.5x: outer corner ({cx},{cy}) must match outer canvas {bg15:?}"
+                );
+            }
+            if let Ok(dump_dir) = std::env::var("VELOX_DUMP_EDITOR_CORNERS") {
+                let patch = 40usize;
+                let scale = 6usize;
+                let gap = 16usize;
+                let cw = patch * scale * 2 + gap * 3;
+                let ch = patch * scale * 2 + gap * 3;
+                let mut out = vec![0u8; cw * ch * 4];
+                for p in out.chunks_exact_mut(4) {
+                    p.copy_from_slice(&[24, 24, 28, 255]);
+                }
+                let regions = [
+                    (px0.saturating_sub(6), py0.saturating_sub(6), gap, gap),
+                    (px1 + 7 - patch, py0.saturating_sub(6), gap * 2 + patch * scale, gap),
+                    (px0.saturating_sub(6), py1 + 7 - patch, gap, gap * 2 + patch * scale),
+                    (px1 + 7 - patch, py1 + 7 - patch, gap * 2 + patch * scale, gap * 2 + patch * scale),
+                ];
+                for &(sx0, sy0, dx0, dy0) in &regions {
+                    for py in 0..patch {
+                        for px in 0..patch {
+                            let si = ((sy0 + py) * pw + (sx0 + px)) * 4;
+                            let pix = &off15.rgba_buffer[si..si + 4];
+                            for zy in 0..scale {
+                                for zx in 0..scale {
+                                    let di = ((dy0 + py * scale + zy) * cw + (dx0 + px * scale + zx)) * 4;
+                                    out[di..di + 4].copy_from_slice(pix);
+                                }
+                            }
+                        }
+                    }
+                }
+                write_bmp_rgba(&format!("{dump_dir}/editor_corners_gpu15_6x.bmp"), cw, ch, &out);
+            }
+        }
+    }
+}

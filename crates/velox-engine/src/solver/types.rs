@@ -273,6 +273,7 @@ pub(crate) struct SubViewPass4Entry {
     pub bounds: Region,
     pub parent_clip: Region,
     pub parent_clip_radius: u8,
+    pub parent_clip_corners: u8,
     pub opacity: u8,
     pub offset: (i16, i16),
     pub subpx_q4: (i8, i8),
@@ -316,6 +317,16 @@ impl SubViewPass4Cache {
         self.pod_parents.clear();
         self.blocked_pods.clear();
         self.reuse_enabled = false;
+    }
+
+    #[inline]
+    pub fn shrink_to_fit(&mut self) {
+        let op_cap = self.prev_raw_ops.len().saturating_add(64);
+        let hit_cap = self.prev_hits.len().saturating_add(32);
+        self.prev_raw_ops.shrink_to(op_cap);
+        self.prev_hits.shrink_to(hit_cap);
+        self.next_entries.shrink_to(self.prev_entries.len().saturating_add(8));
+        self.blocked_pods.shrink_to(self.pod_parents.len().saturating_add(8));
     }
 
     /// 进入 Pass 4 前准备本帧复用状态，并将本帧脏 `SubView` 及其全部祖先标记为不可复用。

@@ -332,6 +332,349 @@ impl DamageTracker {
     }
 }
 
+/// 单个滚动容器的帧间纯像素平移提示（供软件光栅器 `copy_within` 搬移未变化像素，零额外内存）。
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrollBlitHint {
+    /// 发生纯平移的裁剪视口区域（逻辑像素）。
+    pub clip: Region,
+    /// 内容像素水平平移量（内容左移为负，右移为正）。
+    pub dx: i16,
+    /// 内容像素垂直平移量（内容上移/向下滚动为负，内容下移为正）。
+    pub dy: i16,
+}
+
+/// 软件光栅器滚动 Blit 执行计划：先对 `blit.clip` 执行 `(dx, dy)` 内存搬移，再仅光栅 `dirty` 增量脏区。
+#[derive(Clone, Debug, Default)]
+pub struct ScrollBlitPlan {
+    pub blit: ScrollBlitHint,
+    pub dirty: SmallVec<Region, 8>,
+}
+
+/// 检测单滚动容器纯位移帧，基于前后两帧 `DrawOp` 精确求解滚动 Blit 后的最小补绘脏区。
+///
+/// 数学完备性保证：凡在 `blit.clip` 存留带内未与平移后上一帧完全等价的图元（如悬停变色行、
+/// 固定浮层、新露出边缘、裁剪边界变化、渐变/阴影圆角进入等）都会自动进入 `plan.dirty` 重绘，
+/// 确保像素输出与全量重绘 100% 逐像素等价；若仍需重绘面积 ≥ 60% 裁剪区则放弃 Blit 返回 `None`。
+pub(crate) fn compute_scroll_blit_plan(
+    prev_ops: &[DrawOp<'_>],
+    curr_ops: &[DrawOp<'_>],
+    blit: ScrollBlitHint,
+    viewport: Region,
+) -> Option<ScrollBlitPlan> {
+    let clip = blit.clip.intersect(viewport);
+    if clip.is_empty() || (blit.dx == 0 && blit.dy == 0) || (blit.dx != 0 && blit.dy != 0) {
+        return None;
+    }
+    if blit.dx.abs() >= clip.w || blit.dy.abs() >= clip.h || clip.area() < 4096 {
+        return None;
+    }
+    // 禁止包含离屏滤镜/混合图层/旋转变换/矢量画布或视口固定圆角遮罩相交滚动区，确保整块像素平移 100% 精确
+    let has_complex = |ops: &[DrawOp<'_>]| {
+        ops.iter().any(|op| {
+            let eff = op.effective_damage_bounds();
+            if eff.intersect(clip).is_empty() {
+                return false;
+            }
+            // 圆角裁剪遮罩固定在视口坐标上，不能随矩形像素直接平移；受圆角裁剪影响的滚动安全回退普通重绘
+            if op.clip_radius > 0 {
+                return true;
+            }
+            let encloses_clip = op.bounds.x <= clip.x
+                && op.bounds.right() >= clip.right()
+                && op.bounds.y <= clip.y
+                && op.bounds.bottom() >= clip.bottom();
+            matches!(
+                op.payload,
+                crate::motion::DrawPayload::PushLayer(_)
+                    | crate::motion::DrawPayload::PopLayer
+                    | crate::motion::DrawPayload::SceneCanvas(_)
+                    | crate::motion::DrawPayload::Vector(_)
+                    | crate::motion::DrawPayload::ExternalTexture(_)
+            ) || matches!(
+                op.payload,
+                crate::motion::DrawPayload::Quad { rounded, .. } if rounded > 0 && encloses_clip
+            ) || matches!(
+                op.payload,
+                crate::motion::DrawPayload::StyledQuad(sq)
+                    if sq.transform.is_some()
+                        || !sq.blend_mode.is_normal()
+                        || !matches!(sq.paint, crate::paint::Paint::Solid(_))
+                        || (!sq.radii.is_zero() && encloses_clip)
+            )
+        })
+    };
+    if has_complex(prev_ops) || has_complex(curr_ops) {
+        return None;
+    }
+
+    let (exposed, surv) = if blit.dy < 0 {
+        let strip_h = -blit.dy;
+        (
+            Region::new(clip.x, clip.bottom().saturating_sub(strip_h), clip.w, strip_h),
+            Region::new(clip.x, clip.y, clip.w, clip.h.saturating_sub(strip_h)),
+        )
+    } else if blit.dy > 0 {
+        let strip_h = blit.dy;
+        (
+            Region::new(clip.x, clip.y, clip.w, strip_h),
+            Region::new(clip.x, clip.y.saturating_add(strip_h), clip.w, clip.h.saturating_sub(strip_h)),
+        )
+    } else if blit.dx < 0 {
+        let strip_w = -blit.dx;
+        (
+            Region::new(clip.right().saturating_sub(strip_w), clip.y, strip_w, clip.h),
+            Region::new(clip.x, clip.y, clip.w.saturating_sub(strip_w), clip.h),
+        )
+    } else {
+        let strip_w = blit.dx;
+        (
+            Region::new(clip.x, clip.y, strip_w, clip.h),
+            Region::new(clip.x.saturating_add(strip_w), clip.y, clip.w.saturating_sub(strip_w), clip.h),
+        )
+    };
+    if surv.is_empty() {
+        return None;
+    }
+
+    #[inline]
+    fn shift_reg(r: Region, dx: i16, dy: i16) -> Region {
+        Region::new(r.x.saturating_add(dx), r.y.saturating_add(dy), r.w, r.h)
+    }
+
+    #[inline]
+    fn op_in_surv_after_shift(op: &DrawOp<'_>, blit: ScrollBlitHint, clip: Region, surv: Region) -> bool {
+        let eff = op.effective_damage_bounds();
+        if eff.intersect(clip).is_empty() {
+            return true;
+        }
+        // 跨满整条滚动轴的背景/直边阴影保留参与比对
+        let spans_axis = if blit.dy != 0 {
+            eff.y <= clip.y && eff.bottom() >= clip.bottom()
+        } else {
+            eff.x <= clip.x && eff.right() >= clip.right()
+        };
+        if spans_axis {
+            return true;
+        }
+        !shift_reg(eff, blit.dx, blit.dy).intersect(surv).is_empty()
+    }
+
+    #[inline]
+    fn op_touches_surv_or_outside(op: &DrawOp<'_>, clip: Region, surv: Region) -> bool {
+        let eff = op.effective_damage_bounds();
+        if eff.intersect(clip).is_empty() {
+            return true;
+        }
+        !eff.intersect(surv).is_empty()
+    }
+
+    #[inline]
+    fn ops_match_under_scroll(
+        prev: &DrawOp<'_>,
+        curr: &DrawOp<'_>,
+        blit: ScrollBlitHint,
+        clip: Region,
+        surv: Region,
+    ) -> bool {
+        // 先比廉价整型字段（id / clip_radius / subpx_q4 / 几何），绝大多数不匹配 2 周期早退，避免无谓比对文本字节
+        if prev.id != curr.id
+            || prev.clip_radius != curr.clip_radius
+            || prev.subpx_q4 != curr.subpx_q4
+            || prev.bounds.w != curr.bounds.w
+        {
+            return false;
+        }
+        let p_eff = prev.effective_damage_bounds();
+        let c_eff = curr.effective_damage_bounds();
+        let p_out = p_eff.intersect(clip).is_empty();
+        let c_out = c_eff.intersect(clip).is_empty();
+        if p_out && c_out {
+            return prev.bounds == curr.bounds
+                && prev.clip == curr.clip
+                && prev.payload == curr.payload;
+        }
+        if p_out != c_out {
+            return false;
+        }
+        // 情况 A：普通随滚动容器一起平移的内部图元
+        let bounds_shifted = prev.bounds.x.saturating_add(blit.dx) == curr.bounds.x
+            && prev.bounds.y.saturating_add(blit.dy) == curr.bounds.y
+            && prev.bounds.h == curr.bounds.h;
+        if bounds_shifted {
+            let clip_ok = (prev.clip == curr.clip && prev.clip.intersect(clip) == prev.clip)
+                || shift_reg(prev.clip, blit.dx, blit.dy).intersect(surv)
+                    == curr.clip.intersect(surv);
+            if clip_ok {
+                return prev.payload == curr.payload;
+            }
+        }
+        // 情况 B：完全横跨滚动视口轴的纯平背景或直边阴影（平移后存留带内像素 100% 不变）
+        if blit.dy != 0
+            && prev.bounds.x == curr.bounds.x
+            && prev.clip == curr.clip
+            && prev.payload == curr.payload
+        {
+            match curr.payload {
+                crate::motion::DrawPayload::Quad {
+                    bg,
+                    bg_grad,
+                    border_color,
+                    rounded,
+                    border_width,
+                } => {
+                    let bw = (border_width & 0x7F) as i16;
+                    let is_soft_shadow = border_color.a() == 0 && bw > 0;
+                    if is_soft_shadow {
+                        let safe = (rounded as i16)
+                            .saturating_add(bw.saturating_mul(2))
+                            .saturating_add(4);
+                        if prev.bounds.y.saturating_add(safe) <= surv.y
+                            && prev.bounds.bottom().saturating_sub(safe) >= surv.bottom()
+                            && curr.bounds.y.saturating_add(safe) <= surv.y
+                            && curr.bounds.bottom().saturating_sub(safe) >= surv.bottom()
+                        {
+                            return true;
+                        }
+                    } else if bg == bg_grad && bw == 0 {
+                        let r = rounded as i16;
+                        if prev.bounds.y.saturating_add(r) <= surv.y
+                            && prev.bounds.bottom().saturating_sub(r) >= surv.bottom()
+                            && curr.bounds.y.saturating_add(r) <= surv.y
+                            && curr.bounds.bottom().saturating_sub(r) >= surv.bottom()
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    let mut tracker = DamageTracker::new();
+    tracker.add_region(exposed);
+
+    const WINDOW: usize = 64;
+    let mut pi = 0usize;
+    let mut ci = 0usize;
+    while pi < prev_ops.len() && ci < curr_ops.len() {
+        if !op_in_surv_after_shift(&prev_ops[pi], blit, clip, surv) {
+            pi += 1;
+            continue;
+        }
+        if !op_touches_surv_or_outside(&curr_ops[ci], clip, surv) {
+            ci += 1;
+            continue;
+        }
+        if ops_match_under_scroll(&prev_ops[pi], &curr_ops[ci], blit, clip, surv) {
+            pi += 1;
+            ci += 1;
+            continue;
+        }
+
+        // 在滑动窗口内寻找重同步点（跳过顶/底滚出或滚入的整行指令）
+        let ins_offset = (1..=WINDOW.min(curr_ops.len() - ci - 1))
+            .find(|&k| ops_match_under_scroll(&prev_ops[pi], &curr_ops[ci + k], blit, clip, surv));
+        let del_offset = (1..=WINDOW.min(prev_ops.len() - pi - 1))
+            .find(|&k| ops_match_under_scroll(&prev_ops[pi + k], &curr_ops[ci], blit, clip, surv));
+
+        match (ins_offset, del_offset) {
+            (Some(k_ins), Some(k_del)) if k_ins <= k_del => {
+                for k in 0..k_ins {
+                    let eff = curr_ops[ci + k].effective_damage_bounds();
+                    if eff.intersect(clip).is_empty() {
+                        tracker.add_region(eff);
+                    } else {
+                        tracker.add_region(eff.intersect(surv));
+                    }
+                }
+                ci += k_ins;
+            }
+            (Some(k_ins), None) => {
+                for k in 0..k_ins {
+                    let eff = curr_ops[ci + k].effective_damage_bounds();
+                    if eff.intersect(clip).is_empty() {
+                        tracker.add_region(eff);
+                    } else {
+                        tracker.add_region(eff.intersect(surv));
+                    }
+                }
+                ci += k_ins;
+            }
+            (_, Some(k_del)) => {
+                for k in 0..k_del {
+                    if op_in_surv_after_shift(&prev_ops[pi + k], blit, clip, surv) {
+                        let eff = prev_ops[pi + k].effective_damage_bounds();
+                        if eff.intersect(clip).is_empty() {
+                            tracker.add_region(eff);
+                        } else {
+                            tracker.add_region(shift_reg(eff, blit.dx, blit.dy).intersect(surv));
+                        }
+                    }
+                }
+                pi += k_del;
+            }
+            (None, None) => {
+                let p_eff = prev_ops[pi].effective_damage_bounds();
+                let c_eff = curr_ops[ci].effective_damage_bounds();
+                if p_eff.intersect(clip).is_empty() {
+                    tracker.add_region(p_eff);
+                } else {
+                    tracker.add_region(shift_reg(p_eff, blit.dx, blit.dy).intersect(surv));
+                }
+                if c_eff.intersect(clip).is_empty() {
+                    tracker.add_region(c_eff);
+                } else {
+                    tracker.add_region(c_eff.intersect(surv));
+                }
+                pi += 1;
+                ci += 1;
+            }
+        }
+    }
+    while pi < prev_ops.len() {
+        if op_in_surv_after_shift(&prev_ops[pi], blit, clip, surv) {
+            let eff = prev_ops[pi].effective_damage_bounds();
+            if eff.intersect(clip).is_empty() {
+                tracker.add_region(eff);
+            } else {
+                tracker.add_region(shift_reg(eff, blit.dx, blit.dy).intersect(surv));
+            }
+        }
+        pi += 1;
+    }
+    while ci < curr_ops.len() {
+        if op_touches_surv_or_outside(&curr_ops[ci], clip, surv) {
+            let eff = curr_ops[ci].effective_damage_bounds();
+            if eff.intersect(clip).is_empty() {
+                tracker.add_region(eff);
+            } else {
+                tracker.add_region(eff.intersect(surv));
+            }
+        }
+        ci += 1;
+    }
+
+    // 校验滚动 Blit 净收益：若补绘面积仍超过滚动区 60%，回退常规脏区光栅（避免白做 memmove）
+    let mut dirty_in_clip_area: i64 = 0;
+    for &r in tracker.regions() {
+        dirty_in_clip_area += r.intersect(clip).area() as i64;
+    }
+    if dirty_in_clip_area * 10 >= (clip.area() as i64) * 6 {
+        return None;
+    }
+
+    Some(ScrollBlitPlan {
+        blit: ScrollBlitHint {
+            clip,
+            dx: blit.dx,
+            dy: blit.dy,
+        },
+        dirty: tracker.regions,
+    })
+}
+
 /// 计算两个矩形合并后的面积膨胀代价：$\text{Area}(A \cup B) - \text{Area}(A) - \text{Area}(B)$。
 #[inline]
 pub fn merge_expansion_cost(a: Region, b: Region) -> i32 {

@@ -76,6 +76,14 @@ impl Default for GestureConfig {
 /// 引擎内置作用域快捷键表容量。
 pub const ENGINE_KEYMAP_CAP: usize = 64;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct ScrollViewportTrack {
+    pub(super) id: u32,
+    pub(super) clip: Region,
+    pub(super) horizontal: bool,
+    pub(super) offset: i16,
+}
+
 /// Velox 核心渲染与事件调度引擎。
 pub struct VeloxEngine {
     pool: PodPool,
@@ -86,7 +94,12 @@ pub struct VeloxEngine {
     prev_snapshots: SmallVec<DrawOpSnapshot, MAX_DRAW_OPS>,
     cached_ops_buf: std::vec::Vec<DrawOp<'static>>,
     cached_hits_buf: std::vec::Vec<HitRegion<'static>>,
+    scratch_ops_buf: std::vec::Vec<DrawOp<'static>>,
+    scratch_hits_buf: std::vec::Vec<HitRegion<'static>>,
     subview_pass4_cache: crate::solver::SubViewPass4Cache,
+    prev_scroll_viewports: SmallVec<ScrollViewportTrack, 4>,
+    last_scroll_blit: Option<crate::damage::ScrollBlitPlan>,
+    scroll_blit_enabled: bool,
     cached_ops_ptr: *const DrawOp<'static>,
     cached_ops_len: u32,
     cached_hits_ptr: *const HitRegion<'static>,
@@ -121,6 +134,7 @@ pub struct VeloxEngine {
     ime_preedit: ImePreedit,
     ime_enabled: bool,
     first_frame: bool,
+    viewport_dirty: bool,
     interaction_dirty: bool,
     has_pressed_hit: bool,
     drag_fired_on_down: bool,
@@ -158,7 +172,12 @@ impl VeloxEngine {
             prev_snapshots: SmallVec::new(),
             cached_ops_buf: std::vec::Vec::new(),
             cached_hits_buf: std::vec::Vec::new(),
+            scratch_ops_buf: std::vec::Vec::new(),
+            scratch_hits_buf: std::vec::Vec::new(),
             subview_pass4_cache: crate::solver::SubViewPass4Cache::default(),
+            prev_scroll_viewports: SmallVec::new(),
+            last_scroll_blit: None,
+            scroll_blit_enabled: false,
             cached_ops_ptr: core::ptr::null(),
             cached_ops_len: 0,
             cached_hits_ptr: core::ptr::null(),
@@ -193,6 +212,7 @@ impl VeloxEngine {
             ime_preedit: ImePreedit::empty(),
             ime_enabled: false,
             first_frame: true,
+            viewport_dirty: false,
             interaction_dirty: false,
             has_pressed_hit: false,
             drag_fired_on_down: false,
@@ -444,10 +464,13 @@ impl VeloxEngine {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn cache_ops_and_hits_into<'a>(
         arena: &crate::arena::ScratchArena,
-        ops: &mut [DrawOp<'a>],
-        hits: &[HitRegion<'a>],
+        ops: SmallVec<DrawOp<'a>, MAX_DRAW_OPS>,
+        hits: SmallVec<HitRegion<'a>, MAX_HIT_REGIONS>,
+        already_occluded: bool,
         cached_ops_buf: &mut std::vec::Vec<DrawOp<'static>>,
         cached_hits_buf: &mut std::vec::Vec<HitRegion<'static>>,
+        scratch_ops_buf: &mut std::vec::Vec<DrawOp<'static>>,
+        scratch_hits_buf: &mut std::vec::Vec<HitRegion<'static>>,
         cached_ops_ptr: &mut *const DrawOp<'static>,
         cached_ops_len: &mut u32,
         cached_hits_ptr: &mut *const HitRegion<'static>,
@@ -456,29 +479,43 @@ impl VeloxEngine {
         frame_cached: &mut bool,
         last_arena_used_bytes: &mut u32,
     ) {
-        precompute_occlusion_clips(ops);
+        let mut ops = ops;
+        if !already_occluded {
+            precompute_occlusion_clips(ops.as_mut_slice());
+        }
         {
-            cached_ops_buf.clear();
-            // SAFETY: `ops` 与 `hits` 内引用的 `StrRef` / `SpriteSource` / `DivInteractivity` 均驻留于
-            // `self.frame_scope.arena()`（或 `'static`），且 `invalidate_frame_cache()` 在任何 `arena.rewind()`
-            // 之前清空 `cached_ops_buf` / `cached_hits_buf`，从而在 Pass-4-Only 帧中彻底避免向 `Bump` 重复分配内存。
-            let static_ops: &[DrawOp<'static>] = unsafe {
-                core::slice::from_raw_parts(ops.as_ptr() as *const DrawOp<'static>, ops.len())
-            };
-            cached_ops_buf.extend_from_slice(static_ops);
+            // 零拷贝 Ping-Pong 交换：`ops` / `hits` 本帧已直接写入复用堆缓冲，
+            // 直接 O(1) 指针交换至 `cached_*_buf`，旧缓冲清空归还 `scratch_*_buf` 供下一帧零分配复用。
+            let mut ops_vec: std::vec::Vec<DrawOp<'static>> =
+                unsafe { core::mem::transmute(ops.into_vec()) };
+            core::mem::swap(cached_ops_buf, &mut ops_vec);
+            ops_vec.clear();
+            *scratch_ops_buf = ops_vec;
             *cached_ops_ptr = cached_ops_buf.as_ptr();
             *cached_ops_len = cached_ops_buf.len() as u32;
 
-            cached_hits_buf.clear();
-            let static_hits: &[HitRegion<'static>] = unsafe {
-                core::slice::from_raw_parts(hits.as_ptr() as *const HitRegion<'static>, hits.len())
-            };
-            cached_hits_buf.extend_from_slice(static_hits);
+            let mut hits_vec: std::vec::Vec<HitRegion<'static>> =
+                unsafe { core::mem::transmute(hits.into_vec()) };
+            core::mem::swap(cached_hits_buf, &mut hits_vec);
+            hits_vec.clear();
+            *scratch_hits_buf = hits_vec;
             *cached_hits_ptr = cached_hits_buf.as_ptr();
             *cached_hits_len = cached_hits_buf.len() as u32;
             *frame_cached = true;
             *last_arena_used_bytes = arena.used_bytes() as u32;
         }
+    }
+
+    /// 主动回收引擎内部在峰值大页/长列表之后残留的多余堆缓冲容量（保持当前帧缓存完整可用）。
+    pub fn trim_idle_memory(&mut self) {
+        let ops_target = self.cached_ops_buf.len().saturating_add(64);
+        let hits_target = self.cached_hits_buf.len().saturating_add(32);
+        self.scratch_ops_buf.clear();
+        self.scratch_ops_buf.shrink_to(ops_target);
+        self.scratch_hits_buf.clear();
+        self.scratch_hits_buf.shrink_to(hits_target);
+        self.prev_snapshots.shrink_to(ops_target);
+        self.subview_pass4_cache.shrink_to_fit();
     }
 
     #[inline(always)]
@@ -655,14 +692,35 @@ impl VeloxEngine {
         self.viewport
     }
 
-    /// 调整视口尺寸（触发全屏重绘）。
+    /// 开关软件光栅滚动 Blit 计划生成（默认关闭以保证 GPU 路径零额外开销；软件后端按需开启）。
+    #[inline]
+    pub fn set_scroll_blit_enabled(&mut self, enabled: bool) {
+        self.scroll_blit_enabled = enabled;
+        if !enabled {
+            self.last_scroll_blit = None;
+        }
+    }
+
+    /// 返回最近一帧由 Pass-4-Only 单容器纯滚动推导出的零分配滚动 Blit 计划（供软件光栅器跳过整视口重绘）。
+    #[inline]
+    pub fn last_scroll_blit(&self) -> Option<&crate::damage::ScrollBlitPlan> {
+        self.last_scroll_blit.as_ref()
+    }
+
+    /// 调整视口尺寸（仅失效布局与 Pass-4 缓存，保留未脏视图的 `Element` 树以跳过全量 `View::render()` 重建）。
     pub fn resize(&mut self, width: i16, height: i16) {
         let new_vp = Region::new(0, 0, width, height);
         if new_vp != self.viewport {
             self.viewport = new_vp;
-            self.first_frame = true;
-            self.invalidate_layout_cache();
-            self.pool.mark_all_dirty();
+            self.viewport_dirty = true;
+            {
+                self.last_scroll_blit = None;
+                self.prev_scroll_viewports.clear();
+                self.subview_pass4_cache.clear();
+            }
+            self.invalidate_frame_cache();
+            self.cached_layout_ptr = core::ptr::null_mut();
+            self.pool.invalidate_all_cached_layouts();
         }
     }
 
@@ -872,6 +930,7 @@ impl VeloxEngine {
             return true;
         }
         self.first_frame
+            || self.viewport_dirty
             || self.interaction_dirty
             || self.frame_scope.frame_requested.get()
             || self.pool.has_dirty()

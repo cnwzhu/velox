@@ -80,6 +80,7 @@ impl VeloxEngine {
         self.pool.flush_signal_dirty_pods();
 
         if !self.first_frame
+            && !self.viewport_dirty
             && !self.interaction_dirty
             && !self.frame_scope.frame_requested.get()
             && !self.pool.has_dirty()
@@ -93,13 +94,14 @@ impl VeloxEngine {
             return self.damage.regions();
         };
 
-        let record_diff = !self.first_frame;
+        let record_diff = !self.first_frame && !self.viewport_dirty;
         self.interaction.focus_ring_color = self.frame_scope.theme().ring;
         let interaction = self.interaction;
 
         // Pass-4-Only 快径与完整布局慢径均拆分为独立 `#[inline(never)]` 子函数，
         // 让外层调度函数 `step_frame_dt` 保持极小栈帧，彻底消除快路径上 ~10 KiB 的双份大栈帧叠加。
         if !self.first_frame
+            && !self.viewport_dirty
             && !self.pool.has_dirty()
             && !self.frame_scope.frame_requested.get()
             && !self.cached_layout_ptr.is_null()
@@ -120,11 +122,21 @@ impl VeloxEngine {
         interaction: crate::solver::InteractionState,
         record_diff: bool,
     ) {
+        {
+            self.last_scroll_blit = None;
+        }
         // 判断是否可在 ScratchArena 中增量保留未脏的 SubView Element 树与 LayoutNode 树：
         // `PodPool` 已按槽位精确追踪 `cx.request_frame()`（`STATE_FLAG_NEEDS_NEXT_FRAME`），
         // 因此只要脏视图已入队（`pool.has_dirty()`），即便子视图包含连续动画（如闪烁光标 / Spinner），
         // 依然可以保留未脏的根视图与兄弟子视图缓存，仅原地局部重排该动画子视图！
-        const SUBVIEW_RETAIN_WATERMARK: usize = 32 * 1024 * 1024;
+        const SUBVIEW_RETAIN_WATERMARK: usize = 8 * 1024 * 1024;
+
+        // 若引擎中已无任何存活的旧 LayoutNode（例如刚执行 resize() 已清零 cached_layout_ptr 与所有槽位 cached_layout），
+        // 在检查水印前 O(1) 独立归零布局临时池（layout_bump），在不触动主池干净 Element 树的前提下释放全部旧 LayoutNode，
+        // 保证 12,000+ 节点连续拖拽 resize 无限帧零重渲染、零内存累积。
+        if self.cached_layout_ptr.is_null() && !self.pool.has_any_cached_layout() {
+            self.frame_scope.arena_mut().reset_layout_arena();
+        }
 
         let frame_requested = self.frame_scope.frame_requested.get();
         let can_retain_subviews = if !self.first_frame
@@ -183,8 +195,19 @@ impl VeloxEngine {
             .pool
             .render_pod_in_arena(root_id, &mut self.frame_scope)
         {
-            let mut ops: SmallVec<DrawOp<'_>, MAX_DRAW_OPS> = SmallVec::new();
-            let mut hits: SmallVec<HitRegion<'_>, MAX_HIT_REGIONS> = SmallVec::new();
+            let (mut ops, mut hits): (
+                SmallVec<DrawOp<'_>, MAX_DRAW_OPS>,
+                SmallVec<HitRegion<'_>, MAX_HIT_REGIONS>,
+            ) = {
+                let mut o = core::mem::take(&mut self.scratch_ops_buf);
+                o.clear();
+                let mut h = core::mem::take(&mut self.scratch_hits_buf);
+                h.clear();
+                (
+                    SmallVec::from_vec(unsafe { core::mem::transmute(o) }),
+                    SmallVec::from_vec(unsafe { core::mem::transmute(h) }),
+                )
+            };
             let in_place_ok = can_try_in_place
                 && try_relayout_dirty_subviews_in_place(
                     arena,
@@ -271,13 +294,20 @@ impl VeloxEngine {
                 ops.as_slice(),
                 record_diff,
             );
+            {
+                self.prev_scroll_viewports =
+                    Self::collect_scroll_viewports(hits.as_slice(), &self.motion);
+            }
             // 将本帧求解并预计算遮挡裁剪后的 DrawOp 与 HitRegion 切片缓存，供后续条带光栅化与 O(1) 命中测试零拷贝复用
             Self::cache_ops_and_hits_into(
                 arena,
-                ops.as_mut_slice(),
-                hits.as_slice(),
+                ops,
+                hits,
+                false,
                 &mut self.cached_ops_buf,
                 &mut self.cached_hits_buf,
+                &mut self.scratch_ops_buf,
+                &mut self.scratch_hits_buf,
                 &mut self.cached_ops_ptr,
                 &mut self.cached_ops_len,
                 &mut self.cached_hits_ptr,
@@ -290,12 +320,70 @@ impl VeloxEngine {
 
         self.record_frame_arena_telemetry();
 
-        if self.first_frame {
+        if self.first_frame || self.viewport_dirty {
             self.damage.add_region(self.viewport);
             self.first_frame = false;
+            self.viewport_dirty = false;
         }
         self.interaction_dirty = false;
         self.pool.clear_dirty();
+    }
+
+    fn collect_scroll_viewports(
+        hits: &[HitRegion<'_>],
+        motion: &crate::motion::MotionCache,
+    ) -> SmallVec<super::ScrollViewportTrack, 4> {
+        let mut out: SmallVec<super::ScrollViewportTrack, 4> = SmallVec::new();
+        for h in hits {
+            if let Some((sid, _max_s)) = h.scroll_target {
+                let clip = h.bounds.intersect(h.clip);
+                if clip.is_empty() {
+                    continue;
+                }
+                if out.as_slice().iter().any(|e| e.id == sid) {
+                    continue;
+                }
+                let _ = out.push(super::ScrollViewportTrack {
+                    id: sid,
+                    clip,
+                    horizontal: h.scroll_horizontal,
+                    offset: motion.scroll_offset(sid),
+                });
+            }
+        }
+        out
+    }
+
+    fn detect_single_scroll_blit(
+        prev: &SmallVec<super::ScrollViewportTrack, 4>,
+        curr: &SmallVec<super::ScrollViewportTrack, 4>,
+    ) -> Option<crate::damage::ScrollBlitHint> {
+        if prev.len() != curr.len() || curr.is_empty() {
+            return None;
+        }
+        let mut changed: Option<crate::damage::ScrollBlitHint> = None;
+        for (p, c) in prev.as_slice().iter().zip(curr.as_slice().iter()) {
+            if p.id != c.id || p.clip != c.clip || p.horizontal != c.horizontal {
+                return None;
+            }
+            let delta = c.offset.saturating_sub(p.offset);
+            if delta != 0 {
+                if changed.is_some() {
+                    return None;
+                }
+                let (dx, dy) = if c.horizontal {
+                    (delta.saturating_neg(), 0)
+                } else {
+                    (0, delta.saturating_neg())
+                };
+                changed = Some(crate::damage::ScrollBlitHint {
+                    clip: c.clip,
+                    dx,
+                    dy,
+                });
+            }
+        }
+        changed
     }
 
     /// 独立隔离栈帧的 Pass-4-Only 快路径，避免与全量求解分支的 `SmallVec` 缓冲叠加导致 MCU 栈峰翻倍。
@@ -312,8 +400,19 @@ impl VeloxEngine {
         let _ = self.frame_scope.arena().take_truncation_count();
         {
             let arena = self.frame_scope.arena();
-            let mut ops: SmallVec<DrawOp<'_>, MAX_DRAW_OPS> = SmallVec::new();
-            let mut hits: SmallVec<HitRegion<'_>, MAX_HIT_REGIONS> = SmallVec::new();
+            let (mut ops, mut hits): (
+                SmallVec<DrawOp<'_>, MAX_DRAW_OPS>,
+                SmallVec<HitRegion<'_>, MAX_HIT_REGIONS>,
+            ) = {
+                let mut o = core::mem::take(&mut self.scratch_ops_buf);
+                o.clear();
+                let mut h = core::mem::take(&mut self.scratch_hits_buf);
+                h.clear();
+                (
+                    SmallVec::from_vec(unsafe { core::mem::transmute(o) }),
+                    SmallVec::from_vec(unsafe { core::mem::transmute(h) }),
+                )
+            };
             {
                 let scroll_hash = self.motion.scroll_state_hash();
                 self.subview_pass4_cache
@@ -332,6 +431,7 @@ impl VeloxEngine {
                 )
             };
             self.dropped_draw_ops = self.dropped_draw_ops.saturating_add(dropped);
+            self.tree_temp_mark = arena.save_temp_mark() as u32;
             self.fast_paint_count = self.fast_paint_count.wrapping_add(1);
             #[cfg(feature = "frame-metrics")]
             {
@@ -346,12 +446,41 @@ impl VeloxEngine {
                 ops.as_slice(),
                 record_diff,
             );
+            let already_occluded = {
+                let curr_scrolls = Self::collect_scroll_viewports(hits.as_slice(), &self.motion);
+                let blit_hint = if self.scroll_blit_enabled
+                    && record_diff
+                    && !self.motion.has_active_ghosts()
+                    && !self.cached_ops_buf.is_empty()
+                {
+                    Self::detect_single_scroll_blit(&self.prev_scroll_viewports, &curr_scrolls)
+                } else {
+                    None
+                };
+                self.prev_scroll_viewports = curr_scrolls;
+                if let Some(blit) = blit_hint {
+                    crate::renderers::software::precompute_occlusion_clips(ops.as_mut_slice());
+                    self.last_scroll_blit = crate::damage::compute_scroll_blit_plan(
+                        &self.cached_ops_buf,
+                        ops.as_slice(),
+                        blit,
+                        self.viewport,
+                    );
+                    true
+                } else {
+                    self.last_scroll_blit = None;
+                    false
+                }
+            };
             Self::cache_ops_and_hits_into(
                 arena,
-                ops.as_mut_slice(),
-                hits.as_slice(),
+                ops,
+                hits,
+                already_occluded,
                 &mut self.cached_ops_buf,
                 &mut self.cached_hits_buf,
+                &mut self.scratch_ops_buf,
+                &mut self.scratch_hits_buf,
                 &mut self.cached_ops_ptr,
                 &mut self.cached_ops_len,
                 &mut self.cached_hits_ptr,
@@ -375,7 +504,7 @@ impl VeloxEngine {
         self.interaction.focus_ring_color = self.frame_scope.theme().ring;
         let interaction = self.interaction;
 
-        if !self.pool.has_dirty() && !self.cached_layout_ptr.is_null() {
+        if !self.viewport_dirty && !self.pool.has_dirty() && !self.cached_layout_ptr.is_null() {
             self.run_pass4_only_frame(interaction, false);
             return;
         }
@@ -389,7 +518,11 @@ impl VeloxEngine {
         root_id: PodId,
         interaction: crate::solver::InteractionState,
     ) {
-        const SUBVIEW_RETAIN_WATERMARK: usize = 32 * 1024 * 1024;
+        const SUBVIEW_RETAIN_WATERMARK: usize = 8 * 1024 * 1024;
+
+        if self.cached_layout_ptr.is_null() && !self.pool.has_any_cached_layout() {
+            self.frame_scope.arena_mut().reset_layout_arena();
+        }
 
         let can_retain_subviews = if !self.first_frame
             && self.tree_temp_mark > 0
@@ -441,8 +574,19 @@ impl VeloxEngine {
             .pool
             .render_pod_in_arena(root_id, &mut self.frame_scope)
         {
-            let mut ops: SmallVec<DrawOp<'_>, MAX_DRAW_OPS> = SmallVec::new();
-            let mut hits: SmallVec<HitRegion<'_>, MAX_HIT_REGIONS> = SmallVec::new();
+            let (mut ops, mut hits): (
+                SmallVec<DrawOp<'_>, MAX_DRAW_OPS>,
+                SmallVec<HitRegion<'_>, MAX_HIT_REGIONS>,
+            ) = {
+                let mut o = core::mem::take(&mut self.scratch_ops_buf);
+                o.clear();
+                let mut h = core::mem::take(&mut self.scratch_hits_buf);
+                h.clear();
+                (
+                    SmallVec::from_vec(unsafe { core::mem::transmute(o) }),
+                    SmallVec::from_vec(unsafe { core::mem::transmute(h) }),
+                )
+            };
             let in_place_ok = can_try_in_place
                 && try_relayout_dirty_subviews_in_place(
                     arena,
@@ -523,10 +667,13 @@ impl VeloxEngine {
             self.ops_cursor_mark = arena.save_mark() as u32;
             Self::cache_ops_and_hits_into(
                 arena,
-                ops.as_mut_slice(),
-                hits.as_slice(),
+                ops,
+                hits,
+                false,
                 &mut self.cached_ops_buf,
                 &mut self.cached_hits_buf,
+                &mut self.scratch_ops_buf,
+                &mut self.scratch_hits_buf,
                 &mut self.cached_ops_ptr,
                 &mut self.cached_ops_len,
                 &mut self.cached_hits_ptr,
@@ -586,6 +733,7 @@ impl VeloxEngine {
             return;
         }
         if !self.frame_cached
+            || self.viewport_dirty
             || self.cached_ops_len == 0
             || self.pool.has_external_dirty()
             || self.interaction_dirty
@@ -595,6 +743,7 @@ impl VeloxEngine {
             if self.first_frame {
                 self.first_frame = false;
             }
+            self.viewport_dirty = false;
             self.pool.clear_dirty();
         }
     }

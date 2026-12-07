@@ -628,7 +628,7 @@ fn test_gpu_incremental_instance_upload_and_dirty_readback() {
     let _ = off.render_draw_ops(&ops, vp, 1, &[vp]);
     let full_upload = off.last_uploaded_instance_bytes();
     let full_readback = off.last_readback_bytes();
-    assert_eq!(full_upload, 2001 * 192);
+    assert_eq!(full_upload, 2001 * 64);
     assert!(full_readback >= width * height * 4);
 
     // 2. 静止帧：零实例上传
@@ -649,8 +649,8 @@ fn test_gpu_incremental_instance_upload_and_dirty_readback() {
     let _ = off.render_draw_ops(&ops, vp, 1, &[dirty_a]);
     assert_eq!(
         off.last_uploaded_instance_bytes(),
-        192,
-        "changing 1 primitive out of 2001 must upload only 192 bytes"
+        64,
+        "changing 1 primitive out of 2001 must upload only 64 bytes"
     );
     let partial_readback = off.last_readback_bytes();
     assert!(

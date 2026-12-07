@@ -119,6 +119,77 @@ impl SoftwareRenderer {
         self.repaint_buffer_type = repaint_buffer_type;
     }
 
+    /// 对持久帧缓冲内指定滚动裁剪区执行零分配原地行搬移（`copy_within`），保留未变化像素供滚动 Blit 复用。
+    pub fn apply_scroll_blit<P: Copy>(
+        blit: crate::damage::ScrollBlitHint,
+        buffer: &mut [P],
+        pixel_stride: usize,
+    ) {
+        if pixel_stride == 0 || buffer.is_empty() || (blit.dx == 0 && blit.dy == 0) {
+            return;
+        }
+        let buf_w = pixel_stride.min(i16::MAX as usize) as i16;
+        let buf_h = (buffer.len() / pixel_stride).min(i16::MAX as usize) as i16;
+        let clip = blit.clip.intersect(Region::new(0, 0, buf_w, buf_h));
+        if clip.is_empty() || blit.dx.abs() >= clip.w || blit.dy.abs() >= clip.h {
+            return;
+        }
+        let x0 = clip.x as usize;
+        let y0 = clip.y as usize;
+        let w = clip.w as usize;
+        let h = clip.h as usize;
+
+        if blit.dy != 0 {
+            let shift = blit.dy.unsigned_abs() as usize;
+            let copy_rows = h - shift;
+            if blit.dy < 0 {
+                // 内容上移：从顶向下逐行搬移（dst_y < src_y，行间无覆盖冲突）
+                for r in 0..copy_rows {
+                    let src_off = (y0 + r + shift) * pixel_stride + x0;
+                    let dst_off = (y0 + r) * pixel_stride + x0;
+                    buffer.copy_within(src_off..(src_off + w), dst_off);
+                }
+            } else {
+                // 内容下移：从底向上逐行搬移（dst_y > src_y，行间无覆盖冲突）
+                for r in (0..copy_rows).rev() {
+                    let src_off = (y0 + r) * pixel_stride + x0;
+                    let dst_off = (y0 + r + shift) * pixel_stride + x0;
+                    buffer.copy_within(src_off..(src_off + w), dst_off);
+                }
+            }
+        } else if blit.dx != 0 {
+            let shift = blit.dx.unsigned_abs() as usize;
+            let copy_cols = w - shift;
+            for r in 0..h {
+                let row_off = (y0 + r) * pixel_stride + x0;
+                if blit.dx < 0 {
+                    buffer.copy_within((row_off + shift)..(row_off + w), row_off);
+                } else {
+                    buffer.copy_within(row_off..(row_off + copy_cols), row_off + shift);
+                }
+            }
+        }
+    }
+
+    /// 优先执行滚动 Blit 像素搬移并仅光栅化最小增量脏区；若当前帧无可用滚动计划或非复用缓冲，则自动回退常规脏区渲染。
+    pub fn render_with_scroll_blit<P: PixelFormat>(
+        &mut self,
+        ops: &[DrawOp<'_>],
+        fallback_dirty: &[Region],
+        scroll_plan: Option<&crate::damage::ScrollBlitPlan>,
+        buffer: &mut [P],
+        pixel_stride: usize,
+    ) {
+        if self.repaint_buffer_type == RepaintBufferType::ReusedBuffer {
+            if let Some(plan) = scroll_plan {
+                Self::apply_scroll_blit(plan.blit, buffer, pixel_stride);
+                self.render(ops, plan.dirty.as_slice(), buffer, pixel_stride);
+                return;
+            }
+        }
+        self.render(ops, fallback_dirty, buffer, pixel_stride);
+    }
+
     /// 将当前帧脏区渲染至目标像素切片 `buffer`（行跨度为 `pixel_stride`，`std` 下自动启用多核条带并行光栅化）。
     pub fn render<P: PixelFormat>(
         &mut self,

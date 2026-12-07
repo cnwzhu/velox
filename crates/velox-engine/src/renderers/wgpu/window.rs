@@ -831,12 +831,13 @@ impl WgpuWindowRenderer {
         self.last_acquire_us
     }
 
-    /// 后台化或内存压力时主动释放全部空闲离屏纹理、持久渲染目标与 SVG 遮罩显存。
+    /// 后台化或内存压力时主动释放全部空闲离屏纹理、持久渲染目标、滚动暂存纹理与 SVG 遮罩显存。
     #[inline]
     pub fn trim_gpu_memory(&mut self) {
         self.persistent_target = None;
         self.persistent_valid = false;
         self.renderer.trim_gpu_memory();
+        self.renderer.trim_idle_memory();
     }
 
     /// 启用或禁用窗口级持久渲染目标局部重绘（默认开启；关闭后立刻释放持久纹理显存）。
@@ -920,7 +921,9 @@ impl WgpuWindowRenderer {
                 dimension: wgpu::TextureDimension::D2,
                 format: self.surface_config.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1014,27 +1017,50 @@ impl WgpuWindowRenderer {
             == SurfacePresentOutcome::Presented
     }
 
-    /// 专供宿主窗口在提交 `VeloxEngine::cached_draw_ops()`（已由引擎完成前向遮挡预裁剪）时调用，
-    /// 避免 GPU 侧对整屏 `ops` 重复构建 `SpatialOcclusionGrid`。
+    /// 专供宿主窗口提交已预遮挡裁剪的 `cached_draw_ops()` 并支持 GPU `Scroll-Blit` 滚动像素复用。
     #[cfg_attr(not(feature = "winit"), allow(dead_code))]
-    pub(crate) fn render_cached_ops_dirty_status(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_cached_ops_dirty_scroll_status(
         &mut self,
         ops: &[DrawOp<'_>],
         viewport: Region,
         scale_factor: f32,
         clear: Color,
         dirty_regions: &[Region],
+        scroll_plan: Option<&crate::damage::ScrollBlitPlan>,
     ) -> SurfacePresentOutcome {
         self.renderer.set_ops_pre_occluded(true);
-        let outcome = self.render_scaled_with_clear_dirty_status(
+        let outcome = self.render_scaled_with_clear_dirty_scroll_status(
             ops,
             viewport,
             scale_factor,
             clear,
             dirty_regions,
+            scroll_plan,
         );
         self.renderer.set_ops_pre_occluded(false);
         outcome
+    }
+
+    /// 面向窗口 Swapchain 的 GPU `Scroll-Blit` 滚动像素复用 + 局部增量重绘提交入口。
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scaled_with_clear_dirty_scroll_status(
+        &mut self,
+        ops: &[DrawOp<'_>],
+        viewport: Region,
+        scale_factor: f32,
+        clear: Color,
+        dirty_regions: &[Region],
+        scroll_plan: Option<&crate::damage::ScrollBlitPlan>,
+    ) -> SurfacePresentOutcome {
+        self.render_scaled_with_clear_dirty_inner(
+            ops,
+            viewport,
+            scale_factor,
+            clear,
+            dirty_regions,
+            scroll_plan,
+        )
     }
 
     /// 面向窗口 Swapchain 的带精确状态回传提交入口（区分 `Presented` / `Occluded` / `RetryableFailure` 防止窗口被遮挡时后台空转）：
@@ -1048,6 +1074,26 @@ impl WgpuWindowRenderer {
         scale_factor: f32,
         clear: Color,
         dirty_regions: &[Region],
+    ) -> SurfacePresentOutcome {
+        self.render_scaled_with_clear_dirty_inner(
+            ops,
+            viewport,
+            scale_factor,
+            clear,
+            dirty_regions,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_scaled_with_clear_dirty_inner(
+        &mut self,
+        ops: &[DrawOp<'_>],
+        viewport: Region,
+        scale_factor: f32,
+        clear: Color,
+        dirty_regions: &[Region],
+        scroll_plan: Option<&crate::damage::ScrollBlitPlan>,
     ) -> SurfacePresentOutcome {
         let frame = match self.acquire_surface_texture_status() {
             Ok(tex) => tex,
@@ -1125,7 +1171,7 @@ impl WgpuWindowRenderer {
             && vp_area > 0
             && !dirty_regions.is_empty()
             && dirty_area > 0
-            && dirty_area.saturating_mul(10) <= vp_area.saturating_mul(6)
+            && (scroll_plan.is_some() || dirty_area.saturating_mul(10) <= vp_area.saturating_mul(6))
             && has_opaque_bg
             && !has_layers_or_blend
             && !has_scene_canvas;
@@ -1136,11 +1182,10 @@ impl WgpuWindowRenderer {
 
         if can_use_persistent {
             self.ensure_persistent_target();
-            let (_, p_view, p_bg, _, _) = self.persistent_target.as_ref().unwrap();
+            let (p_tex, p_view, p_bg, _, _) = self.persistent_target.as_ref().unwrap();
             if self.persistent_valid {
-                // 稳态 ReusedBuffer：在持久主纹理上局部 Scissor 重绘，并在同一 CommandEncoder 末尾经 1:1 `textureLoad` 全屏 Blit 上屏
-                // （规避 NVIDIA RTX DX12 `CopyTextureRegion` 在两张 `RENDER_ATTACHMENT` 间拷屏时的 DCC 压缩瓦片 1px 错位）。
-                let used_partial = self.renderer.render_to_view_dirty_with_blit(
+                // 稳态 ReusedBuffer：在持久主纹理上按需执行 GPU Scroll-Blit + 局部 Scissor 重绘，并在同一 CommandEncoder 末尾 1:1 上屏
+                let used_partial = self.renderer.render_to_view_dirty_with_scroll_blit(
                     &self.device,
                     &self.queue,
                     ops,
@@ -1150,7 +1195,9 @@ impl WgpuWindowRenderer {
                     w,
                     h,
                     dirty_regions,
+                    scroll_plan.map(|p| (p_tex, p)),
                     clear_color,
+                    None,
                     Some((p_bg, &frame_view)),
                 );
                 self.persistent_valid = true;

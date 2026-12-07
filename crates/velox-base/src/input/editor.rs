@@ -1110,10 +1110,16 @@ impl<'a> Widget<'a> for CodeEditor<'a> {
                         snap.line_count
                     )
                 };
+                let has_h_divider = divider_color != Color::TRANSPARENT;
+                let status_bar_h = if has_h_divider {
+                    (status_h - 1).max(16)
+                } else {
+                    status_h.max(16)
+                };
                 let status = div()
                     .flex_row()
                     .w_full()
-                    .h((status_h - 1).max(16))
+                    .h(status_bar_h)
                     .px(10)
                     .items_center()
                     .justify_between()
@@ -1132,7 +1138,7 @@ impl<'a> Widget<'a> for CodeEditor<'a> {
                             .color(muted_color)
                             .nowrap(),
                     );
-                if divider_color != Color::TRANSPARENT {
+                if has_h_divider {
                     root = root.child(cx, div().w_full().h(1).bg(divider_color));
                 }
                 root = root.child(cx, status);
@@ -1449,10 +1455,16 @@ impl<'a> Widget<'a> for CodeEditor<'a> {
         root = root.child(cx, lines_viewport);
 
         if self.show_status_bar {
+            let has_h_divider = divider_color != Color::TRANSPARENT;
+            let status_bar_h = if has_h_divider {
+                (status_h - 1).max(16)
+            } else {
+                status_h.max(16)
+            };
             let status = div()
                 .flex_row()
                 .w_full()
-                .h((status_h - 1).max(16))
+                .h(status_bar_h)
                 .px(10)
                 .items_center()
                 .justify_between()
@@ -1481,7 +1493,7 @@ impl<'a> Widget<'a> for CodeEditor<'a> {
                     .color(muted_color)
                     .nowrap(),
                 );
-            if divider_color != Color::TRANSPARENT {
+            if has_h_divider {
                 root = root.child(cx, div().w_full().h(1).bg(divider_color));
             }
             root = root.child(cx, status);

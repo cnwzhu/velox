@@ -759,6 +759,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppHandler {
                         slot.pending_gpu_damage.clear();
                         slot.pending_gpu_full_repaint = true;
                         slot.gpu_memory_trimmed = true;
+                        slot.core.trim_idle_memory();
                         if let Some(gpu_surf) = &mut slot.gpu_surface {
                             gpu_surf.trim_gpu_memory();
                         }

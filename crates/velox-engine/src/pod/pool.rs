@@ -542,6 +542,27 @@ impl PodPool {
         }
     }
 
+    /// 仅失效所有槽位中缓存的 `LayoutNode` 指针与布局边界标记，保留已缓存的 `Element` 树与 `LAYOUT_FLAG_HAS_SUBVIEWS` 位。
+    ///
+    /// 用于视口尺寸变更（`resize`）：由于 `View::render()` 不依赖视口尺寸，可跳过所有未脏视图的 `View::render()` 重建，
+    /// 直接基于驻留在 `ScratchArena` 中的现有 `Element` 树按新视口重新执行 4-Pass 布局求解。
+    #[inline]
+    pub fn invalidate_all_cached_layouts(&self) {
+        for slot in self.slots.iter() {
+            slot.cached_layout.set(core::ptr::null_mut());
+            slot.layout_flags
+                .set(slot.layout_flags.get() & LAYOUT_FLAG_HAS_SUBVIEWS);
+        }
+    }
+
+    /// 是否存在任一在用槽位仍持有未失效的 `cached_layout` 指针（用于判断是否可安全独立归零 `layout_bump`）。
+    #[inline]
+    pub fn has_any_cached_layout(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.occupied() && !s.cached_layout.get().is_null())
+    }
+
     /// 将所有在用槽位标记为脏并失效其 `Element` 与 `LayoutNode` 缓存（当视口尺寸、主题或安全区域变更时调用）。
     pub fn mark_all_dirty(&mut self) {
         for (idx, slot) in self.slots.iter_mut().enumerate() {

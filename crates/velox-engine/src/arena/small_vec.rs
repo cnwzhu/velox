@@ -60,6 +60,24 @@ impl<T, const N: usize> SmallVec<T, N> {
         self.inner.as_mut_slice()
     }
 
+    /// 在 `std` 环境下零拷贝复用既有 `Vec<T>` 容量构造 `SmallVec`（消除高频帧临时堆分配）。
+    #[inline]
+    pub fn from_vec(inner: std::vec::Vec<T>) -> Self {
+        Self { inner }
+    }
+
+    /// 在 `std` 环境下零拷贝取回底层 `Vec<T>`（供双缓冲复用或交换，避免整帧拷贝与释放）。
+    #[inline]
+    pub fn into_vec(self) -> std::vec::Vec<T> {
+        self.inner
+    }
+
+    /// 在 `std` 环境下回收多余堆容量至不高于 `min_cap`。
+    #[inline]
+    pub fn shrink_to(&mut self, min_cap: usize) {
+        self.inner.shrink_to(min_cap);
+    }
+
     /// 在指定索引插入一个元素（后续元素右移）。
     #[inline]
     pub fn insert(&mut self, index: usize, value: T) -> bool {

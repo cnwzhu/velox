@@ -510,20 +510,17 @@ fn draw_ttf_glyph<P: PixelFormat>(
         let g_reg = Region::new(gx, gy, g.width as i16, g.height as i16);
         let g_clip = clip.intersect(g_reg);
         if !g_clip.is_empty() {
+            let span_w = (g_clip.w as usize).min(g.width);
+            let bmp_x0 = (g_clip.x - gx) as usize;
+            let dst_x0 = (g_clip.x - origin_x) as usize;
             for py in g_clip.y..g_clip.bottom() {
                 let row_offset = ((py - origin_y) as usize) * stride;
-                let bmp_y = (py - gy) as usize;
-                let bmp_row = bmp_y * g.width;
-                for px in g_clip.x..g_clip.right() {
-                    let bmp_x = (px - gx) as usize;
-                    if let Some(&cov) = g.bitmap.get(bmp_row + bmp_x) {
-                        if cov > 0 {
-                            let dst_idx = row_offset + ((px - origin_x) as usize);
-                            if let Some(dst) = target.get_mut(dst_idx) {
-                                *dst = dst.blend(color, cov);
-                            }
-                        }
-                    }
+                let bmp_row = ((py - gy) as usize) * g.width + bmp_x0;
+                if let (Some(mask_slice), Some(dst_slice)) = (
+                    g.bitmap.get(bmp_row..(bmp_row + span_w)),
+                    target.get_mut((row_offset + dst_x0)..(row_offset + dst_x0 + span_w)),
+                ) {
+                    P::blend_alpha_mask_span(dst_slice, mask_slice, color);
                 }
             }
         }

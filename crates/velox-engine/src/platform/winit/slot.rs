@@ -287,6 +287,7 @@ impl WinitWindowSlot {
                 self.phys_h
             );
             self.gpu_surface = Some(gpu_surf);
+            self.core.set_scroll_blit_enabled(true);
             self.driver.resize(1, 1);
             self.wl_surface = WlSurface::new();
         self.prev_sw_damage.clear();
@@ -335,6 +336,8 @@ impl WinitWindowSlot {
         if let Some(gpu_surf) = &mut self.gpu_surface {
             let trace = frame_trace_enabled();
             let viewport = self.core.viewport_region();
+            let had_prior_damage =
+                !self.pending_gpu_damage.is_empty() || self.pending_gpu_full_repaint;
             let t_step = Instant::now();
             let curr_damage: Vec<Region> = self.core.step_frame_dt(dt_ms.max(1)).to_vec();
             let step_us = t_step.elapsed().as_micros().min(u32::MAX as u128) as u64;
@@ -382,13 +385,19 @@ impl WinitWindowSlot {
             } else {
                 self.pending_gpu_damage.as_slice()
             };
+            let scroll_plan = if !had_prior_damage && !self.pending_gpu_full_repaint {
+                self.core.last_scroll_blit()
+            } else {
+                None
+            };
             let t_gpu = Instant::now();
-            let outcome = gpu_surf.render_cached_ops_dirty_status(
+            let outcome = gpu_surf.render_cached_ops_dirty_scroll_status(
                 ops,
                 viewport,
                 sf,
                 scene_bg,
                 submit_damage,
+                scroll_plan,
             );
             let gpu_total_us = t_gpu.elapsed().as_micros().min(u32::MAX as u128) as u64;
             let configure_us = gpu_surf.take_last_configure_us();

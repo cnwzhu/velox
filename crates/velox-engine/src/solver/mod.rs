@@ -138,7 +138,7 @@ pub(crate) fn solve_and_flatten_retained_with_pool<
     if let Some(p) = pool {
         p.begin_layout_pass();
     }
-    let root_node = arena.alloc_temp(build_layout_tree_with_pool(
+    let root_node = arena.alloc_layout(build_layout_tree_with_pool(
         arena, root, pool, true, true, false,
     ));
 
@@ -258,7 +258,7 @@ pub(crate) fn try_relayout_dirty_subviews_in_place<'a>(
         let child_non_auto_w = match new_elem {
             Element::Div(d) => {
                 let scroll_horizontal = d.style.flex_dir() == crate::style::FlexDir::Row
-                    && d.grid_cols == 0
+                    && d.grid_cols() == 0
                     && !d.style.flex_wrap();
                 parent_non_auto_w
                     && !matches!(d.style.width, Length::Auto)
@@ -270,12 +270,12 @@ pub(crate) fn try_relayout_dirty_subviews_in_place<'a>(
         let child_non_auto_h = match new_elem {
             Element::Div(d) => {
                 let scroll_horizontal = d.style.flex_dir() == crate::style::FlexDir::Row
-                    && d.grid_cols == 0
+                    && d.grid_cols() == 0
                     && !d.style.flex_wrap();
                 parent_non_auto_h
                     && !matches!(d.style.height, Length::Auto)
                     && !(d.scrollable_max() == Some(i16::MAX) && !scroll_horizontal)
-                    && d.grid_cols == 0
+                    && d.grid_cols() == 0
                     && !d.style.flex_wrap()
                     && !d.items_baseline()
             }
@@ -419,9 +419,9 @@ fn commit_subtree_cache_ptrs(node: &mut LayoutNode<'_, '_>, pool: &crate::pod::P
 /// 直接跳过 `View::render()` 与 Pass 1~3 水平/折行求解，仅在保留的 `LayoutNode` 树上执行 Pass 4 生成最新 `DrawOp` 与 `HitRegion`。
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reflatten_pass4_only<'a, 'b, const MAX_OPS: usize, const MAX_HITS: usize>(
+pub(crate) fn reflatten_pass4_only<'a, const MAX_OPS: usize, const MAX_HITS: usize>(
     arena: &'a ScratchArena,
-    root_node: &mut LayoutNode<'a, 'b>,
+    root_node: &mut LayoutNode<'a, 'a>,
     viewport: Region,
     interaction: InteractionState,
     motion: &mut MotionCache,
@@ -464,6 +464,7 @@ pub(crate) fn reflatten_pass4_only<'a, 'b, const MAX_OPS: usize, const MAX_HITS:
         parent_origin: (0, 0),
         parent_clip: viewport,
         parent_clip_radius: 0,
+        parent_clip_corners: 0,
         opacity: 255,
         offset: (0, 0),
         subpx_q4: (0, 0),
@@ -576,6 +577,18 @@ mod perf_opt_tests {
         n
     }
 
+    fn count_deferred_rows_with_zero_children(node: &LayoutNode<'_, '_>) -> usize {
+        let mut n = usize::from(
+            (node.subview_flags & (SUBVIEW_FLAG_ROOT | NODE_FLAG_DEFERRED_SUBTREE))
+                == NODE_FLAG_DEFERRED_SUBTREE
+                && node.children.is_empty(),
+        );
+        for c in node.children.iter() {
+            n += count_deferred_rows_with_zero_children(c);
+        }
+        n
+    }
+
     #[test]
     fn test_deferred_scroll_rows_materialize_and_l2_relayout() {
         let mut pool = PodPool::new();
@@ -609,12 +622,17 @@ mod perf_opt_tests {
             cache.finish_frame(ops.as_slice(), hits.as_slice());
             assert_eq!(dropped, 0);
 
-            // 视口仅高 240px（约 6 行可见），120 行中绝大多数离屏行必须保持延迟状态
+            // 视口仅高 240px（约 6 行可见），120 行中绝大多数离屏行必须保持延迟状态且零子 LayoutNode 分配
             let root_node = unsafe { &mut *(retained_ptr as *mut LayoutNode<'_, '_>) };
             let deferred_after_f1 = count_deferred_rows(root_node);
+            let zero_child_deferred = count_deferred_rows_with_zero_children(root_node);
             assert!(
                 deferred_after_f1 >= 105,
                 "expected >=105 deferred rows after frame 1, got {deferred_after_f1}"
+            );
+            assert_eq!(
+                zero_child_deferred, deferred_after_f1,
+                "every deferred row must allocate 0 child LayoutNodes prior to Pass 4 materialization"
             );
             assert!(ops.as_slice().iter().any(|op| matches!(
                 op.payload,
@@ -896,6 +914,375 @@ mod perf_opt_tests {
         assert_ne!(a, b);
         assert_eq!(crate::display::measure_text_px("iiii", 14), a);
         assert_eq!(crate::display::measure_text_px("WWWW", 14), b);
+    }
+
+    #[test]
+    fn test_simd_pixel_span_matches_scalar_bit_exact() {
+        use crate::display::{PixelFormat, Rgba8888, Xrgb8888};
+
+        let len = 37; // 覆盖 AVX2 8px 主循环 + 非对齐尾部
+        let fg = Color::rgba(59, 130, 246, 173);
+        let mut mask = Vec::with_capacity(len);
+        for i in 0..len {
+            mask.push(if i % 7 == 0 {
+                0
+            } else {
+                ((i * 29 + 13) & 0xFF) as u8
+            });
+        }
+
+        // 1. Rgba8888 solid span & alpha mask span
+        let mut rgba_simd: Vec<Rgba8888> = (0..len)
+            .map(|i| {
+                Rgba8888::from_color(Color::rgba(
+                    (i * 11) as u8,
+                    (255 - i * 5) as u8,
+                    (i * 7 + 40) as u8,
+                    220,
+                ))
+            })
+            .collect();
+        let mut rgba_scalar = rgba_simd.clone();
+        Rgba8888::blend_solid_span(&mut rgba_simd, fg, 197);
+        for px in &mut rgba_scalar {
+            *px = px.blend(fg, 197);
+        }
+        assert_eq!(
+            rgba_simd, rgba_scalar,
+            "Rgba8888 solid span must match scalar bit-for-bit"
+        );
+
+        Rgba8888::blend_alpha_mask_span(&mut rgba_simd, &mask, fg);
+        for i in 0..len {
+            if mask[i] > 0 {
+                rgba_scalar[i] = rgba_scalar[i].blend(fg, mask[i]);
+            }
+        }
+        assert_eq!(
+            rgba_simd, rgba_scalar,
+            "Rgba8888 mask span must match scalar bit-for-bit"
+        );
+
+        // 2. Xrgb8888 solid span & alpha mask span
+        let mut xrgb_simd: Vec<Xrgb8888> = (0..len)
+            .map(|i| {
+                Xrgb8888::from_color(Color::rgb(
+                    (i * 13) as u8,
+                    (200 - i * 3) as u8,
+                    (i * 9 + 20) as u8,
+                ))
+            })
+            .collect();
+        let mut xrgb_scalar = xrgb_simd.clone();
+        Xrgb8888::blend_solid_span(&mut xrgb_simd, fg, 197);
+        for px in &mut xrgb_scalar {
+            *px = px.blend(fg, 197);
+        }
+        assert_eq!(
+            xrgb_simd, xrgb_scalar,
+            "Xrgb8888 solid span must match scalar bit-for-bit"
+        );
+
+        Xrgb8888::blend_alpha_mask_span(&mut xrgb_simd, &mask, fg);
+        for i in 0..len {
+            if mask[i] > 0 {
+                xrgb_scalar[i] = xrgb_scalar[i].blend(fg, mask[i]);
+            }
+        }
+        assert_eq!(
+            xrgb_simd, xrgb_scalar,
+            "Xrgb8888 mask span must match scalar bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn test_software_scroll_blit_bit_exact_with_hover_and_scroll() {
+        use crate::display::{PixelFormat, Rgba8888};
+        use crate::engine::VeloxEngine;
+        use crate::pod::InputEvent;
+        use crate::renderers::software::SoftwareRenderer;
+
+        let w = 480i16;
+        let h = 240i16;
+        let mut engine = VeloxEngine::new(w, h);
+        engine.set_scroll_blit_enabled(true);
+        let list_h = engine.insert_view(DeferredListSubView {
+            count: 60,
+            reversed: false,
+        });
+        let _root_h = engine.mount_root(DeferredRootView { list: list_h });
+
+        let mut sw = SoftwareRenderer::new();
+        let mut fb_blit = std::vec![Rgba8888::BLACK; (w as usize) * (h as usize)];
+        let mut fb_full = std::vec![Rgba8888::BLACK; (w as usize) * (h as usize)];
+
+        // Frame 1: 完整首帧渲染
+        let dirty1 = engine.step_frame_dt(16).to_vec();
+        sw.render(engine.cached_draw_ops(), &dirty1, &mut fb_blit, w as usize);
+
+        // 将鼠标停在滚屏区域内，验证滚动时新/旧悬停行同样被精准重绘
+        let _ = engine.dispatch_event(InputEvent::PointerMove { x: 120, y: 100 });
+        let dirty_hov = engine.step_frame_dt(16).to_vec();
+        sw.render(
+            engine.cached_draw_ops(),
+            &dirty_hov,
+            &mut fb_blit,
+            w as usize,
+        );
+
+        // 连续向下滚动 5 帧（每次 40px）再向上滚动 2 帧（每次 -40px），逐帧比对 Blit 结果与全量重绘 100% 逐像素一致
+        let mut blit_hits = 0usize;
+        for delta in [40i16, 40, 40, 40, 40, -40, -40] {
+            let _ = engine.dispatch_event(InputEvent::Scroll {
+                x: 120,
+                y: 100,
+                delta_y: delta,
+            });
+            let dirty = engine.step_frame_dt(7).to_vec();
+            let plan = engine.last_scroll_blit().cloned();
+            if plan.is_some() {
+                blit_hits += 1;
+            }
+            sw.render_with_scroll_blit(
+                engine.cached_draw_ops(),
+                &dirty,
+                plan.as_ref(),
+                &mut fb_blit,
+                w as usize,
+            );
+            fb_full.fill(Rgba8888::BLACK);
+            sw.render(
+                engine.cached_draw_ops(),
+                &[Region::new(0, 0, w, h)],
+                &mut fb_full,
+                w as usize,
+            );
+            assert_eq!(
+                fb_blit, fb_full,
+                "scroll-blit frame (delta={delta}) must be bit-for-bit identical to full render"
+            );
+        }
+        assert!(
+            blit_hits >= 5,
+            "expected scroll-blit fast path to trigger on >=5/7 scroll frames, got {blit_hits}"
+        );
+    }
+
+    #[test]
+    fn test_resize_zero_rerender_and_o1_deferrable_bit() {
+        use crate::element::{div, text, Element, IntoElement, View};
+        use crate::engine::VeloxEngine;
+        use crate::pod::Scope;
+        use crate::style::{Color, Styled};
+
+        // 1. 验证 O(1) NON_DEFERRABLE_SUBTREE_BIT 底向上传播及 grid_cols 掩码隔离
+        let scope = crate::pod::FrameScope::new();
+        let pure_row = div()
+            .w_full()
+            .h(32)
+            .grid(3)
+            .child(&scope, div().bg(Color::WHITE).child(&scope, text("ok")))
+            .into_element(&scope);
+        if let Element::Div(d) = pure_row {
+            assert_eq!(d.grid_cols(), 3);
+            assert!(!d.has_non_deferrable_subtree());
+        } else {
+            panic!("expected Div");
+        }
+
+        let focus_row = div()
+            .w_full()
+            .h(32)
+            .grid(4)
+            .child(&scope, div().child(&scope, div().focusable()))
+            .into_element(&scope);
+        if let Element::Div(d) = focus_row {
+            assert_eq!(d.grid_cols(), 4);
+            assert!(d.has_non_deferrable_subtree());
+        } else {
+            panic!("expected Div");
+        }
+
+        let spin_row = div()
+            .w_full()
+            .h(32)
+            .child(
+                &scope,
+                crate::element::img_arc_spinning(
+                    16,
+                    16,
+                    2,
+                    0,
+                    900,
+                    900,
+                    Color::TRANSPARENT,
+                    Color::WHITE,
+                    800,
+                ),
+            )
+            .into_element(&scope);
+        if let Element::Div(d) = spin_row {
+            assert!(d.has_non_deferrable_subtree());
+        } else {
+            panic!("expected Div");
+        }
+
+        // 2. 验证 VeloxEngine::resize() 零 View::render 重建且正确按新视口重新布局
+        struct ResizeRoot {
+            renders: u32,
+        }
+        impl View for ResizeRoot {
+            fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+                self.renders += 1;
+                div()
+                    .w_full()
+                    .h_full()
+                    .bg(Color::rgb(20, 24, 30))
+                    .child(cx, div().w_full().h(40).bg(Color::rgb(59, 130, 246)))
+                    .into_element(cx)
+            }
+        }
+
+        let mut engine = VeloxEngine::new(400, 300);
+        let root = engine.mount_root(ResizeRoot { renders: 0 });
+
+        let d1 = engine.step_frame_dt(16).to_vec();
+        assert!(!d1.is_empty());
+        assert_eq!(engine.view(root).unwrap().renders, 1);
+        assert_eq!(engine.cached_draw_ops()[0].bounds, Region::new(0, 0, 400, 300));
+
+        // 连续 10 次 resize 交替尺寸：render_count 必须保持 1（零 View::render），但布局框与脏区精确更新！
+        for i in 0..10 {
+            let (nw, nh) = if i % 2 == 0 { (640, 480) } else { (320, 240) };
+            engine.resize(nw, nh);
+            assert!(engine.needs_redraw());
+            let d = engine.step_frame_dt(16).to_vec();
+            assert_eq!(d, std::vec![Region::new(0, 0, nw, nh)]);
+            assert_eq!(
+                engine.view(root).unwrap().renders,
+                1,
+                "resize #{i} must reuse retained Element tree without re-running View::render()"
+            );
+            assert_eq!(
+                engine.cached_draw_ops()[0].bounds,
+                Region::new(0, 0, nw, nh)
+            );
+            assert_eq!(
+                engine.cached_draw_ops()[1].bounds,
+                Region::new(0, 0, nw, 40)
+            );
+        }
+
+        // 3. 验证 Grid 完整 0..=255 列数范围（含 .grid(128)、.grid(255) 与直接写 pub grid_cols = 128）且不破坏 64B 布局与 O(1) 延迟位
+        assert_eq!(core::mem::size_of::<crate::element::DivNode<'static>>(), 64);
+        let g128 = div().grid(128).into_element(&scope);
+        if let Element::Div(d) = g128 {
+            assert_eq!(d.grid_cols, 128);
+            assert_eq!(d.grid_cols(), 128);
+            assert!(!d.has_non_deferrable_subtree());
+        } else {
+            panic!("expected Div");
+        }
+        let g255 = div().grid(255).into_element(&scope);
+        if let Element::Div(d) = g255 {
+            assert_eq!(d.grid_cols, 255);
+            assert_eq!(d.grid_cols(), 255);
+        } else {
+            panic!("expected Div");
+        }
+        let mut g_pub = div().child(&scope, div().focusable());
+        g_pub.grid_cols = 128;
+        if let Element::Div(d) = g_pub.into_element(&scope) {
+            assert_eq!(d.grid_cols, 128);
+            assert_eq!(d.grid_cols(), 128);
+            assert!(d.has_non_deferrable_subtree());
+        } else {
+            panic!("expected Div");
+        }
+    }
+
+    #[test]
+    fn test_12k_nodes_continuous_resize_never_rerenders_clean_view() {
+        use crate::element::{div, Element, IntoElement, View};
+        use crate::engine::VeloxEngine;
+        use crate::pod::Scope;
+        use crate::style::{Color, Styled};
+
+        struct HeavyCleanView {
+            renders: u32,
+        }
+        impl View for HeavyCleanView {
+            fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+                self.renders += 1;
+                // 构造 12,000 个非延迟节点（不放进滚动容器，确保每次 resize 都完整分配 12,000 个 LayoutNode）
+                let mut root = div().w_full().h_full().flex_col().bg(Color::rgb(15, 23, 42));
+                for _ in 0..12_000 {
+                    root.push_child(cx, div().w_full().h(1));
+                }
+                root.into_element(cx)
+            }
+        }
+
+        let mut engine = VeloxEngine::new(1280, 800);
+        let root = engine.mount_root(HeavyCleanView { renders: 0 });
+        let _ = engine.step_frame_dt(16);
+        assert_eq!(engine.view(root).unwrap().renders, 1);
+
+        // 连续 30 次 resize：由于 LayoutNode 驻留在独立可回收 layout_bump 中，render_count 必须始终保持 1（绝不周期性重建）
+        for i in 0..30 {
+            let (nw, nh) = if i % 2 == 0 { (1020, 720) } else { (1280, 800) };
+            engine.resize(nw, nh);
+            let d = engine.step_frame_dt(16).to_vec();
+            assert_eq!(d, std::vec![Region::new(0, 0, nw, nh)]);
+            assert_eq!(
+                engine.view(root).unwrap().renders,
+                1,
+                "12k-node clean view must NOT re-render on continuous resize #{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_alloc_fmt_long_string_invokes_display_strictly_once() {
+        use core::cell::Cell;
+        use core::fmt;
+
+        struct CountingDisplay {
+            calls: Cell<usize>,
+            payload_len: usize,
+        }
+        impl fmt::Display for CountingDisplay {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let n = self.calls.get() + 1;
+                self.calls.set(n);
+                write!(f, "[call={n}]")?;
+                for i in 0..self.payload_len {
+                    write!(f, "{}", (b'a' + (i % 26) as u8) as char)?;
+                }
+                Ok(())
+            }
+        }
+
+        let arena = crate::arena::ScratchArena::<4992>::new();
+        // 短字符串（<= 128B 栈快径）、边界（正好 128B）与超长字符串（> 128B 无缝迁移至 arena）均严格只调用 1 次 Display::fmt
+        for &payload_len in &[16usize, 110, 120, 200, 1024] {
+            let c = CountingDisplay {
+                calls: Cell::new(0),
+                payload_len,
+            };
+            let s = arena.alloc_fmt(format_args!("pre-{c}-post"));
+            assert_eq!(
+                c.calls.get(),
+                1,
+                "Display::fmt must execute strictly once for payload_len={payload_len}"
+            );
+            let mut expected = std::string::String::from("pre-[call=1]");
+            for i in 0..payload_len {
+                expected.push((b'a' + (i % 26) as u8) as char);
+            }
+            expected.push_str("-post");
+            assert_eq!(s.as_str(), expected.as_str());
+        }
     }
 }
 

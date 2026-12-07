@@ -4,32 +4,26 @@ struct ViewportUniform {
     lcd_glyph: f32,
 };
 
-// 严格 192 Bytes（12 × vec4<f32>），对齐 GPU Cache Line 与 WGSL std430：
-// - bounds:       [x, y, w, h]
-// - clip:         [x0, y0, x1, y1]
-// - uv:           Glyph/Sprite 为 [u0, v0, u1, v1]；Arc 为 [start_rad, sweep_rad, fill_sweep_rad, thickness_px]
-// - color0:       主填充色 / 文本色 / 阴影色 / Arc 轨道色
-// - color1:       2色渐变终点色 / Arc 填充进度色
-// - border_color: 边框颜色
-// - params:       [corner_radius_legacy, border_or_blur, kind, horiz_grad]
-// - extra:        [clip_radius, grad_kind(0=2color,1=linear,2=radial,3=conic), ramp_v, extend_mode(0=pad,1=repeat,2=reflect)]
-// - radii:        四角独立圆角 [tl, tr, br, bl]
-// - grad_a:       Linear:[sx,sy,ex,ey]; Radial:[cx,cy,r1,fx]; Conic:[cx,cy,start_rad,sweep_rad]
-// - grad_b:       [fy, r0, tx_px, ty_px]（后两位兼任 2D 仿射平移分量）
-// - xform:        2D 仿射变换逆线性矩阵 [inv_a, inv_b, inv_c, inv_d]（默认单位阵 [1, 0, 0, 1]）
+// 严格 64 Bytes（1 个 GPU Cache Line，对齐 WGSL std430）：
+// - bounds: [x, y, w, h]
+// - clip:   [x0, y0, x1, y1]
+// - data:   Quad=[r, bw, clip_r, 0]; Shadow=[r, blur, clip_r, 0]; Glyph/Sprite=[u0, v0, u1, v1]; Arc=[start, sweep, fill, thick]
+// - packed: [color0_rgba8, color1_or_border_rgba8, flags_and_clip_q4, extra_idx]
 struct Primitive {
     bounds: vec4<f32>,
     clip: vec4<f32>,
-    uv: vec4<f32>,
-    color0: vec4<f32>,
+    data: vec4<f32>,
+    packed: vec4<u32>,
+};
+
+// 冷路径扩展参数（严格 96 Bytes = 6 × vec4<f32>）：仅多色标渐变 / 四角独立圆角 / 2D 变换 / 带边框双色渐变 / 高精度清屏读取
+struct PrimitiveExtra {
     color1: vec4<f32>,
-    border_color: vec4<f32>,
-    params: vec4<f32>,
-    extra: vec4<f32>,
     radii: vec4<f32>,
     grad_a: vec4<f32>,
     grad_b: vec4<f32>,
     xform: vec4<f32>,
+    grad_meta: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> viewport: ViewportUniform;
@@ -39,6 +33,16 @@ struct Primitive {
 @group(0) @binding(4) var atlas_sampler: sampler;
 @group(0) @binding(5) var ramp_tex: texture_2d<f32>;
 @group(0) @binding(6) var linear_sampler: sampler;
+@group(0) @binding(7) var<storage, read> extra_prims: array<PrimitiveExtra>;
+
+fn unpack_rgba8(v: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(v & 0xFFu),
+        f32((v >> 8u) & 0xFFu),
+        f32((v >> 16u) & 0xFFu),
+        f32((v >> 24u) & 0xFFu),
+    ) * (1.0 / 255.0);
+}
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -51,12 +55,7 @@ fn vs_main(
     @builtin(instance_index) iid: u32,
 ) -> VsOut {
     let prim = primitives[iid];
-    let has_xform = abs(prim.xform.x - 1.0) > 0.0001
-        || abs(prim.xform.y) > 0.0001
-        || abs(prim.xform.z) > 0.0001
-        || abs(prim.xform.w - 1.0) > 0.0001
-        || abs(prim.grad_b.z) > 0.0001
-        || abs(prim.grad_b.w) > 0.0001;
+    let has_xform = (prim.packed.z & 128u) != 0u && (prim.packed.z & 16u) != 0u;
 
     var corner = vec2<f32>(0.0, 0.0);
     switch (vid) {
@@ -82,10 +81,11 @@ fn vs_main(
         px = mix(p0, p1, corner);
     } else {
         // 由 2x2 逆线性矩阵还原正向线性矩阵，精确变换四角并外扩 2px 抗锯齿余量
-        let ia = prim.xform.x;
-        let ib = prim.xform.y;
-        let ic = prim.xform.z;
-        let id = prim.xform.w;
+        let ex = extra_prims[prim.packed.w];
+        let ia = ex.xform.x;
+        let ib = ex.xform.y;
+        let ic = ex.xform.z;
+        let id = ex.xform.w;
         let det = ia * id - ib * ic;
         if (abs(det) < 0.000001) {
             out.pos = vec4<f32>(-2.0, -2.0, 0.0, 1.0);
@@ -99,7 +99,7 @@ fn vs_main(
 
         let half_s = prim.bounds.zw * 0.5;
         let center = prim.bounds.xy + half_s;
-        let screen_center = center + prim.grad_b.zw;
+        let screen_center = center + ex.grad_b.zw;
         let local_rel = (corner - vec2<f32>(0.5, 0.5)) * (prim.bounds.zw + vec2<f32>(4.0, 4.0));
         px = screen_center + vec2<f32>(
             fa * local_rel.x + fc * local_rel.y,
@@ -168,19 +168,19 @@ fn apply_extend_mode(t: f32, mode: f32) -> f32 {
     return clamp(t, 0.0, 1.0);
 }
 
-fn sample_gradient_ramp(prim: Primitive, lp: vec2<f32>, screen_p: vec2<f32>) -> vec4<f32> {
-    let u = (lp.x - prim.bounds.x) / max(prim.bounds.z, 1.0);
-    let v = (lp.y - prim.bounds.y) / max(prim.bounds.w, 1.0);
-    let gk = prim.extra.y;
-    let ext = prim.extra.w;
+fn sample_gradient_ramp(bounds: vec4<f32>, ex: PrimitiveExtra, lp: vec2<f32>, screen_p: vec2<f32>) -> vec4<f32> {
+    let u = (lp.x - bounds.x) / max(bounds.z, 1.0);
+    let v = (lp.y - bounds.y) / max(bounds.w, 1.0);
+    let gk = ex.grad_meta.x;
+    let ext = ex.grad_meta.z;
 
     var t_raw = 0.0;
     var valid = true;
 
     if (gk < 1.5) {
         // 1 = Linear Gradient
-        let s = prim.grad_a.xy;
-        let e = prim.grad_a.zw;
+        let s = ex.grad_a.xy;
+        let e = ex.grad_a.zw;
         let d = e - s;
         let denom = dot(d, d);
         if (denom > 0.0000001) {
@@ -188,10 +188,10 @@ fn sample_gradient_ramp(prim: Primitive, lp: vec2<f32>, screen_p: vec2<f32>) -> 
         }
     } else if (gk < 2.5) {
         // 2 = Radial Gradient（支持同心圆与双圆焦点偏移）
-        let c = prim.grad_a.xy;
-        let r1 = max(prim.grad_a.z, 0.00001);
-        let f = vec2<f32>(prim.grad_a.w, prim.grad_b.x);
-        let r0 = max(prim.grad_b.y, 0.0);
+        let c = ex.grad_a.xy;
+        let r1 = max(ex.grad_a.z, 0.00001);
+        let f = vec2<f32>(ex.grad_a.w, ex.grad_b.x);
+        let r0 = max(ex.grad_b.y, 0.0);
         let cd = c - f;
         if (dot(cd, cd) < 0.000001 && r0 < 0.000001) {
             t_raw = length(vec2<f32>(u, v) - c) / r1;
@@ -229,18 +229,18 @@ fn sample_gradient_ramp(prim: Primitive, lp: vec2<f32>, screen_p: vec2<f32>) -> 
         }
     } else {
         // 3 = Conic Gradient（12 点钟方向 0 rad 顺时针）
-        let c = prim.grad_a.xy;
+        let c = ex.grad_a.xy;
         let dp = vec2<f32>(u, v) - c;
         let tau = 6.28318530718;
         var ang = atan2(dp.x, -dp.y);
         if (ang < 0.0) {
             ang = ang + tau;
         }
-        var rel = ang - prim.grad_a.z;
+        var rel = ang - ex.grad_a.z;
         if (rel < 0.0) {
             rel = rel + tau;
         }
-        t_raw = rel / max(prim.grad_a.w, 0.0001);
+        t_raw = rel / max(ex.grad_a.w, 0.0001);
     }
 
     if (!valid) {
@@ -249,7 +249,7 @@ fn sample_gradient_ramp(prim: Primitive, lp: vec2<f32>, screen_p: vec2<f32>) -> 
 
     let t = apply_extend_mode(t_raw, ext);
     let ramp_u = (0.5 + t * 255.0) / 256.0;
-    let raw_col = textureSampleLevel(ramp_tex, linear_sampler, vec2<f32>(ramp_u, prim.extra.z), 0.0);
+    let raw_col = textureSampleLevel(ramp_tex, linear_sampler, vec2<f32>(ramp_u, ex.grad_meta.y), 0.0);
     let dither = ign_dither(screen_p) / 255.0;
     let dithered = vec4<f32>(
         clamp(raw_col.r + dither, 0.0, 1.0),
@@ -362,53 +362,117 @@ fn fs_eval(in: VsOut) -> FragEval {
         discard;
     }
 
+    let flags = prim.packed.z;
+    let kind = flags & 7u;
+    let clip_radius = select(
+        f32(flags >> 16u) * (1.0 / 16.0),
+        prim.data.z,
+        kind <= 1u,
+    );
+
     // 圆角容器抗锯齿真裁切（overflow_hidden + rounded）
     var clip_cov = 1.0;
-    if (prim.extra.x > 0.0) {
+    if (clip_radius > 0.0) {
         let clip_half = (prim.clip.zw - prim.clip.xy) * 0.5;
         let clip_center = prim.clip.xy + clip_half;
-        let sd_clip = sdf_rounded_box(p, clip_center, clip_half, prim.extra.x);
+        let sd_clip = sdf_rounded_box(p, clip_center, clip_half, clip_radius);
         clip_cov = clamp(0.5 - sd_clip, 0.0, 1.0);
         if (clip_cov <= 0.0) {
             discard;
         }
     }
 
-    let kind = prim.params.z;
-
-    if (kind < 0.5) {
-        // Quad / StyledQuad: 四角独立圆角 + 2D 仿射变换 + 完整渐变 LUT + 边框
+    if (kind == 0u) {
+        // Quad / StyledQuad: 热路径零冷缓冲访问（64B 单 Cache Line），冷路径按需读 extra_prims
+        let has_extra = (flags & 16u) != 0u;
         let half_size = prim.bounds.zw * 0.5;
         let center = prim.bounds.xy + half_size;
-        let screen_center = center + prim.grad_b.zw;
-        let rel_s = p - screen_center;
-        let lp = center + vec2<f32>(
-            prim.xform.x * rel_s.x + prim.xform.z * rel_s.y,
-            prim.xform.y * rel_s.x + prim.xform.w * rel_s.y,
-        );
+        let bw = prim.data.y;
 
-        let bw = prim.params.y;
-        let sd_outer = sdf_rounded_box_4(lp, center, half_size, prim.radii);
+        if (!has_extra) {
+            let sd_outer = sdf_rounded_box(p, center, half_size, prim.data.x);
+            let outer_cov = clamp(0.5 - sd_outer, 0.0, 1.0) * clip_cov;
+            if (outer_cov <= 0.0) {
+                discard;
+            }
+            let c0 = unpack_rgba8(prim.packed.x);
+            let has_grad = (flags & 32u) != 0u;
+            var fill_col = vec4<f32>(0.0);
+            if (has_grad) {
+                let c1 = unpack_rgba8(prim.packed.y);
+                let horiz = (flags & 64u) != 0u;
+                let grad_t = select(
+                    clamp((p.y - prim.bounds.y) / max(prim.bounds.w, 1.0), 0.0, 1.0),
+                    clamp((p.x - prim.bounds.x) / max(prim.bounds.z, 1.0), 0.0, 1.0),
+                    horiz,
+                );
+                fill_col = maybe_to_linear_straight(mix(c0, c1, grad_t));
+            } else {
+                fill_col = maybe_to_linear_straight(c0);
+                if (bw > 0.0 && (prim.packed.y >> 24u) > 0u) {
+                    let border_col = maybe_to_linear_straight(unpack_rgba8(prim.packed.y));
+                    let sd_inner = sd_outer + bw;
+                    let inner_cov = clamp(0.5 - sd_inner, 0.0, 1.0);
+                    let border_pm = vec4<f32>(border_col.rgb * border_col.a, border_col.a);
+                    if (fill_col.a > 0.0) {
+                        let fill_pm = vec4<f32>(fill_col.rgb * fill_col.a, fill_col.a);
+                        return solid_frag(mix(border_pm, fill_pm, inner_cov) * outer_cov);
+                    }
+                    let ring_cov = outer_cov * (1.0 - inner_cov);
+                    if (ring_cov <= 0.0) {
+                        discard;
+                    }
+                    return solid_frag(border_pm * ring_cov);
+                }
+            }
+            if (fill_col.a <= 0.0) {
+                discard;
+            }
+            return solid_frag(vec4<f32>(fill_col.rgb * fill_col.a, fill_col.a) * outer_cov);
+        }
+
+        // 冷路径：多色标渐变 / 四角独立圆角 / 2D 仿射变换 / 带边框双色渐变 / 高精度清屏色
+        let ex = extra_prims[prim.packed.w];
+        var lp = p;
+        if ((flags & 128u) != 0u) {
+            let screen_center = center + ex.grad_b.zw;
+            let rel_s = p - screen_center;
+            lp = center + vec2<f32>(
+                ex.xform.x * rel_s.x + ex.xform.z * rel_s.y,
+                ex.xform.y * rel_s.x + ex.xform.w * rel_s.y,
+            );
+        }
+        let sd_outer = select(
+            sdf_rounded_box(lp, center, half_size, prim.data.x),
+            sdf_rounded_box_4(lp, center, half_size, ex.radii),
+            (flags & 256u) != 0u,
+        );
         let outer_cov = clamp(0.5 - sd_outer, 0.0, 1.0) * clip_cov;
         if (outer_cov <= 0.0) {
             discard;
         }
 
         var fill_col = vec4<f32>(0.0);
-        if (prim.extra.y > 0.5) {
-            fill_col = sample_gradient_ramp(prim, lp, p);
-        } else {
-            let horiz = prim.params.w > 0.5;
+        if (ex.grad_meta.x > 0.5) {
+            fill_col = sample_gradient_ramp(prim.bounds, ex, lp, p);
+        } else if (ex.grad_meta.w > 0.5) {
+            // 高精度浮点直通色覆盖（clear_backdrop 零 8-bit 量化偏差）
+            fill_col = maybe_to_linear_straight(ex.color1);
+        } else if ((flags & 32u) != 0u) {
+            let c0 = unpack_rgba8(prim.packed.x);
+            let horiz = (flags & 64u) != 0u;
             let grad_t = select(
                 clamp((lp.y - prim.bounds.y) / max(prim.bounds.w, 1.0), 0.0, 1.0),
                 clamp((lp.x - prim.bounds.x) / max(prim.bounds.z, 1.0), 0.0, 1.0),
                 horiz,
             );
-            fill_col = maybe_to_linear_straight(mix(prim.color0, prim.color1, grad_t));
+            fill_col = maybe_to_linear_straight(mix(c0, ex.color1, grad_t));
+        } else {
+            fill_col = maybe_to_linear_straight(unpack_rgba8(prim.packed.x));
         }
-        let border_col = maybe_to_linear_straight(prim.border_color);
 
-        if (bw > 0.0 && border_col.a > 0.0) {
+        if (bw > 0.0 && (prim.packed.y >> 24u) > 0u) {
+            let border_col = maybe_to_linear_straight(unpack_rgba8(prim.packed.y));
             let sd_inner = sd_outer + bw;
             let inner_cov = clamp(0.5 - sd_inner, 0.0, 1.0);
             let border_pm = vec4<f32>(border_col.rgb * border_col.a, border_col.a);
@@ -427,12 +491,12 @@ fn fs_eval(in: VsOut) -> FragEval {
             discard;
         }
         return solid_frag(vec4<f32>(fill_col.rgb * fill_col.a, fill_col.a) * outer_cov);
-    } else if (kind < 1.5) {
+    } else if (kind == 1u) {
         // SoftShadow: Evan Wallace (Figma) 解析圆角盒高斯卷积阴影 + 防色带抖动
         let half_size = prim.bounds.zw * 0.5;
         let center = prim.bounds.xy + half_size;
-        let radius = prim.params.x;
-        let blur = max(prim.params.y, 1.0);
+        let radius = prim.data.x;
+        let blur = max(prim.data.y, 1.0);
         let inner_half = max(half_size - vec2<f32>(blur), vec2<f32>(0.5));
         let sigma = max(blur * 0.45, 0.5);
         let corner = min(radius, min(inner_half.x, inner_half.y));
@@ -440,25 +504,25 @@ fn fs_eval(in: VsOut) -> FragEval {
         if (cov <= 0.001) {
             discard;
         }
-        let col = maybe_to_linear_straight(prim.color0);
+        let col = maybe_to_linear_straight(unpack_rgba8(prim.packed.x));
         let dither = ign_dither(p) / 255.0;
         let eff_cov = clamp(cov + dither * 0.5, 0.0, 1.0);
         return solid_frag(vec4<f32>(col.rgb * col.a, col.a) * eff_cov);
-    } else if (kind < 2.5) {
+    } else if (kind == 2u) {
         // Glyph: 支持硬件 ClearType LCD RGB 亚像素（Rgba8Unorm + DUAL_SOURCE_BLENDING）与灰度（R8Unorm）双模式
         let local_uv = clamp((p - prim.bounds.xy) / max(prim.bounds.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
-        let atlas_uv = mix(prim.uv.xy, prim.uv.zw, local_uv);
+        let atlas_uv = mix(prim.data.xy, prim.data.zw, local_uv);
         var raw_sample = vec4<f32>(0.0);
-        if (prim.extra.y > 0.5) {
+        if ((flags & 8u) != 0u) {
             let g_tex_size = vec2<f32>(textureDimensions(glyph_tex));
             let g_half = vec2<f32>(0.5) / max(g_tex_size, vec2<f32>(1.0));
-            let g_min = prim.uv.xy + g_half;
-            let g_max = max(prim.uv.zw - g_half, g_min);
+            let g_min = prim.data.xy + g_half;
+            let g_max = max(prim.data.zw - g_half, g_min);
             raw_sample = textureSampleLevel(glyph_tex, linear_sampler, clamp(atlas_uv, g_min, g_max), 0.0);
         } else {
             raw_sample = textureSampleLevel(glyph_tex, atlas_sampler, atlas_uv, 0.0);
         }
-        let col = maybe_to_linear_straight(prim.color0);
+        let col = maybe_to_linear_straight(unpack_rgba8(prim.packed.x));
         if (viewport.lcd_glyph > 0.5) {
             var cov_rgb = raw_sample.rgb * clip_cov;
             if (max(cov_rgb.r, max(cov_rgb.g, cov_rgb.b)) <= 0.0) {
@@ -485,12 +549,12 @@ fn fs_eval(in: VsOut) -> FragEval {
             cov = directwrite_srgb_cov_f32(cov, luma_lin);
         }
         return solid_frag(vec4<f32>(col.rgb * col.a, col.a) * cov);
-    } else if (kind < 3.5) {
+    } else if (kind == 3u) {
         // Sprite: Rgba8Unorm 预乘 Alpha 精灵图集（1:1 像素渲染走 Nearest 保持细线 SVG 图标刀锋锐度；缩放时半纹素钳位 Linear 防渗色）
         let tex_size = vec2<f32>(textureDimensions(sprite_tex));
         let local_uv = clamp((p - prim.bounds.xy) / max(prim.bounds.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
-        let raw_uv = mix(prim.uv.xy, prim.uv.zw, local_uv);
-        let texel_span = (prim.uv.zw - prim.uv.xy) * tex_size;
+        let raw_uv = mix(prim.data.xy, prim.data.zw, local_uv);
+        let texel_span = (prim.data.zw - prim.data.xy) * tex_size;
         let is_exact_1to1 = abs(texel_span.x - prim.bounds.z) < 0.05
             && abs(texel_span.y - prim.bounds.w) < 0.05;
         var s = vec4<f32>(0.0);
@@ -498,8 +562,8 @@ fn fs_eval(in: VsOut) -> FragEval {
             s = textureSampleLevel(sprite_tex, atlas_sampler, raw_uv, 0.0);
         } else {
             let half_tex = vec2<f32>(0.5) / max(tex_size, vec2<f32>(1.0));
-            let uv_min = prim.uv.xy + half_tex;
-            let uv_max = max(prim.uv.zw - half_tex, uv_min);
+            let uv_min = prim.data.xy + half_tex;
+            let uv_max = max(prim.data.zw - half_tex, uv_min);
             s = textureSampleLevel(sprite_tex, linear_sampler, clamp(raw_uv, uv_min, uv_max), 0.0);
         }
         if (s.a <= 0.0) {
@@ -520,16 +584,16 @@ fn fs_eval(in: VsOut) -> FragEval {
         let half_size = prim.bounds.zw * 0.5;
         let center = prim.bounds.xy + half_size;
         let r_max = min(half_size.x, half_size.y);
-        let half_thick = clamp(prim.uv.w * 0.5, 0.75, r_max * 0.45);
+        let half_thick = clamp(prim.data.w * 0.5, 0.75, r_max * 0.45);
         let r_arc = max(r_max - half_thick - 1.0, 1.0);
         let rel = p - center;
 
-        let start_rad = prim.uv.x;
-        let sweep_rad = prim.uv.y;
-        let fill_sweep = prim.uv.z;
+        let start_rad = prim.data.x;
+        let sweep_rad = prim.data.y;
+        let fill_sweep = prim.data.z;
 
         var out_pm = vec4<f32>(0.0);
-        let track_col = maybe_to_linear_straight(prim.color0);
+        let track_col = maybe_to_linear_straight(unpack_rgba8(prim.packed.x));
         if (track_col.a > 0.0 && sweep_rad > 0.001) {
             let sd_t = sdf_arc_round(rel, r_arc, half_thick, start_rad, sweep_rad);
             let cov_t = clamp(0.5 - sd_t, 0.0, 1.0);
@@ -538,7 +602,7 @@ fn fs_eval(in: VsOut) -> FragEval {
             }
         }
 
-        let fill_col = maybe_to_linear_straight(prim.color1);
+        let fill_col = maybe_to_linear_straight(unpack_rgba8(prim.packed.y));
         if (fill_col.a > 0.0 && fill_sweep > 0.001) {
             let sd_f = sdf_arc_round(rel, r_arc, half_thick, start_rad, fill_sweep);
             let cov_f = clamp(0.5 - sd_f, 0.0, 1.0);

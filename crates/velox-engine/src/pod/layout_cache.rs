@@ -80,7 +80,7 @@ impl PodPool {
             return None;
         }
         let ptr = slot.cached_layout.get();
-        if ptr.is_null() || !arena.contains_temp_ptr(ptr as *const u8) {
+        if ptr.is_null() || !arena.contains_layout_ptr(ptr as *const u8) {
             return None;
         }
         Some((ptr, slot.pass1_min_w.get(), slot.pass1_pref_w.get()))
@@ -182,7 +182,7 @@ impl PodPool {
             return None;
         }
         let layout_ptr = slot.cached_layout.get();
-        if layout_ptr.is_null() || !arena.contains_temp_ptr(layout_ptr as *const u8) {
+        if layout_ptr.is_null() || !arena.contains_layout_ptr(layout_ptr as *const u8) {
             return None;
         }
         let elem_ptr = slot.cached_element.get();

@@ -353,17 +353,75 @@ pub struct DivInteractivity<'a> {
     pub rare: Option<&'a DivRareHandlers<'a>>,
 }
 
+/// 8 字节紧凑 Tagged Pointer，嵌入 [`DivNode`]：
+/// - 高位指向可选的 `&'a DivVisual<'a>`（`DivVisual` 对齐 ≥ 4 字节，最低位恒为 0）；
+/// - 最低位（bit 0）缓存 `NON_DEFERRABLE_SUBTREE_BIT`，实现 O(1) 延迟子树校验，同时完整保留 `DivNode::grid_cols` 全部 `0..=255` 列数范围且不增加 1 字节结构体体积。
+#[derive(Copy, Clone)]
+pub struct DivVisualPtr<'a> {
+    raw: *const u8,
+    _marker: core::marker::PhantomData<Option<&'a DivVisual<'a>>>,
+}
+
+// SAFETY: `DivVisualPtr<'a>` 仅持有指向只读静态或 `'a` 帧内存的不可变指针。
+unsafe impl<'a> Send for DivVisualPtr<'a> {}
+unsafe impl<'a> Sync for DivVisualPtr<'a> {}
+
+impl<'a> core::fmt::Debug for DivVisualPtr<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DivVisualPtr")
+            .field("has_visual", &self.get().is_some())
+            .field("non_deferrable", &self.has_non_deferrable_subtree())
+            .finish()
+    }
+}
+
+const VISUAL_NON_DEFERRABLE_BIT: usize = 1;
+
+impl<'a> DivVisualPtr<'a> {
+    #[inline(always)]
+    pub fn new(visual: Option<&'a DivVisual<'a>>, non_deferrable: bool) -> Self {
+        let tag = usize::from(non_deferrable);
+        let raw = match visual {
+            Some(v) => (v as *const DivVisual<'a> as *const u8).map_addr(|a| a | tag),
+            None => core::ptr::without_provenance(tag),
+        };
+        Self {
+            raw,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(self) -> Option<&'a DivVisual<'a>> {
+        let ptr = self.raw.map_addr(|a| a & !VISUAL_NON_DEFERRABLE_BIT) as *const DivVisual<'a>;
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: 非空指针源自有效 `&'a DivVisual<'a>`，屏蔽最低标签位后精确还原对齐地址与 provenance。
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_non_deferrable_subtree(self) -> bool {
+        (self.raw.addr() & VISUAL_NON_DEFERRABLE_BIT) != 0
+    }
+}
+
+const _: () = assert!(core::mem::align_of::<DivVisual<'static>>() >= 2);
+
 /// 存储在 [`super::Element::Div`] 中的紧凑容器节点（固定 64 Bytes，将 `ElementNode` 压缩至 72B）。
 pub struct DivNode<'a> {
     pub style: Style,
     pub first_child: Option<&'a ElementNode<'a>>,
-    pub visual: Option<&'a DivVisual<'a>>,
+    pub visual: DivVisualPtr<'a>,
     pub interact: Option<&'a DivInteractivity<'a>>,
     pub raw_id: u32,
     pub raw_active_bg: Color,
     pub raw_hover_bg: Color,
     pub opacity: u8,
     pub z_index: i8,
+    /// 二维网格列数（`0` 表示常规 Flexbox，`1..=255` 表示网格列数）。
     pub grid_cols: u8,
     pub flags: u8,
 }
@@ -372,7 +430,7 @@ impl<'a> core::ops::Deref for DivNode<'a> {
     type Target = DivVisual<'a>;
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
-        self.visual.unwrap_or(&DEFAULT_DIV_VISUAL)
+        self.visual.get().unwrap_or(&DEFAULT_DIV_VISUAL)
     }
 }
 
@@ -449,6 +507,16 @@ impl<'a> DivNode<'a> {
         } else {
             None
         }
+    }
+
+    #[inline(always)]
+    pub const fn grid_cols(&self) -> u8 {
+        self.grid_cols
+    }
+
+    #[inline(always)]
+    pub fn has_non_deferrable_subtree(&self) -> bool {
+        self.visual.has_non_deferrable_subtree()
     }
 
     #[inline(always)]

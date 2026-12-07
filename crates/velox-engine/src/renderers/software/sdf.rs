@@ -747,14 +747,47 @@ pub(crate) fn rasterize_quad_precise<P: PixelFormat>(
             let core_hw = (inner_half_w - safe_margin).max(0.0);
             let core_hh = (inner_half_h - safe_margin).max(0.0);
 
+            let core_x0 = if core_hw > 0.0 {
+                ((center_x - core_hw).ceil() as i16).clamp(clip.x, clip.right())
+            } else {
+                clip.right()
+            };
+            let core_x1 = if core_hw > 0.0 {
+                ((center_x + core_hw).floor() as i16).clamp(core_x0, clip.right())
+            } else {
+                core_x0
+            };
+
             for py in clip.y..clip.bottom() {
                 let row_offset = ((py - origin_y) as usize) * stride;
                 let py_f = (py as f32) + 0.5;
                 let in_core_y = core_hh > 0.0 && (py_f - center_y).abs() < core_hh;
-                for px in clip.x..clip.right() {
+
+                // 左侧圆弧/边缘区
+                for px in clip.x..core_x0 {
                     let px_f = (px as f32) + 0.5;
-                    let cov_u8 = if in_core_y && core_hw > 0.0 && (px_f - center_x).abs() < core_hw
-                    {
+                    let cov = eval_gaussian_rounded_box_shadow(
+                        center_x,
+                        center_y,
+                        inner_half_w,
+                        inner_half_h,
+                        px_f,
+                        py_f,
+                        sigma,
+                        corner,
+                    );
+                    if cov > 0.001 {
+                        let cov_u8 = (cov * 255.0 + 0.5) as u8;
+                        let idx = row_offset + ((px - origin_x) as usize);
+                        if let Some(dst) = target.get_mut(idx) {
+                            *dst = dst.blend(bg, cov_u8);
+                        }
+                    }
+                }
+
+                // 中央水平平坦区（横向高斯卷积恒定，整行仅求值 1 次 + SIMD 批量混合）
+                if core_x0 < core_x1 {
+                    let row_cov_u8 = if in_core_y {
                         255u8
                     } else {
                         let cov = eval_gaussian_rounded_box_shadow(
@@ -762,17 +795,43 @@ pub(crate) fn rasterize_quad_precise<P: PixelFormat>(
                             center_y,
                             inner_half_w,
                             inner_half_h,
-                            px_f,
+                            center_x,
                             py_f,
                             sigma,
                             corner,
                         );
                         if cov <= 0.001 {
-                            continue;
+                            0u8
+                        } else {
+                            (cov * 255.0 + 0.5) as u8
                         }
-                        (cov * 255.0 + 0.5) as u8
                     };
-                    if cov_u8 > 0 {
+                    if row_cov_u8 > 0 {
+                        let s_col = (core_x0 - origin_x) as usize;
+                        let e_col = (core_x1 - origin_x) as usize;
+                        if let Some(slice) =
+                            target.get_mut((row_offset + s_col)..(row_offset + e_col))
+                        {
+                            P::blend_solid_span(slice, bg, row_cov_u8);
+                        }
+                    }
+                }
+
+                // 右侧圆弧/边缘区
+                for px in core_x1..clip.right() {
+                    let px_f = (px as f32) + 0.5;
+                    let cov = eval_gaussian_rounded_box_shadow(
+                        center_x,
+                        center_y,
+                        inner_half_w,
+                        inner_half_h,
+                        px_f,
+                        py_f,
+                        sigma,
+                        corner,
+                    );
+                    if cov > 0.001 {
+                        let cov_u8 = (cov * 255.0 + 0.5) as u8;
                         let idx = row_offset + ((px - origin_x) as usize);
                         if let Some(dst) = target.get_mut(idx) {
                             *dst = dst.blend(bg, cov_u8);
@@ -825,9 +884,78 @@ pub(crate) fn rasterize_quad_precise<P: PixelFormat>(
         (cx, cy, r, hw - r, hh - r)
     };
 
+    // 快路径 1.5：直角带边框纯色/垂直渐变矩形（无圆角 SDF 需求），整行拆分为顶/底边框跨度 + 左右边框 + 内核心跨度
+    if rounded_16 == 0 && has_border && !(has_grad && grad_horiz) {
+        let bw = border_width.max(0);
+        let top_end = bounds.y.saturating_add(bw);
+        let bot_start = bounds.bottom().saturating_sub(bw);
+        let left_end = bounds.x.saturating_add(bw);
+        let right_start = bounds.right().saturating_sub(bw);
+        let fill_span = |slice: &mut [P], col: Color, x0: i16, py: i16, dither_grad: bool| {
+            if col.a() == 255 {
+                if P::NEEDS_DITHER && dither_grad {
+                    for (i, dst_px) in slice.iter_mut().enumerate() {
+                        *dst_px = P::from_color_dithered(col, x0 + i as i16, py);
+                    }
+                } else {
+                    slice.fill(P::from_color(col));
+                }
+            } else if col.a() > 0 {
+                P::blend_solid_span(slice, col, 255);
+            }
+        };
+        for py in clip.y..clip.bottom() {
+            let row_offset = ((py - origin_y) as usize) * stride;
+            if py < top_end || py >= bot_start {
+                let s_col = (clip.x - origin_x) as usize;
+                let e_col = (clip.right() - origin_x) as usize;
+                if let Some(slice) = target.get_mut((row_offset + s_col)..(row_offset + e_col)) {
+                    fill_span(slice, border_color, clip.x, py, false);
+                }
+                continue;
+            }
+            let row_bg = if has_grad {
+                let ty_256 =
+                    ((((py - bounds.y).max(0) as i32 * 2 + 1) * 128) / h_denom).clamp(0, 256) as u16;
+                bg.lerp(bg_grad, ty_256)
+            } else {
+                bg
+            };
+            let lx0 = clip.x;
+            let lx1 = left_end.min(clip.right());
+            if lx0 < lx1 {
+                let s = (lx0 - origin_x) as usize;
+                let e = (lx1 - origin_x) as usize;
+                if let Some(slice) = target.get_mut((row_offset + s)..(row_offset + e)) {
+                    fill_span(slice, border_color, lx0, py, false);
+                }
+            }
+            let mx0 = clip.x.max(left_end);
+            let mx1 = clip.right().min(right_start);
+            if mx0 < mx1 && row_bg.a() > 0 {
+                let s = (mx0 - origin_x) as usize;
+                let e = (mx1 - origin_x) as usize;
+                if let Some(slice) = target.get_mut((row_offset + s)..(row_offset + e)) {
+                    fill_span(slice, row_bg, mx0, py, has_grad);
+                }
+            }
+            let rx0 = clip.x.max(right_start).max(lx1);
+            let rx1 = clip.right();
+            if rx0 < rx1 {
+                let s = (rx0 - origin_x) as usize;
+                let e = (rx1 - origin_x) as usize;
+                if let Some(slice) = target.get_mut((row_offset + s)..(row_offset + e)) {
+                    fill_span(slice, border_color, rx0, py, false);
+                }
+            }
+        }
+        return;
+    }
+
     // 两档平坦核心区（100% 满覆盖，无需逐像素 SDF）：
     // - 圆角上下带：左右缩进 `rounded_ceil + border_width + 1`；
-    // - 中间直边带（`py ∈ [mid_y0, mid_y1)`）：圆弧已结束，左右仅缩进 `border_width + 1`，大幅扩大 `slice.fill()` 面积。
+    // - 中间直边带（`py ∈ [mid_y0, mid_y1)`）：圆弧已结束，左右仅缩进 `border_width + 1`，大幅扩大 `slice.fill()` 面积；
+    // - 顶部/底部纯边框直边带（`py < bounds.y + bw || py >= bounds.bottom() - bw`）：两圆角之间整段直接 `slice.fill(border_color)`。
     let rounded_ceil = ((rounded_16.max(0) + 15) >> 4) as i16;
     let bw_inset = border_width.saturating_add(1);
     let corner_inset = rounded_ceil.saturating_add(bw_inset);
@@ -839,6 +967,8 @@ pub(crate) fn rasterize_quad_precise<P: PixelFormat>(
     let corner_flat_x1 = bounds.right().saturating_sub(corner_inset).min(clip.right());
     let mid_flat_x0 = bounds.x.saturating_add(bw_inset).max(clip.x);
     let mid_flat_x1 = bounds.right().saturating_sub(bw_inset).min(clip.right());
+    let top_border_y1 = bounds.y.saturating_add(border_width.max(0));
+    let bot_border_y0 = bounds.bottom().saturating_sub(border_width.max(0));
 
     for py in clip.y..clip.bottom() {
         let row_offset = ((py - origin_y) as usize) * stride;
@@ -851,14 +981,18 @@ pub(crate) fn rasterize_quad_precise<P: PixelFormat>(
         };
 
         // 按行所在区段选择最大水平平坦核心跨度 [flat_x0, flat_x1)
-        let (flat_x0, flat_x1) = if py >= mid_y0 && py < mid_y1 {
+        let is_pure_border_row = has_border && (py < top_border_y1 || py >= bot_border_y0);
+        let (flat_x0, flat_x1) = if is_pure_border_row {
+            (corner_flat_x0, corner_flat_x1)
+        } else if py >= mid_y0 && py < mid_y1 {
             (mid_flat_x0, mid_flat_x1)
         } else if py >= inner_y0 && py < inner_y1 {
             (corner_flat_x0, corner_flat_x1)
         } else {
             (0, 0)
         };
-        let use_flat_span = flat_x0 < flat_x1 && !(has_grad && grad_horiz);
+        let use_flat_span = flat_x0 < flat_x1 && (is_pure_border_row || !(has_grad && grad_horiz));
+        let use_hgrad_flat_span = flat_x0 < flat_x1 && !is_pure_border_row && has_grad && grad_horiz;
 
         // 行级 SDF Y 常量预计算
         let (qy_f, oy_f, oy2_f) = {
@@ -872,28 +1006,59 @@ pub(crate) fn rasterize_quad_precise<P: PixelFormat>(
         let px_end = clip.right();
         while px < px_end {
             if use_flat_span && px == flat_x0 {
-                if row_bg.a() == 255 {
+                let span_col = if is_pure_border_row { border_color } else { row_bg };
+                if span_col.a() == 255 {
                     let s_col = (flat_x0 - origin_x) as usize;
                     let e_col = (flat_x1 - origin_x) as usize;
                     if let Some(slice) = target.get_mut((row_offset + s_col)..(row_offset + e_col))
                     {
-                        if P::NEEDS_DITHER && has_grad {
+                        if P::NEEDS_DITHER && has_grad && !is_pure_border_row {
                             for (i, dst_px) in slice.iter_mut().enumerate() {
-                                *dst_px = P::from_color_dithered(row_bg, flat_x0 + i as i16, py);
+                                *dst_px = P::from_color_dithered(span_col, flat_x0 + i as i16, py);
                             }
                         } else {
-                            slice.fill(P::from_color(row_bg));
+                            slice.fill(P::from_color(span_col));
                         }
                     }
-                } else if row_bg.a() > 0 {
+                } else if span_col.a() > 0 {
                     let s_col = (flat_x0 - origin_x) as usize;
                     let e_col = (flat_x1 - origin_x) as usize;
                     if let Some(slice) = target.get_mut((row_offset + s_col)..(row_offset + e_col))
                     {
-                        for dst in slice.iter_mut() {
-                            *dst = dst.blend(row_bg, 255);
+                        P::blend_solid_span(slice, span_col, 255);
+                    }
+                }
+                tx_q16 = tx_q16.saturating_add(tx_step_q16.saturating_mul((flat_x1 - flat_x0) as i64));
+                px = flat_x1;
+                continue;
+            }
+            if use_hgrad_flat_span && px == flat_x0 {
+                let s_col = (flat_x0 - origin_x) as usize;
+                let e_col = (flat_x1 - origin_x) as usize;
+                if let Some(slice) = target.get_mut((row_offset + s_col)..(row_offset + e_col)) {
+                    let mut cur_tx = tx_q16;
+                    if bg.a() == 255 && bg_grad.a() == 255 && !P::NEEDS_DITHER {
+                        for dst_px in slice.iter_mut() {
+                            let c = bg.lerp(bg_grad, (cur_tx >> 16).clamp(0, 256) as u16);
+                            *dst_px = P::from_color(c);
+                            cur_tx += tx_step_q16;
+                        }
+                    } else {
+                        for (i, dst_px) in slice.iter_mut().enumerate() {
+                            let c = bg.lerp(bg_grad, (cur_tx >> 16).clamp(0, 256) as u16);
+                            if c.a() == 255 {
+                                *dst_px = if P::NEEDS_DITHER {
+                                    P::from_color_dithered(c, flat_x0 + i as i16, py)
+                                } else {
+                                    P::from_color(c)
+                                };
+                            } else if c.a() > 0 {
+                                *dst_px = dst_px.blend(c, 255);
+                            }
+                            cur_tx += tx_step_q16;
                         }
                     }
+                    tx_q16 = cur_tx;
                 }
                 px = flat_x1;
                 continue;

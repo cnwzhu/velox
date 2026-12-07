@@ -13,10 +13,23 @@ use crate::style::{AlignItems, Color, Easing, Edges, LoopMode, Style, StyleRefin
 
 use super::div_node::{
     duration_to_ms, pack_visual_flags, DivExtPtr, DivExtended, DivInteractivity, DivNode,
-    DivRareHandlers, DivStateStyles, DivVisual, EnterFrom, TransitionSpec, FOCUS_BORDER_NONE,
-    NO_FOCUS_BORDER_DIV_VISUAL,
+    DivRareHandlers, DivStateStyles, DivVisual, DivVisualPtr, EnterFrom, TransitionSpec,
+    FOCUS_BORDER_NONE, NO_FOCUS_BORDER_DIV_VISUAL,
 };
 use super::{Element, ElementNode, IntoElement};
+
+#[inline(always)]
+fn element_is_non_deferrable(elem: &Element<'_>) -> bool {
+    match elem {
+        Element::Div(d) => d.has_non_deferrable_subtree(),
+        Element::SubView { .. } => true,
+        Element::Img(img) => matches!(
+            img.source,
+            super::SpriteSource::Arc { spin_period_ms, .. } if spin_period_ms > 0
+        ),
+        _ => false,
+    }
+}
 
 impl<'a> IntoElement<'a> for Div<'a> {
     #[inline(always)]
@@ -176,10 +189,25 @@ impl<'a> IntoElement<'a> for Div<'a> {
             flags |= 1 << 7;
         }
 
+        let self_non_deferrable = self.child_non_deferrable
+            || self.is_overlay
+            || self.focusable
+            || self.is_ime_caret
+            || self.transition.is_some()
+            || self.pos.is_some()
+            || self.margin.left < 0
+            || self.margin.right < 0
+            || self.margin.top < 0
+            || self.margin.bottom < 0
+            || self.layout_ext.sticky_top.is_some()
+            || self.effects.transform.is_some()
+            || self.effects.filter.drop_shadow.is_some()
+            || self.effects.filter.blur_radius > 0;
+
         Element::Div(DivNode {
             style: self.style,
             first_child: self.first_child,
-            visual,
+            visual: DivVisualPtr::new(visual, self_non_deferrable),
             interact,
             raw_id: self.id.unwrap_or(0),
             raw_active_bg: self.active_bg.unwrap_or(Color::TRANSPARENT),
@@ -299,6 +327,8 @@ pub struct Div<'a> {
     pub external_texture: Option<crate::paint::ExternalTextureSpec>,
     /// 高级布局扩展（`aspect_ratio` / Grid `span` & `fr` / `sticky_top` / RTL 镜像 / 滚动链，未设时零分配）。
     pub layout_ext: crate::paint::LayoutExtras<'a>,
+    /// 底向上 O(1) 传播标记：是否存在不可延迟构树的子元素（避免布局阶段递归扫描数万个子节点）。
+    child_non_deferrable: bool,
 }
 
 /// 构造一个基础弹性盒容器（完全复刻 HTML/Tailwind 的 `div` 直觉）。
@@ -357,6 +387,7 @@ pub fn div<'a>() -> Div<'a> {
         effects: PaintEffects::EMPTY,
         external_texture: None,
         layout_ext: crate::paint::LayoutExtras::EMPTY,
+        child_non_deferrable: false,
     }
 }
 
@@ -1428,9 +1459,13 @@ impl<'a> Div<'a> {
         self
     }
 
-    /// 链式追加单个子节点（通过 `ScratchArena` + `Cell` 侵入式链表连接，$O(1)$ 耗时，100% 遵循 Stacked Borrows 安全规范）。
-    pub fn child(mut self, cx: &'a FrameScope, child: impl IntoElement<'a>) -> Self {
+    /// 原地追加单个子节点（`&mut self` 零拷贝尾插，适合循环内批量构建长列表以消除大构造器按值移动）。
+    #[inline(always)]
+    pub fn push_child(&mut self, cx: &'a FrameScope, child: impl IntoElement<'a>) {
         let elem = child.into_element(cx);
+        if element_is_non_deferrable(&elem) {
+            self.child_non_deferrable = true;
+        }
         let node: &'a ElementNode<'a> = cx.arena().alloc_temp(ElementNode {
             element: elem,
             next_sibling: Cell::new(None),
@@ -1441,6 +1476,12 @@ impl<'a> Div<'a> {
             self.first_child = Some(node);
         }
         self.last_child = Some(node);
+    }
+
+    /// 链式追加单个子节点（通过 `ScratchArena` + `Cell` 侵入式链表连接，$O(1)$ 耗时，100% 遵循 Stacked Borrows 安全规范）。
+    #[inline(always)]
+    pub fn child(mut self, cx: &'a FrameScope, child: impl IntoElement<'a>) -> Self {
+        self.push_child(cx, child);
         self
     }
 
@@ -1454,13 +1495,14 @@ impl<'a> Div<'a> {
     }
 
     /// 批量追加任意迭代器生成的子节点序列。
+    #[inline(always)]
     pub fn children<I, E>(mut self, cx: &'a FrameScope, iter: I) -> Self
     where
         I: IntoIterator<Item = E>,
         E: IntoElement<'a>,
     {
         for item in iter {
-            self = self.child(cx, item);
+            self.push_child(cx, item);
         }
         self
     }

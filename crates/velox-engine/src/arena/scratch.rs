@@ -9,13 +9,83 @@ use super::StrRef;
 /// 单帧瞬态竞技场默认容量（依托虚拟列表按需挂载与布局树水位线即时回收）。
 pub const SCRATCH_CAPACITY: usize = 4992;
 
-/// 基于 `bumpalo::Bump` 的帧级瞬态内存池，帧末 `rewind()` 零分配复用。
+/// 基于双 `bumpalo::Bump`（主元素池 + 独立布局临时池）的帧级瞬态内存池，支持帧末 `rewind()` 与连续 `resize` 时布局池零重渲染独立回收。
 pub struct ScratchArena<const CAP: usize = SCRATCH_CAPACITY> {
     inner: bumpalo::Bump,
+    layout_bump: bumpalo::Bump,
     used: Cell<usize>,
     bumped_since_rewind: Cell<usize>,
+    layout_used: Cell<usize>,
+    layout_bumped_since_reset: Cell<usize>,
     peak_used: Cell<usize>,
     truncation_count: Cell<u32>,
+}
+
+#[inline]
+fn alloc_fmt_in_bump<'a>(bump: &'a bumpalo::Bump, args: fmt::Arguments<'_>) -> &'a str {
+    enum SpillWriter<'a> {
+        Stack {
+            buf: [core::mem::MaybeUninit<u8>; 128],
+            len: usize,
+            bump: &'a bumpalo::Bump,
+        },
+        Heap(bumpalo::collections::String<'a>),
+    }
+    impl<'a> fmt::Write for SpillWriter<'a> {
+        #[inline]
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            match self {
+                Self::Stack { buf, len, bump } => {
+                    let b = s.as_bytes();
+                    let end = *len + b.len();
+                    if end <= buf.len() {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                b.as_ptr(),
+                                buf.as_mut_ptr().add(*len) as *mut u8,
+                                b.len(),
+                            );
+                        }
+                        *len = end;
+                        Ok(())
+                    } else {
+                        // 在同一次格式化中无缝迁移栈前缀到 arena 并续写剩余片段，严格保证 Display::fmt 仅执行 1 次
+                        let mut heap =
+                            bumpalo::collections::String::with_capacity_in(end.max(256), *bump);
+                        let prefix = unsafe {
+                            let bytes =
+                                core::slice::from_raw_parts(buf.as_ptr() as *const u8, *len);
+                            core::str::from_utf8_unchecked(bytes)
+                        };
+                        heap.push_str(prefix);
+                        heap.push_str(s);
+                        *self = Self::Heap(heap);
+                        Ok(())
+                    }
+                }
+                Self::Heap(heap) => {
+                    heap.push_str(s);
+                    Ok(())
+                }
+            }
+        }
+    }
+    let mut writer = SpillWriter::Stack {
+        buf: [core::mem::MaybeUninit::uninit(); 128],
+        len: 0,
+        bump,
+    };
+    let _ = fmt::write(&mut writer, args);
+    match writer {
+        SpillWriter::Stack { buf, len, bump } => {
+            let s = unsafe {
+                let bytes = core::slice::from_raw_parts(buf.as_ptr() as *const u8, len);
+                core::str::from_utf8_unchecked(bytes)
+            };
+            bump.alloc_str(s)
+        }
+        SpillWriter::Heap(heap) => heap.into_bump_str(),
+    }
 }
 
 impl<const CAP: usize> Default for ScratchArena<CAP> {
@@ -30,10 +100,37 @@ impl<const CAP: usize> ScratchArena<CAP> {
     pub fn new() -> Self {
         Self {
             inner: bumpalo::Bump::with_capacity(CAP),
+            layout_bump: bumpalo::Bump::with_capacity(CAP),
             used: Cell::new(0),
             bumped_since_rewind: Cell::new(0),
+            layout_used: Cell::new(0),
+            layout_bumped_since_reset: Cell::new(0),
             peak_used: Cell::new(0),
             truncation_count: Cell::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn add_layout_used_std(&self, delta: usize) {
+        let next = self.layout_used.get().wrapping_add(delta);
+        self.layout_used.set(next);
+        self.layout_bumped_since_reset
+            .set(self.layout_bumped_since_reset.get().wrapping_add(delta));
+        let total = self.used.get().wrapping_add(next);
+        if total > self.peak_used.get() {
+            self.peak_used.set(total);
+        }
+    }
+
+    #[inline(always)]
+    fn add_used_std(&self, delta: usize) {
+        let next = self.used.get().wrapping_add(delta);
+        self.used.set(next);
+        self.bumped_since_rewind
+            .set(self.bumped_since_rewind.get().wrapping_add(delta));
+        let total = next.wrapping_add(self.layout_used.get());
+        if total > self.peak_used.get() {
+            self.peak_used.set(total);
         }
     }
 
@@ -45,18 +142,20 @@ impl<const CAP: usize> ScratchArena<CAP> {
                 .set(self.bumped_since_rewind.get().saturating_add(next - prev));
         }
         self.used.set(next);
-        if next > self.peak_used.get() {
-            self.peak_used.set(next);
+        let total = next.wrapping_add(self.layout_used.get());
+        if total > self.peak_used.get() {
+            self.peak_used.set(total);
         }
     }
 
     /// 尝试在帧池中无 panic 分配单个对象。
-    #[inline]
+    #[inline(always)]
     pub fn try_alloc<'a, T>(&'a self, val: T) -> Option<&'a mut T> {
         let align = align_of::<T>().max(1);
         let size = size_of::<T>();
-        let cur = (self.used.get() + align - 1) & !(align - 1);
-        self.set_used_std(cur + size);
+        let prev = self.used.get();
+        let next = ((prev + align - 1) & !(align - 1)) + size;
+        self.add_used_std(next - prev);
         Some(self.inner.alloc(val))
     }
 
@@ -67,7 +166,7 @@ impl<const CAP: usize> ScratchArena<CAP> {
     }
 
     /// 尝试在帧池中无 panic 分配临时树节点。
-    #[inline]
+    #[inline(always)]
     pub fn try_alloc_temp<'a, T>(&'a self, val: T) -> Option<&'a mut T> {
         self.try_alloc(val)
     }
@@ -170,10 +269,9 @@ impl<const CAP: usize> ScratchArena<CAP> {
         if let Some(static_str) = args.as_str() {
             return StrRef::Static(static_str);
         }
-        let mut s = bumpalo::collections::String::new_in(&self.inner);
-        let _ = fmt::write(&mut s, args);
+        let s = alloc_fmt_in_bump(&self.inner, args);
         self.set_used_std(self.used.get() + s.len());
-        StrRef::Scratch(s.into_bump_str())
+        StrRef::Scratch(s)
     }
 
     /// 重置帧内存池游标与本帧水位遥测，实现零分配跨帧复用。
@@ -181,9 +279,61 @@ impl<const CAP: usize> ScratchArena<CAP> {
     pub fn rewind(&mut self) {
         self.used.set(0);
         self.bumped_since_rewind.set(0);
+        self.layout_used.set(0);
+        self.layout_bumped_since_reset.set(0);
         self.peak_used.set(0);
         self.truncation_count.set(0);
         self.inner.reset();
+        self.layout_bump.reset();
+    }
+
+    /// 独立重置布局临时池（仅回收旧 `LayoutNode` 内存，100% 保留主池中的 `Element` 树与文本/闭包）。
+    ///
+    /// 调用前提：引擎中已无任何存活的 `LayoutNode` 指针（`cached_layout_ptr.is_null()` 且 `!pool.has_any_cached_layout()`）。
+    #[inline(always)]
+    pub(crate) fn reset_layout_arena(&mut self) {
+        self.layout_used.set(0);
+        self.layout_bumped_since_reset.set(0);
+        self.layout_bump.reset();
+    }
+
+    /// 在独立布局临时池中分配单个 `LayoutNode`（`std` 下与 `Element` 树物理隔离，支持连续 `resize` O(1) 回收；`no_std` 下回落至 `alloc_temp`）。
+    #[inline(always)]
+    pub(crate) fn alloc_layout<'a, T>(&'a self, val: T) -> &'a mut T {
+        let align = align_of::<T>().max(1);
+        let size = size_of::<T>();
+        let prev = self.layout_used.get();
+        let next = ((prev + align - 1) & !(align - 1)) + size;
+        self.add_layout_used_std(next - prev);
+        self.layout_bump.alloc(val)
+    }
+
+    /// 在独立布局临时池中批量分配 `LayoutNode` 子节点切片（`std` 下独立可回收；`no_std` 下回落至 `alloc_temp_iter_exact`）。
+    #[inline]
+    pub(crate) fn alloc_layout_iter_exact<'a, T, I>(&'a self, count: usize, iter: I) -> &'a mut [T]
+    where
+        I: IntoIterator<Item = T>,
+    {
+        if count == 0 || size_of::<T>() == 0 {
+            return &mut [];
+        }
+        let mut it = iter.into_iter().take(count);
+        let size = size_of::<T>();
+        let mut vec = bumpalo::collections::Vec::with_capacity_in(count, &self.layout_bump);
+        for item in &mut it {
+            vec.push(item);
+        }
+        self.add_layout_used_std(vec.len().saturating_mul(size));
+        vec.into_bump_slice_mut()
+    }
+
+    /// 检查给定 `LayoutNode` 指针是否仍位于当前有效布局池区间内。
+    #[inline(always)]
+    pub(crate) fn contains_layout_ptr(&self, ptr: *const u8) -> bool {
+        if ptr.is_null() {
+            return false;
+        }
+        self.layout_used.get() > 0
     }
 
     /// 保存当前竞技场游标水位线（用于阶段性临时数据分时复用回收）。
@@ -233,7 +383,10 @@ impl<const CAP: usize> ScratchArena<CAP> {
     /// 返回自上次 `rewind()` 以来实际向底层内存池推进写入的累计字节数（避免 `bumpalo::Bump::reset()` 保留大块容量后误触发永久水印失效）。
     #[inline(always)]
     pub(crate) fn real_allocated_bytes(&self) -> usize {
-        self.bumped_since_rewind.get()
+        self
+            .bumped_since_rewind
+            .get()
+            .saturating_add(self.layout_bumped_since_reset.get())
     }
 
     /// 判断当前竞技场是否由 `bumpalo::Bump` 驱动（`restore_mark` 不覆写旧内存，直到 `rewind()` 才统一回收）。

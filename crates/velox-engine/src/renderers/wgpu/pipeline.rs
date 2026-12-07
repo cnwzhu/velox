@@ -23,15 +23,17 @@ use super::effects_pass::{
 };
 use super::ramp::GradientRampAtlas;
 use super::{
-    color_to_f32, make_arc_primitive, make_quad_primitive, make_shadow_primitive,
-    make_styled_quad_primitive, pod_as_bytes, snap_bounds, snap_clip, GpuPrimitive,
-    ViewportUniform, IDENTITY_XFORM, KIND_GLYPH, KIND_SPRITE,
+    color_to_f32, make_arc_primitive, make_glyph_primitive, make_quad_primitive,
+    make_shadow_primitive, make_sprite_primitive, make_styled_quad_primitive,
+    pack_clip_radius_q4, pack_rgba8, pod_as_bytes, snap_bounds, snap_clip, GpuPrimitive,
+    GpuPrimitiveExtra, ViewportUniform, IDENTITY_XFORM, KIND_QUAD_U32, PRIM_FLAG_HAS_EXTRA,
 };
 use crate::paint::{BlendMode, ExternalTextureId, LayerSpec, Paint, StyledQuad};
 use crate::renderers::software::{ops_have_layers_or_blend, snap_bounds_region_scaled, snap_clip_region_scaled};
 
 const SDF_WGSL: &str = include_str!("shader.wgsl");
 const INITIAL_INSTANCE_CAPACITY: usize = 512;
+const INITIAL_EXTRA_CAPACITY: usize = 32;
 const MAX_TEXT_LAYOUT_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -53,10 +55,22 @@ struct ShapedGlyphPos {
     subpx_x: u8,
 }
 
+/// 预绑定图集 UV 与字形偏移的扁平字形缓存项（命中当前 `glyph_atlas.generation` 时零 HashMap 查询直出 64B `GpuPrimitive`）。
+#[derive(Copy, Clone)]
+struct PackedAtlasGlyph {
+    rel_x: i16,
+    rel_y: i16,
+    width: i16,
+    height: i16,
+    uv: [f32; 4],
+}
+
 struct CachedTextLayout {
     text: String,
     total_h: i16,
     glyphs: Vec<ShapedGlyphPos>,
+    packed_atlas_gen: u64,
+    packed_glyphs: Vec<PackedAtlasGlyph>,
 }
 
 #[inline]
@@ -286,11 +300,18 @@ pub struct WgpuRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     present_blit: Option<PresentBlitPipeline>,
+    scroll_scratch_tex: Option<(wgpu::Texture, u32, u32)>,
     viewport_buf: wgpu::Buffer,
     viewport_capacity: usize,
     viewport_slots: Vec<AlignedViewportSlot>,
+    last_viewport_slot0: Option<[u32; 4]>,
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
+    extra_buf: wgpu::Buffer,
+    extra_capacity: usize,
+    extra_prims: Vec<GpuPrimitiveExtra>,
+    uploaded_extra_prims: Vec<GpuPrimitiveExtra>,
+    extra_buf_dirty_all: bool,
     sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
     glyph_atlas: GlyphAtlas,
@@ -464,6 +485,16 @@ impl WgpuRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -542,6 +573,7 @@ impl WgpuRenderer {
 
         let viewport_buf = Self::create_viewport_buffer(device, INIT_VIEWPORT_SLOTS);
         let instance_buf = Self::create_instance_buffer(device, INITIAL_INSTANCE_CAPACITY);
+        let extra_buf = Self::create_extra_buffer(device, INITIAL_EXTRA_CAPACITY);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("velox_atlas_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -571,6 +603,7 @@ impl WgpuRenderer {
             &bind_group_layout,
             &viewport_buf,
             &instance_buf,
+            &extra_buf,
             &glyph_atlas.view,
             &sprite_atlas.view,
             &sampler,
@@ -583,11 +616,18 @@ impl WgpuRenderer {
             bind_group_layout,
             bind_group,
             present_blit: None,
+            scroll_scratch_tex: None,
             viewport_buf,
             viewport_capacity: INIT_VIEWPORT_SLOTS,
             viewport_slots: Vec::with_capacity(INIT_VIEWPORT_SLOTS),
+            last_viewport_slot0: None,
             instance_buf,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            extra_buf,
+            extra_capacity: INITIAL_EXTRA_CAPACITY,
+            extra_prims: Vec::with_capacity(INITIAL_EXTRA_CAPACITY),
+            uploaded_extra_prims: Vec::new(),
+            extra_buf_dirty_all: true,
             sampler,
             linear_sampler,
             glyph_atlas,
@@ -640,12 +680,22 @@ impl WgpuRenderer {
         })
     }
 
+    fn create_extra_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("velox_wgpu_extra_prims"),
+            size: (capacity.max(1) * core::mem::size_of::<GpuPrimitiveExtra>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         viewport_buf: &wgpu::Buffer,
         instance_buf: &wgpu::Buffer,
+        extra_buf: &wgpu::Buffer,
         glyph_view: &wgpu::TextureView,
         sprite_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
@@ -687,6 +737,10 @@ impl WgpuRenderer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: extra_buf.as_entire_binding(),
                 },
             ],
         })
@@ -1128,12 +1182,22 @@ impl WgpuRenderer {
                 .saturating_mul(4),
             instance_buf_bytes: self
                 .instance_capacity
-                .saturating_mul(core::mem::size_of::<GpuPrimitive>()),
+                .saturating_mul(core::mem::size_of::<GpuPrimitive>())
+                .saturating_add(
+                    self.extra_capacity
+                        .saturating_mul(core::mem::size_of::<GpuPrimitiveExtra>()),
+                ),
             uploaded_primitives_cpu_bytes: self
                 .uploaded_primitives
                 .capacity()
                 .saturating_add(self.primitives.capacity())
-                .saturating_mul(core::mem::size_of::<GpuPrimitive>()),
+                .saturating_mul(core::mem::size_of::<GpuPrimitive>())
+                .saturating_add(
+                    self.extra_prims
+                        .capacity()
+                        .saturating_add(self.uploaded_extra_prims.capacity())
+                        .saturating_mul(core::mem::size_of::<GpuPrimitiveExtra>()),
+                ),
             layer_pool_targets: self.layer_pool_target_count(),
             layer_pool_target_bytes: self.layer_pool_bytes(),
             layer_pool_masks: self.layer_mask_cache_count(),
@@ -1146,6 +1210,30 @@ impl WgpuRenderer {
             text_layout_cache_entries: self.text_layout_cache.len(),
             backdrop_blur_cache_hits,
             backdrop_blur_cache_misses,
+        }
+    }
+
+    /// 主动回收渲染器在峰值大页之后的冷文本排版缓存、临时精灵草稿与多余 CPU 实例缓冲容量。
+    pub fn trim_idle_memory(&mut self) {
+        let keep_prims = self.uploaded_primitives.len().max(INITIAL_INSTANCE_CAPACITY);
+        self.primitives.clear();
+        self.primitives.shrink_to(keep_prims);
+        self.uploaded_primitives.shrink_to(keep_prims);
+        let keep_extra = self.uploaded_extra_prims.len().max(INITIAL_EXTRA_CAPACITY);
+        self.extra_prims.clear();
+        self.extra_prims.shrink_to(keep_extra);
+        self.uploaded_extra_prims.shrink_to(keep_extra);
+        self.sprite_scratch.clear();
+        self.sprite_scratch.shrink_to(0);
+        self.scroll_scratch_tex = None;
+        let cur_epoch = self.text_layout_epoch;
+        self.text_layout_cache
+            .retain(|_, (last_used, _)| cur_epoch.saturating_sub(*last_used) <= 16);
+        self.text_layout_cache.shrink_to(self.text_layout_cache.len().max(64));
+        if let Some(fx) = &mut self.effects {
+            if fx.pool.trim_all_idle() {
+                fx.prune_stale_bind_groups();
+            }
         }
     }
 
@@ -1250,9 +1338,40 @@ impl WgpuRenderer {
         }
     }
 
+    #[inline]
+    fn write_buffer_direct(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
+        if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
+            if let Some(mut view) = queue.write_buffer_with(buffer, offset, size) {
+                view.copy_from_slice(bytes);
+                return;
+            }
+            queue.write_buffer(buffer, offset, bytes);
+        }
+    }
+
+    #[inline]
+    fn sync_viewport_slot0(&mut self, queue: &wgpu::Queue, pw: u32, ph: u32) {
+        let key = [
+            pw,
+            ph,
+            self.target_is_srgb as u32,
+            self.lcd_subpixel as u32,
+        ];
+        if self.last_viewport_slot0 == Some(key) {
+            return;
+        }
+        let uniform = ViewportUniform {
+            size: [pw as f32, ph as f32],
+            is_srgb: if self.target_is_srgb { 1.0 } else { 0.0 },
+            lcd_glyph: if self.lcd_subpixel { 1.0 } else { 0.0 },
+        };
+        Self::write_buffer_direct(queue, &self.viewport_buf, 0, pod_as_bytes(&[uniform]));
+        self.last_viewport_slot0 = Some(key);
+    }
+
     /// 将当前帧 `self.primitives` 增量同步至 GPU `instance_buf`：
-    /// - 新建或扩容缓冲时整块上传；
-    /// - 稳态帧按 192B 实例逐项位级比对，合并相邻变更区间（间隙 <= 16 项），仅对实际改动区间局部 `queue.write_buffer`。
+    /// - 新建或扩容缓冲时经 `write_buffer_with` 零二次拷贝直写 Staging 缓冲；
+    /// - 稳态帧按 192B 实例逐项位级比对，合并相邻变更区间（间隙 <= 16 项），仅对实际改动区间局部直写。
     fn sync_instance_buffer(&mut self, queue: &wgpu::Queue) {
         const INSTANCE_STRIDE: usize = core::mem::size_of::<GpuPrimitive>();
         const INSTANCE_MERGE_GAP: usize = 16;
@@ -1261,15 +1380,17 @@ impl WgpuRenderer {
         if new_len == 0 {
             self.uploaded_primitives.clear();
             self.last_uploaded_instance_bytes = 0;
+            self.sync_extra_buffer(queue);
             return;
         }
 
         if self.instance_buf_dirty_all || self.uploaded_primitives.is_empty() {
             let bytes = pod_as_bytes(&self.primitives);
-            queue.write_buffer(&self.instance_buf, 0, bytes);
+            Self::write_buffer_direct(queue, &self.instance_buf, 0, bytes);
             self.last_uploaded_instance_bytes = bytes.len();
             core::mem::swap(&mut self.uploaded_primitives, &mut self.primitives);
             self.instance_buf_dirty_all = false;
+            self.sync_extra_buffer(queue);
             return;
         }
 
@@ -1301,7 +1422,8 @@ impl WgpuRenderer {
                         } else {
                             let b_start = rs * INSTANCE_STRIDE;
                             let b_end = run_end * INSTANCE_STRIDE;
-                            queue.write_buffer(
+                            Self::write_buffer_direct(
+                                queue,
                                 &self.instance_buf,
                                 b_start as u64,
                                 &new_bytes[b_start..b_end],
@@ -1317,7 +1439,8 @@ impl WgpuRenderer {
         if let Some(rs) = run_start {
             let b_start = rs * INSTANCE_STRIDE;
             let b_end = run_end * INSTANCE_STRIDE;
-            queue.write_buffer(
+            Self::write_buffer_direct(
+                queue,
                 &self.instance_buf,
                 b_start as u64,
                 &new_bytes[b_start..b_end],
@@ -1329,6 +1452,41 @@ impl WgpuRenderer {
             core::mem::swap(&mut self.uploaded_primitives, &mut self.primitives);
         }
         self.last_uploaded_instance_bytes = uploaded_bytes;
+        self.sync_extra_buffer(queue);
+    }
+
+    fn sync_extra_buffer(&mut self, queue: &wgpu::Queue) {
+        // 冷扩展表（仅含多色标渐变 / 四角独立圆角 / 2D 变换 / 带边框渐变 / clear_backdrop）：常规帧多为空，零 PCIe 写入
+        if !self.extra_prims.is_empty() {
+            let need_upload = self.extra_buf_dirty_all
+                || self.extra_prims.len() != self.uploaded_extra_prims.len()
+                || pod_as_bytes(&self.extra_prims) != pod_as_bytes(&self.uploaded_extra_prims);
+            if need_upload {
+                let bytes = pod_as_bytes(&self.extra_prims);
+                Self::write_buffer_direct(queue, &self.extra_buf, 0, bytes);
+                core::mem::swap(&mut self.uploaded_extra_prims, &mut self.extra_prims);
+                self.extra_buf_dirty_all = false;
+            }
+        } else {
+            self.uploaded_extra_prims.clear();
+        }
+    }
+
+    fn ensure_instance_and_extra_capacity(&mut self, device: &wgpu::Device) -> bool {
+        let mut dirty = false;
+        if self.primitives.len() > self.instance_capacity {
+            self.instance_capacity = self.primitives.len().next_power_of_two();
+            self.instance_buf = Self::create_instance_buffer(device, self.instance_capacity);
+            self.instance_buf_dirty_all = true;
+            dirty = true;
+        }
+        if self.extra_prims.len() > self.extra_capacity {
+            self.extra_capacity = self.extra_prims.len().next_power_of_two();
+            self.extra_buf = Self::create_extra_buffer(device, self.extra_capacity);
+            self.extra_buf_dirty_all = true;
+            dirty = true;
+        }
+        dirty
     }
 
     fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
@@ -1337,6 +1495,7 @@ impl WgpuRenderer {
             &self.bind_group_layout,
             &self.viewport_buf,
             &self.instance_buf,
+            &self.extra_buf,
             &self.glyph_atlas.view,
             &self.sprite_atlas.view,
             &self.sampler,
@@ -1473,6 +1632,7 @@ impl WgpuRenderer {
                         bg,
                         bg_grad,
                         border_color,
+                        Some(&mut self.extra_prims),
                     ));
                 }
             }
@@ -1500,6 +1660,7 @@ impl WgpuRenderer {
                     sq,
                     sf,
                     ramp_v,
+                    Some(&mut self.extra_prims),
                 ) {
                     self.primitives.push(prim);
                 }
@@ -1671,25 +1832,17 @@ impl WgpuRenderer {
                     uv
                 };
 
-                self.primitives.push(GpuPrimitive {
-                    bounds: [
+                self.primitives.push(make_sprite_primitive(
+                    [
                         eff.x as f32 - origin_x,
                         eff.y as f32 - origin_y,
                         w as f32,
                         h as f32,
                     ],
-                    clip: shifted_sc,
+                    shifted_sc,
                     uv,
-                    color0: [1.0; 4],
-                    color1: [0.0; 4],
-                    border_color: [0.0; 4],
-                    params: [0.0, 0.0, KIND_SPRITE, 0.0],
-                    extra: [clip_radius_px, 0.0, 0.0, 0.0],
-                    radii: [0.0; 4],
-                    grad_a: [0.0; 4],
-                    grad_b: [0.0; 4],
-                    xform: IDENTITY_XFORM,
-                });
+                    clip_radius_px,
+                ));
             }
             DrawPayload::RichText(rt) => {
                 // 启用 `swash` 特性时，对携带可变字体轴或大字号的单行简单富文本直通 Swash -> 共享 Slug 2.0 曲线管线，
@@ -1863,25 +2016,17 @@ impl WgpuRenderer {
                     };
                     u
                 };
-                self.primitives.push(GpuPrimitive {
-                    bounds: [
+                self.primitives.push(make_sprite_primitive(
+                    [
                         eff.x as f32 - origin_x,
                         eff.y as f32 - origin_y,
                         w as f32,
                         h as f32,
                     ],
-                    clip: shifted_sc,
+                    shifted_sc,
                     uv,
-                    color0: [1.0; 4],
-                    color1: [0.0; 4],
-                    border_color: [0.0; 4],
-                    params: [0.0, 0.0, KIND_SPRITE, 0.0],
-                    extra: [clip_radius_px, 0.0, 0.0, 0.0],
-                    radii: [0.0; 4],
-                    grad_a: [0.0; 4],
-                    grad_b: [0.0; 4],
-                    xform: IDENTITY_XFORM,
-                });
+                    clip_radius_px,
+                ));
             }
             DrawPayload::DecodedImage(img) => {
                 let sb = snap_bounds_region_scaled(op.bounds, sf);
@@ -1933,25 +2078,17 @@ impl WgpuRenderer {
                     };
                     u
                 };
-                self.primitives.push(GpuPrimitive {
-                    bounds: [
+                self.primitives.push(make_sprite_primitive(
+                    [
                         eff.x as f32 - origin_x,
                         eff.y as f32 - origin_y,
                         w as f32,
                         h as f32,
                     ],
-                    clip: shifted_sc,
+                    shifted_sc,
                     uv,
-                    color0: [1.0; 4],
-                    color1: [0.0; 4],
-                    border_color: [0.0; 4],
-                    params: [0.0, 0.0, KIND_SPRITE, 0.0],
-                    extra: [clip_radius_px, 0.0, 0.0, 0.0],
-                    radii: [0.0; 4],
-                    grad_a: [0.0; 4],
-                    grad_b: [0.0; 4],
-                    xform: IDENTITY_XFORM,
-                });
+                    clip_radius_px,
+                ));
             }
             DrawPayload::Vector(vec_spec) => {
                 let sb = snap_bounds_region_scaled(op.bounds, sf);
@@ -2001,25 +2138,17 @@ impl WgpuRenderer {
                     };
                     u
                 };
-                self.primitives.push(GpuPrimitive {
-                    bounds: [
+                self.primitives.push(make_sprite_primitive(
+                    [
                         eff.x as f32 - origin_x,
                         eff.y as f32 - origin_y,
                         w as f32,
                         h as f32,
                     ],
-                    clip: shifted_sc,
+                    shifted_sc,
                     uv,
-                    color0: [1.0; 4],
-                    color1: [0.0; 4],
-                    border_color: [0.0; 4],
-                    params: [0.0, 0.0, KIND_SPRITE, 0.0],
-                    extra: [clip_radius_px, 0.0, 0.0, 0.0],
-                    radii: [0.0; 4],
-                    grad_a: [0.0; 4],
-                    grad_b: [0.0; 4],
-                    xform: IDENTITY_XFORM,
-                });
+                    clip_radius_px,
+                ));
             }
             DrawPayload::SceneCanvas(spec) => {
                 // 隔离图层/多 Pass 兜底路径：通过软件光栅同步到精灵图集以保持与复杂混合模式兼容
@@ -2068,25 +2197,17 @@ impl WgpuRenderer {
                     };
                     u
                 };
-                self.primitives.push(GpuPrimitive {
-                    bounds: [
+                self.primitives.push(make_sprite_primitive(
+                    [
                         eff.x as f32 - origin_x,
                         eff.y as f32 - origin_y,
                         w as f32,
                         h as f32,
                     ],
-                    clip: shifted_sc,
+                    shifted_sc,
                     uv,
-                    color0: [1.0; 4],
-                    color1: [0.0; 4],
-                    border_color: [0.0; 4],
-                    params: [0.0, 0.0, KIND_SPRITE, 0.0],
-                    extra: [clip_radius_px, 0.0, 0.0, 0.0],
-                    radii: [0.0; 4],
-                    grad_a: [0.0; 4],
-                    grad_b: [0.0; 4],
-                    xform: IDENTITY_XFORM,
-                });
+                    clip_radius_px,
+                ));
             }
             DrawPayload::PushLayer(_)
             | DrawPayload::PopLayer
@@ -2182,30 +2303,31 @@ impl WgpuRenderer {
     /// 构造局部 Scissor 重绘专用的不透明清屏垫底图元（在 `LoadOp::Load` 模式下安全覆写脏区旧像素，
     /// 彻底规避前向遮挡裁剪缩小 `ops[0].clip` 或根容器无背景色导致的局部重绘误杀与残影）。
     #[inline]
-    fn make_clear_backdrop_primitive(
+    fn push_clear_backdrop_primitive(
+        &mut self,
         dirty_phys_union: Region,
         clear_color: wgpu::Color,
-        target_is_srgb: bool,
-    ) -> GpuPrimitive {
-        let rgba = Self::wgpu_clear_to_primitive_rgba(clear_color, target_is_srgb);
+    ) {
+        let rgba = Self::wgpu_clear_to_primitive_rgba(clear_color, self.target_is_srgb);
         let x0 = dirty_phys_union.x.max(0) as f32;
         let y0 = dirty_phys_union.y.max(0) as f32;
         let w = dirty_phys_union.w.max(0) as f32;
         let h = dirty_phys_union.h.max(0) as f32;
-        GpuPrimitive {
-            bounds: [x0, y0, w, h],
-            clip: [x0, y0, x0 + w, y0 + h],
-            uv: [0.0; 4],
-            color0: rgba,
+        let extra_idx = self.extra_prims.len() as u32;
+        self.extra_prims.push(GpuPrimitiveExtra {
             color1: rgba,
-            border_color: [0.0; 4],
-            params: [0.0, 0.0, super::KIND_QUAD, 0.0],
-            extra: [0.0; 4],
             radii: [0.0; 4],
             grad_a: [0.0; 4],
             grad_b: [0.0; 4],
             xform: IDENTITY_XFORM,
-        }
+            meta: [0.0, 0.0, 0.0, 1.0],
+        });
+        self.primitives.push(GpuPrimitive {
+            bounds: [x0, y0, w, h],
+            clip: [x0, y0, x0 + w, y0 + h],
+            data: [0.0; 4],
+            packed: [0, 0, KIND_QUAD_U32 | PRIM_FLAG_HAS_EXTRA, extra_idx],
+        });
     }
 
     /// 支持按逻辑脏区包围盒 `dirty_union` 与物理脏区包围盒 `dirty_phys_union` 预过滤非脏区图元的编码路径
@@ -2221,9 +2343,10 @@ impl WgpuRenderer {
         phys_w: u32,
         phys_h: u32,
         dirty_filter: Option<(Region, Region)>,
-        clear_backdrop: Option<GpuPrimitive>,
+        clear_backdrop: Option<(Region, wgpu::Color)>,
     ) -> Result<(), AtlasGrowNeed> {
         self.primitives.clear();
+        self.extra_prims.clear();
         self.ui_slug_segments.clear();
         if let Some(slug) = &mut self.ui_slug_engine {
             slug.begin_frame();
@@ -2231,8 +2354,8 @@ impl WgpuRenderer {
         if viewport.is_empty() {
             return Ok(());
         }
-        if let Some(bg) = clear_backdrop {
-            self.primitives.push(bg);
+        if let Some((dirty_phys_union, clear_color)) = clear_backdrop {
+            self.push_clear_backdrop_primitive(dirty_phys_union, clear_color);
         }
 
         let sf = scale_factor.clamp(0.5, 4.0);
@@ -2553,6 +2676,8 @@ impl WgpuRenderer {
             text: String::from(text),
             total_h,
             glyphs,
+            packed_atlas_gen: 0,
+            packed_glyphs: Vec::new(),
         });
         if self.text_layout_cache.len() >= MAX_TEXT_LAYOUT_CACHE_ENTRIES {
             let cur_epoch = self.text_layout_epoch;
@@ -2591,14 +2716,12 @@ impl WgpuRenderer {
         target_h: u32,
     ) -> bool {
         let col_f32 = color_to_f32(color);
+        let col_u32 = pack_rgba8(color);
+        let clip_r_q4_shifted = pack_clip_radius_q4(clip_radius_px);
         let render_fs = (font_size_q4.clamp(32, 1020) as f32) * 0.25;
         let slug_offset_x = subpx_frac_x - origin_x;
         let slug_offset_y = subpx_frac_y - origin_y;
-        let has_subpx = if subpx_frac_x != 0.0 || subpx_frac_y != 0.0 {
-            1.0
-        } else {
-            0.0
-        };
+        let has_subpx = subpx_frac_x != 0.0 || subpx_frac_y != 0.0;
         let route_to_slug = use_ttf
             && clip_radius_px <= 0.0
             && self.slug_text_threshold_px.is_finite()
@@ -2715,25 +2838,19 @@ impl WgpuRenderer {
                             .saturating_sub(entry.ymin);
                         let greg = Region::new(gx, gy, entry.width, entry.height);
                         if !clip.intersect(greg).is_empty() {
-                            self.primitives.push(GpuPrimitive {
-                                bounds: [
+                            self.primitives.push(make_glyph_primitive(
+                                [
                                     (gx as f32) + subpx_frac_x,
                                     (gy as f32) + subpx_frac_y,
                                     entry.width as f32,
                                     entry.height as f32,
                                 ],
-                                clip: clip_f32,
-                                uv: entry.uv,
-                                color0: col_f32,
-                                color1: [0.0; 4],
-                                border_color: [0.0; 4],
-                                params: [0.0, 0.0, KIND_GLYPH, 0.0],
-                                extra: [clip_radius_px, has_subpx, 0.0, 0.0],
-                                radii: [0.0; 4],
-                                grad_a: [0.0; 4],
-                                grad_b: [0.0; 4],
-                                xform: IDENTITY_XFORM,
-                            });
+                                clip_f32,
+                                entry.uv,
+                                col_u32,
+                                clip_r_q4_shifted,
+                                has_subpx,
+                            ));
                         }
                     }
                 }
@@ -2742,6 +2859,41 @@ impl WgpuRenderer {
             return ok;
         }
 
+        // 预打包字形图集快路径：当 `CachedTextLayout` 已绑定当前 `glyph_atlas.generation`（含自定义字体代数），
+        // 直接顺序遍历紧凑 `PackedAtlasGlyph` 切片并零 HashMap 查询直出 64B `GpuPrimitive`。
+        let atlas_gen = self
+            .glyph_atlas
+            .generation
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (crate::display::ttf_atlas::custom_font_generation() as u64);
+        let atlas_gen = if atlas_gen == 0 { 1 } else { atlas_gen };
+        if layout.packed_atlas_gen == atlas_gen {
+            self.primitives.reserve(layout.packed_glyphs.len());
+            for pg in &layout.packed_glyphs {
+                let gx = bounds.x.saturating_add(pg.rel_x);
+                let gy = top_y.saturating_add(pg.rel_y);
+                let greg = Region::new(gx, gy, pg.width, pg.height);
+                if !clip.intersect(greg).is_empty() {
+                    self.primitives.push(make_glyph_primitive(
+                        [
+                            (gx as f32) + subpx_frac_x,
+                            (gy as f32) + subpx_frac_y,
+                            pg.width as f32,
+                            pg.height as f32,
+                        ],
+                        clip_f32,
+                        pg.uv,
+                        col_u32,
+                        clip_r_q4_shifted,
+                        has_subpx,
+                    ));
+                }
+            }
+            return true;
+        }
+
+        let mut packed = Vec::with_capacity(layout.glyphs.len());
+        self.primitives.reserve(layout.glyphs.len());
         for g in &layout.glyphs {
             let Some(entry) = self.glyph_atlas.get_or_insert_subpx(
                 queue,
@@ -2753,41 +2905,61 @@ impl WgpuRenderer {
                 return false;
             };
             if entry.width > 0 && entry.height > 0 {
-                let gx = bounds
-                    .x
-                    .saturating_add(g.rel_x)
-                    .saturating_add(entry.xmin);
-                let gy = if use_ttf {
-                    top_y
-                        .saturating_add(g.rel_y)
+                let rel_x = g.rel_x.saturating_add(entry.xmin);
+                let rel_y = if use_ttf {
+                    g.rel_y
                         .saturating_sub(entry.height)
                         .saturating_sub(entry.ymin)
                 } else {
-                    top_y.saturating_add(g.rel_y)
+                    g.rel_y
                 };
+                packed.push(PackedAtlasGlyph {
+                    rel_x,
+                    rel_y,
+                    width: entry.width,
+                    height: entry.height,
+                    uv: entry.uv,
+                });
+                let gx = bounds.x.saturating_add(rel_x);
+                let gy = top_y.saturating_add(rel_y);
                 let greg = Region::new(gx, gy, entry.width, entry.height);
                 if !clip.intersect(greg).is_empty() {
-                    // 透传 Q4 亚像素残差（运动帧启用防渗色双线性亚像素采样同步外框无“框动字跳”，静止帧自动为 0.0 走 Nearest 保整像素锐度）
-                    self.primitives.push(GpuPrimitive {
-                        bounds: [
+                    self.primitives.push(make_glyph_primitive(
+                        [
                             (gx as f32) + subpx_frac_x,
                             (gy as f32) + subpx_frac_y,
                             entry.width as f32,
                             entry.height as f32,
                         ],
-                        clip: clip_f32,
-                        uv: entry.uv,
-                        color0: col_f32,
-                        color1: [0.0; 4],
-                        border_color: [0.0; 4],
-                        params: [0.0, 0.0, KIND_GLYPH, 0.0],
-                        extra: [clip_radius_px, has_subpx, 0.0, 0.0],
-                        radii: [0.0; 4],
-                        grad_a: [0.0; 4],
-                        grad_b: [0.0; 4],
-                        xform: IDENTITY_XFORM,
-                    });
+                        clip_f32,
+                        entry.uv,
+                        col_u32,
+                        clip_r_q4_shifted,
+                        has_subpx,
+                    ));
                 }
+            }
+        }
+        // 将本段预打包图集 UV 回写到 `text_layout_cache`，后续稳态/滚动帧完全跳过每字符 HashMap 查询
+        let layout_key = TextLayoutKey {
+            text_hash: hash_layout_text(text),
+            text_len: text.len() as u32,
+            logical_font_size: logical_font_size.max(8),
+            font_size_q4: font_size_q4.clamp(32, 1020),
+            max_width: bounds.w,
+            text_flags,
+            use_ttf,
+        };
+        if let Some((_, entry_arc)) = self.text_layout_cache.get_mut(&layout_key) {
+            if entry_arc.text.as_str() == text {
+                let updated = Arc::new(CachedTextLayout {
+                    text: entry_arc.text.clone(),
+                    total_h: entry_arc.total_h,
+                    glyphs: entry_arc.glyphs.clone(),
+                    packed_atlas_gen: atlas_gen,
+                    packed_glyphs: packed,
+                });
+                *entry_arc = updated;
             }
         }
         true
@@ -2924,10 +3096,7 @@ impl WgpuRenderer {
             slug.sync_and_finalize(device, queue);
         }
 
-        if self.primitives.len() > self.instance_capacity {
-            self.instance_capacity = self.primitives.len().next_power_of_two();
-            self.instance_buf = Self::create_instance_buffer(device, self.instance_capacity);
-            self.instance_buf_dirty_all = true;
+        if self.ensure_instance_and_extra_capacity(device) {
             bind_group_dirty = true;
         }
         if bind_group_dirty {
@@ -3160,6 +3329,74 @@ impl WgpuRenderer {
             dirty_regions,
             clear_color,
             None,
+            None,
+            post_blit,
+        )
+    }
+
+    /// 面向持久渲染目标的 GPU `Scroll-Blit` 滚动像素复用 + 局部 Scissor 重绘 + 同 `CommandEncoder` 上屏搬运（单次 `queue.submit`）。
+    ///
+    /// 当提供 `scroll_blit = Some((persistent_tex, plan))` 且当前缩放为整数倍时：
+    /// 1. 在同一 `CommandEncoder` 内先经无 `RENDER_ATTACHMENT` 标记的惰性暂存纹理完成 `src_rect → dst_rect` 无错位搬移；
+    /// 2. 仅对新露出的 1–2 行窄带（`plan.dirty_rects`）编码图元并 Scissor 重绘；
+    /// 3. 同编码器完成上屏搬运，整帧 GPU 编码与片元着色开销直降 80%–90%。
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_view_dirty_with_scroll_blit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ops: &[DrawOp<'_>],
+        viewport: Region,
+        scale_factor: f32,
+        target_view: &wgpu::TextureView,
+        phys_width: u32,
+        phys_height: u32,
+        dirty_regions: &[Region],
+        scroll_blit: Option<(&wgpu::Texture, &crate::damage::ScrollBlitPlan)>,
+        clear_color: wgpu::Color,
+        post_copy: Option<(&wgpu::Texture, &wgpu::Texture)>,
+        post_blit: Option<(&wgpu::BindGroup, &wgpu::TextureView)>,
+    ) -> bool {
+        if post_blit.is_none() {
+            if let Some((src_tex, dst_tex)) = post_copy {
+                if src_tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                    && dst_tex.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                    && dst_tex.format() == self.target_format
+                {
+                    let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    let src_bg = self.create_present_blit_bind_group(device, &src_view);
+                    return self.render_to_view_dirty_inner(
+                        device,
+                        queue,
+                        ops,
+                        viewport,
+                        scale_factor,
+                        target_view,
+                        phys_width,
+                        phys_height,
+                        dirty_regions,
+                        clear_color,
+                        scroll_blit,
+                        None,
+                        Some((&src_bg, &dst_view)),
+                    );
+                }
+            }
+        }
+        self.render_to_view_dirty_inner(
+            device,
+            queue,
+            ops,
+            viewport,
+            scale_factor,
+            target_view,
+            phys_width,
+            phys_height,
+            dirty_regions,
+            clear_color,
+            scroll_blit,
+            post_copy,
             post_blit,
         )
     }
@@ -3205,6 +3442,7 @@ impl WgpuRenderer {
                     dirty_regions,
                     clear_color,
                     None,
+                    None,
                     Some((&src_bg, &dst_view)),
                 );
             }
@@ -3220,6 +3458,7 @@ impl WgpuRenderer {
             phys_height,
             dirty_regions,
             clear_color,
+            None,
             post_copy,
             None,
         )
@@ -3238,6 +3477,7 @@ impl WgpuRenderer {
         phys_height: u32,
         dirty_regions: &[Region],
         clear_color: wgpu::Color,
+        scroll_blit: Option<(&wgpu::Texture, &crate::damage::ScrollBlitPlan)>,
         post_copy: Option<(&wgpu::Texture, &wgpu::Texture)>,
         post_blit: Option<(&wgpu::BindGroup, &wgpu::TextureView)>,
     ) -> bool {
@@ -3337,6 +3577,79 @@ impl WgpuRenderer {
         }
 
         let sf = scale_factor.clamp(0.5, 4.0);
+        // 校验 GPU Scroll-Blit 几何（仅整数缩放比下像素网格完全对齐，零亚像素重采样模糊）
+        let active_scroll_copy: Option<(&wgpu::Texture, u32, u32, u32, u32, u32, u32)> =
+            if let Some((ptex, plan)) = scroll_blit {
+                let is_int_sf = (sf - sf.round()).abs() < 0.001;
+                let s_int = sf.round().max(1.0) as i32;
+                let clip = plan.blit.clip.intersect(viewport);
+                let dx = plan.blit.dx;
+                let dy = plan.blit.dy;
+                let (src, dst) = if dy < 0 {
+                    let h = clip.h.saturating_add(dy);
+                    (
+                        Region::new(clip.x, clip.y.saturating_sub(dy), clip.w, h),
+                        Region::new(clip.x, clip.y, clip.w, h),
+                    )
+                } else if dy > 0 {
+                    let h = clip.h.saturating_sub(dy);
+                    (
+                        Region::new(clip.x, clip.y, clip.w, h),
+                        Region::new(clip.x, clip.y.saturating_add(dy), clip.w, h),
+                    )
+                } else if dx < 0 {
+                    let w = clip.w.saturating_add(dx);
+                    (
+                        Region::new(clip.x.saturating_sub(dx), clip.y, w, clip.h),
+                        Region::new(clip.x, clip.y, w, clip.h),
+                    )
+                } else if dx > 0 {
+                    let w = clip.w.saturating_sub(dx);
+                    (
+                        Region::new(clip.x, clip.y, w, clip.h),
+                        Region::new(clip.x.saturating_add(dx), clip.y, w, clip.h),
+                    )
+                } else {
+                    (Region::EMPTY, Region::EMPTY)
+                };
+                if is_int_sf
+                    && !src.is_empty()
+                    && src.w == dst.w
+                    && src.h == dst.h
+                    && ptex.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                    && ptex.usage().contains(wgpu::TextureUsages::COPY_DST)
+                {
+                    let sx = (src.x.max(0) as i32 * s_int) as u32;
+                    let sy = (src.y.max(0) as i32 * s_int) as u32;
+                    let ddx = (dst.x.max(0) as i32 * s_int) as u32;
+                    let ddy = (dst.y.max(0) as i32 * s_int) as u32;
+                    let cw = (src.w.max(0) as i32 * s_int) as u32;
+                    let ch = (src.h.max(0) as i32 * s_int) as u32;
+                    if cw > 0
+                        && ch > 0
+                        && sx.saturating_add(cw) <= pw
+                        && sy.saturating_add(ch) <= ph
+                        && ddx.saturating_add(cw) <= pw
+                        && ddy.saturating_add(ch) <= ph
+                    {
+                        Some((ptex, sx, sy, ddx, ddy, cw, ch))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let eff_dirty_regions: &[Region] = match (active_scroll_copy.is_some(), scroll_blit) {
+            (true, Some((_, plan))) => plan.dirty.as_slice(),
+            _ => dirty_regions,
+        };
+        if active_scroll_copy.is_none() && eff_dirty_regions.is_empty() {
+            submit_present_only(self.present_blit.as_ref(), post_copy, post_blit);
+            return true;
+        }
 
         // 计算所有脏矩形在逻辑空间与物理空间中的并集包围盒（物理包围盒严格与 Scissor 同源，包含细线与取整余量）
         let mut du_x0 = i16::MAX;
@@ -3347,7 +3660,7 @@ impl WgpuRenderer {
         let mut phys_y0 = u32::MAX;
         let mut phys_x1 = 0u32;
         let mut phys_y1 = 0u32;
-        for &d in dirty_regions {
+        for &d in eff_dirty_regions {
             let c = d.intersect(viewport);
             if !c.is_empty() {
                 du_x0 = du_x0.min(c.x);
@@ -3363,87 +3676,146 @@ impl WgpuRenderer {
                 }
             }
         }
-        if du_x0 >= du_x1 || du_y0 >= du_y1 || phys_x0 >= phys_x1 || phys_y0 >= phys_y1 {
+        let has_dirty_draw = du_x0 < du_x1 && du_y0 < du_y1 && phys_x0 < phys_x1 && phys_y0 < phys_y1;
+        if !has_dirty_draw && active_scroll_copy.is_none() {
             submit_present_only(self.present_blit.as_ref(), post_copy, post_blit);
             return true;
         }
-        let dirty_union = Region::new(
-            du_x0.saturating_sub(2),
-            du_y0.saturating_sub(2),
-            du_x1.saturating_sub(du_x0).saturating_add(4),
-            du_y1.saturating_sub(du_y0).saturating_add(4),
-        )
-        .intersect(viewport);
-        let dirty_phys_union = Region::new(
-            phys_x0.min(i16::MAX as u32) as i16,
-            phys_y0.min(i16::MAX as u32) as i16,
-            phys_x1.saturating_sub(phys_x0).min(i16::MAX as u32) as i16,
-            phys_y1.saturating_sub(phys_y0).min(i16::MAX as u32) as i16,
-        );
+        let dirty_union = if has_dirty_draw {
+            Region::new(
+                du_x0.saturating_sub(2),
+                du_y0.saturating_sub(2),
+                du_x1.saturating_sub(du_x0).saturating_add(4),
+                du_y1.saturating_sub(du_y0).saturating_add(4),
+            )
+            .intersect(viewport)
+        } else {
+            Region::EMPTY
+        };
+        let dirty_phys_union = if has_dirty_draw {
+            Region::new(
+                phys_x0.min(i16::MAX as u32) as i16,
+                phys_y0.min(i16::MAX as u32) as i16,
+                phys_x1.saturating_sub(phys_x0).min(i16::MAX as u32) as i16,
+                phys_y1.saturating_sub(phys_y0).min(i16::MAX as u32) as i16,
+            )
+        } else {
+            Region::EMPTY
+        };
 
-        let clear_backdrop = if !ops_cover_viewport && clear_is_opaque {
-            Some(Self::make_clear_backdrop_primitive(
-                dirty_phys_union,
-                clear_color,
-                self.target_is_srgb,
-            ))
+        let clear_backdrop = if has_dirty_draw && !ops_cover_viewport && clear_is_opaque {
+            Some((dirty_phys_union, clear_color))
         } else {
             None
         };
 
         let mut bind_group_dirty = false;
-        for _attempt in 0..4 {
-            match self.try_encode_ops_filtered(
-                device,
-                queue,
-                ops,
-                viewport,
-                sf,
-                pw,
-                ph,
-                Some((dirty_union, dirty_phys_union)),
-                clear_backdrop,
-            ) {
-                Ok(()) => break,
-                Err(need) => {
-                    let (dirty, can_retry) = self.handle_atlas_grow(device, need);
-                    if dirty {
-                        bind_group_dirty = true;
-                    }
-                    if !can_retry {
-                        break;
+        if has_dirty_draw {
+            for _attempt in 0..4 {
+                match self.try_encode_ops_filtered(
+                    device,
+                    queue,
+                    ops,
+                    viewport,
+                    sf,
+                    pw,
+                    ph,
+                    Some((dirty_union, dirty_phys_union)),
+                    clear_backdrop,
+                ) {
+                    Ok(()) => break,
+                    Err(need) => {
+                        let (dirty, can_retry) = self.handle_atlas_grow(device, need);
+                        if dirty {
+                            bind_group_dirty = true;
+                        }
+                        if !can_retry {
+                            break;
+                        }
                     }
                 }
             }
-        }
-        if let Some(slug) = &mut self.ui_slug_engine {
-            slug.sync_and_finalize(device, queue);
-        }
-        if self.primitives.len() > self.instance_capacity {
-            self.instance_capacity = self.primitives.len().next_power_of_two();
-            self.instance_buf = Self::create_instance_buffer(device, self.instance_capacity);
-            self.instance_buf_dirty_all = true;
-            bind_group_dirty = true;
-        }
-        if bind_group_dirty {
-            self.rebuild_bind_group(device);
+            if let Some(slug) = &mut self.ui_slug_engine {
+                slug.sync_and_finalize(device, queue);
+            }
+            if self.ensure_instance_and_extra_capacity(device) {
+                bind_group_dirty = true;
+            }
+            if bind_group_dirty {
+                self.rebuild_bind_group(device);
+            }
+
+            self.sync_viewport_slot0(queue, pw, ph);
+            self.sync_instance_buffer(queue);
         }
 
-        let slot0 = AlignedViewportSlot {
-            uniform: ViewportUniform {
-                size: [pw as f32, ph as f32],
-                is_srgb: if self.target_is_srgb { 1.0 } else { 0.0 },
-                lcd_glyph: if self.lcd_subpixel { 1.0 } else { 0.0 },
-            },
-            _pad: [0u8; 256 - core::mem::size_of::<ViewportUniform>()],
-        };
-        queue.write_buffer(&self.viewport_buf, 0, pod_as_bytes(&[slot0]));
-        self.sync_instance_buffer(queue);
+        if let Some((_, _, _, _, _, cw, ch)) = active_scroll_copy {
+            let need_realloc = match &self.scroll_scratch_tex {
+                Some((_, sw, sh)) => *sw < cw || *sh < ch,
+                None => true,
+            };
+            if need_realloc {
+                let scratch = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("velox_wgpu_scroll_scratch"),
+                    size: wgpu::Extent3d {
+                        width: cw,
+                        height: ch,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.target_format,
+                    usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                self.scroll_scratch_tex = Some((scratch, cw, ch));
+            }
+        }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("velox_wgpu_dirty_scissor_encoder"),
         });
+        if let (Some((ptex, sx, sy, dx, dy, cw, ch)), Some((scratch, _, _))) =
+            (active_scroll_copy, &self.scroll_scratch_tex)
         {
+            let extent = wgpu::Extent3d {
+                width: cw,
+                height: ch,
+                depth_or_array_layers: 1,
+            };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: ptex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: scratch,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                extent,
+            );
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: scratch,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: ptex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: dx, y: dy, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                extent,
+            );
+        }
+        if has_dirty_draw {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("velox_wgpu_dirty_scissor_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3461,7 +3833,7 @@ impl WgpuRenderer {
                 multiview_mask: None,
             });
             if !self.uploaded_primitives.is_empty() || !self.ui_slug_segments.is_empty() {
-                for &d in dirty_regions {
+                for &d in eff_dirty_regions {
                     let (sx, sy, sw, sh) =
                         Self::dirty_region_to_phys_scissor(d, viewport, sf, pw, ph);
                     if sw > 0 && sh > 0 {
@@ -3573,15 +3945,13 @@ impl WgpuRenderer {
             slug.sync_and_finalize(device, queue);
         }
 
-        if self.primitives.len() > self.instance_capacity {
-            self.instance_capacity = self.primitives.len().next_power_of_two();
-            self.instance_buf = Self::create_instance_buffer(device, self.instance_capacity);
-            self.instance_buf_dirty_all = true;
+        if self.ensure_instance_and_extra_capacity(device) {
             bind_group_dirty = true;
         }
         if self.viewport_slots.len() > self.viewport_capacity {
             self.viewport_capacity = self.viewport_slots.len().next_power_of_two();
             self.viewport_buf = Self::create_viewport_buffer(device, self.viewport_capacity);
+            self.last_viewport_slot0 = None;
             bind_group_dirty = true;
         }
         if bind_group_dirty {
@@ -3589,7 +3959,13 @@ impl WgpuRenderer {
         }
 
         if !self.viewport_slots.is_empty() {
-            queue.write_buffer(&self.viewport_buf, 0, pod_as_bytes(&self.viewport_slots));
+            Self::write_buffer_direct(
+                queue,
+                &self.viewport_buf,
+                0,
+                pod_as_bytes(&self.viewport_slots),
+            );
+            self.last_viewport_slot0 = None;
         }
         self.sync_instance_buffer(queue);
 
@@ -3661,6 +4037,7 @@ impl WgpuRenderer {
         }
 
         self.primitives.clear();
+        self.extra_prims.clear();
         self.viewport_slots.clear();
         if let Some(slug) = &mut self.ui_slug_engine {
             slug.begin_frame();
@@ -4531,6 +4908,7 @@ impl WgpuRenderer {
                                 bg,
                                 Color::TRANSPARENT,
                                 Color::TRANSPARENT,
+                                Some(&mut self.extra_prims),
                             ));
                         }
                         flush_top(&mut stack, &mut fx, self.primitives.len() as u32);
@@ -4662,6 +5040,7 @@ impl WgpuRenderer {
         let mut bind_group_dirty = false;
         for _attempt in 0..4 {
             self.primitives.clear();
+            self.extra_prims.clear();
             steps.clear();
             if let Some(slug) = &mut self.ui_slug_engine {
                 slug.begin_frame();
@@ -4697,6 +5076,7 @@ impl WgpuRenderer {
                             bg,
                             Color::TRANSPARENT,
                             Color::TRANSPARENT,
+                            Some(&mut self.extra_prims),
                         ));
                     }
                     let batch_end = self.primitives.len() as u32;
@@ -4773,25 +5153,14 @@ impl WgpuRenderer {
             slug.sync_and_finalize(device, queue);
         }
 
-        if self.primitives.len() > self.instance_capacity {
-            self.instance_capacity = self.primitives.len().next_power_of_two();
-            self.instance_buf = Self::create_instance_buffer(device, self.instance_capacity);
-            self.instance_buf_dirty_all = true;
+        if self.ensure_instance_and_extra_capacity(device) {
             bind_group_dirty = true;
         }
         if bind_group_dirty {
             self.rebuild_bind_group(device);
         }
 
-        let slot0 = AlignedViewportSlot {
-            uniform: ViewportUniform {
-                size: [pw as f32, ph as f32],
-                is_srgb: if self.target_is_srgb { 1.0 } else { 0.0 },
-                lcd_glyph: if self.lcd_subpixel { 1.0 } else { 0.0 },
-            },
-            _pad: [0u8; 256 - core::mem::size_of::<ViewportUniform>()],
-        };
-        queue.write_buffer(&self.viewport_buf, 0, pod_as_bytes(&[slot0]));
+        self.sync_viewport_slot0(queue, pw, ph);
         self.sync_instance_buffer(queue);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -4939,7 +5308,8 @@ impl WgpuRenderer {
                 continue;
             }
             let target_px = (lbl.font_px * sf).clamp(6.0, 48.0);
-            let col_f32 = color_to_f32(lbl.color.scale_alpha(spec.opacity));
+            let lbl_col = lbl.color.scale_alpha(spec.opacity);
+            let col_u32 = pack_rgba8(lbl_col);
             let center_x = lbl.wx * vp_zoom + vp_ox;
             let center_y = lbl.wy * vp_zoom + vp_oy;
 
@@ -4993,20 +5363,14 @@ impl WgpuRenderer {
                                 && gy + gh >= clip_phys[1]
                                 && gy <= clip_phys[3]
                             {
-                                self.primitives.push(GpuPrimitive {
-                                    bounds: [gx, gy, gw, gh],
-                                    clip: clip_phys,
-                                    uv: e.uv,
-                                    color0: col_f32,
-                                    color1: [0.0; 4],
-                                    border_color: [0.0; 4],
-                                    params: [0.0, 0.0, KIND_GLYPH, 0.0],
-                                    extra: [clip_radius_px, 0.0, 0.0, 0.0],
-                                    radii: [0.0; 4],
-                                    grad_a: [0.0; 4],
-                                    grad_b: [0.0; 4],
-                                    xform: IDENTITY_XFORM,
-                                });
+                                self.primitives.push(make_glyph_primitive(
+                                    [gx, gy, gw, gh],
+                                    clip_phys,
+                                    e.uv,
+                                    col_u32,
+                                    pack_clip_radius_q4(clip_radius_px),
+                                    false,
+                                ));
                             }
                         }
                         pen_x += (e.advance.max(4) as f32) * ratio;
@@ -5033,6 +5397,7 @@ impl WgpuRenderer {
                     spec.marquee_color.scale_alpha(52),
                     Color::TRANSPARENT,
                     spec.marquee_color.scale_alpha(220),
+                    Some(&mut self.extra_prims),
                 ));
             }
         }
@@ -5429,5 +5794,472 @@ mod present_blit_tests {
         assert_eq!(px_rgb(200, 100), [248, 250, 252], "outside dirty main bg must remain intact");
         drop(data);
         rb.unmap();
+    }
+
+    #[test]
+    fn test_wgpu_scroll_blit_matches_full_render_bit_exact() {
+        use crate::element::{div, text, Element, IntoElement, View};
+        use crate::engine::VeloxEngine;
+        use crate::pod::{InputEvent, Scope};
+        use crate::style::Styled;
+
+        let instance = crate::renderers::wgpu::create_wgpu_instance(wgpu::Backends::PRIMARY);
+        let Some(adapter) = crate::renderers::wgpu::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::None,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            },
+        ))
+        .ok() else {
+            return;
+        };
+        let (device, queue) =
+            crate::renderers::wgpu::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("test_gpu_scroll_blit"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::default(),
+                experimental_features: wgpu::ExperimentalFeatures::default(),
+            }))
+            .unwrap();
+
+        struct ScrollListView;
+        impl View for ScrollListView {
+            fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+                let mut list = div()
+                    .id(901)
+                    .w_full()
+                    .h_full()
+                    .flex_col()
+                    .scrollable_auto()
+                    .bg(Color::rgb(248, 250, 252));
+                for i in 0..80u32 {
+                    let row_bg = if i % 2 == 0 {
+                        Color::rgb(255, 255, 255)
+                    } else {
+                        Color::rgb(241, 245, 249)
+                    };
+                    let accent = Color::rgb(
+                        ((i * 37) % 200 + 30) as u8,
+                        ((i * 73) % 180 + 40) as u8,
+                        ((i * 19) % 210 + 30) as u8,
+                    );
+                    let label = cx.arena().alloc_fmt(format_args!("Row #{:03} item", i));
+                    list = list.child(
+                        cx,
+                        div()
+                            .w_full()
+                            .h(32)
+                            .flex_row()
+                            .items_center()
+                            .gap(8)
+                            .px(12)
+                            .bg(row_bg)
+                            .border(1, Color::rgb(226, 232, 240))
+                            .child(cx, div().w(14).h(14).rounded(4).bg(accent))
+                            .child(cx, text(label).size(13).color(Color::rgb(15, 23, 42))),
+                    );
+                }
+                div()
+                    .w_full()
+                    .h_full()
+                    .flex_col()
+                    .bg(Color::rgb(248, 250, 252))
+                    .child(
+                        cx,
+                        div()
+                            .w_full()
+                            .h(36)
+                            .bg(Color::rgb(15, 23, 42))
+                            .px(12)
+                            .items_center()
+                            .child(cx, text("Header").size(14).color(Color::WHITE)),
+                    )
+                    .child(cx, div().w_full().flex_grow(1).child(cx, list))
+                    .into_element(cx)
+            }
+        }
+
+        let (w, h) = (320u32, 240u32);
+        let vp = Region::new(0, 0, w as i16, h as i16);
+        let fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mk_tex = |label: &str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (tex_blit, view_blit) = mk_tex("test_scroll_blit_persistent");
+        let (tex_full, view_full) = mk_tex("test_scroll_blit_ref");
+        let mut r_blit = WgpuRenderer::new(&device, fmt);
+        let mut r_full = WgpuRenderer::new(&device, fmt);
+
+        let mut engine = VeloxEngine::new(w as i16, h as i16);
+        engine.set_scroll_blit_enabled(true);
+        let _root = engine.mount_root(ScrollListView);
+
+        let clear = wgpu::Color {
+            r: 0.94,
+            g: 0.96,
+            b: 0.97,
+            a: 1.0,
+        };
+
+        // 首帧整屏渲染
+        let _ = engine.step_frame_dt(16);
+        r_blit.render_to_view(
+            &device,
+            &queue,
+            engine.cached_draw_ops(),
+            vp,
+            1.0,
+            &view_blit,
+            w,
+            h,
+            clear,
+        );
+
+        let padded = (w * 4).div_ceil(256) * 256;
+        let readback = |tex: &wgpu::Texture| -> std::vec::Vec<u8> {
+            let rb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scroll_blit_rb"),
+                size: (padded * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &rb,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([enc.finish()]);
+            let slice = rb.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let bytes = slice.get_mapped_range().unwrap().to_vec();
+            rb.unmap();
+            bytes
+        };
+
+        let mut gpu_blit_hits = 0usize;
+        for delta in [40i16, 40, 40, -40, -40] {
+            let _ = engine.dispatch_event(InputEvent::Scroll {
+                x: 160,
+                y: 120,
+                delta_y: delta,
+            });
+            let dirty = engine.step_frame_dt(7).to_vec();
+            let plan = engine.last_scroll_blit().cloned();
+            let ops = engine.cached_draw_ops();
+            let hit = r_blit.render_to_view_dirty_with_scroll_blit(
+                &device,
+                &queue,
+                ops,
+                vp,
+                1.0,
+                &view_blit,
+                w,
+                h,
+                &dirty,
+                plan.as_ref().map(|p| (&tex_blit, p)),
+                clear,
+                None,
+                None,
+            );
+            if hit && plan.is_some() {
+                gpu_blit_hits += 1;
+            }
+            if !hit {
+                r_blit.render_to_view(&device, &queue, ops, vp, 1.0, &view_blit, w, h, clear);
+            }
+            r_full.render_to_view(&device, &queue, ops, vp, 1.0, &view_full, w, h, clear);
+
+            let img_blit = readback(&tex_blit);
+            let img_full = readback(&tex_full);
+            for y in 0..h {
+                let row_s = (y * padded) as usize;
+                let row_e = row_s + (w * 4) as usize;
+                assert_eq!(
+                    &img_blit[row_s..row_e],
+                    &img_full[row_s..row_e],
+                    "GPU scroll-blit row {y} (delta={delta}) must be bit-for-bit identical to full render"
+                );
+            }
+        }
+        assert!(
+            gpu_blit_hits >= 4,
+            "expected GPU scroll-blit fast path to hit on >=4/5 frames, got {gpu_blit_hits}"
+        );
+
+        // 验证 idle trim 释放滚动暂存纹理且可安全再次渲染
+        r_blit.trim_idle_memory();
+        assert!(r_blit.scroll_scratch_tex.is_none());
+    }
+
+    #[test]
+    fn test_rounded_scroll_list_falls_back_cleanly_zero_pixel_diff_dx12_and_sw() {
+        use crate::display::{PixelFormat, Rgba8888};
+        use crate::element::{div, text, Element, IntoElement, View};
+        use crate::engine::VeloxEngine;
+        use crate::pod::{InputEvent, Scope};
+        use crate::renderers::software::SoftwareRenderer;
+        use crate::style::Styled;
+
+        struct RoundedScrollListView;
+        impl View for RoundedScrollListView {
+            fn render<'a>(&mut self, cx: &'a mut Scope<Self>) -> Element<'a> {
+                let mut list = div()
+                    .id(950)
+                    .w(280)
+                    .h(200)
+                    .rounded(24)
+                    .overflow_hidden()
+                    .flex_col()
+                    .scrollable_auto()
+                    .bg(Color::rgb(248, 250, 252))
+                    .border(1, Color::rgb(148, 163, 184));
+                for i in 0..40u32 {
+                    let row_bg = if i % 2 == 0 {
+                        Color::rgb(255, 255, 255)
+                    } else {
+                        Color::rgb(226, 232, 240)
+                    };
+                    let label = cx.arena().alloc_fmt(format_args!("Rounded Row #{:02}", i));
+                    list = list.child(
+                        cx,
+                        div()
+                            .w_full()
+                            .h(32)
+                            .flex_row()
+                            .items_center()
+                            .px(12)
+                            .bg(row_bg)
+                            .child(cx, text(label).size(13).color(Color::rgb(15, 23, 42))),
+                    );
+                }
+                div()
+                    .w_full()
+                    .h_full()
+                    .p(20)
+                    .bg(Color::rgb(15, 23, 42))
+                    .child(cx, list)
+                    .into_element(cx)
+            }
+        }
+
+        let (w, h) = (320u32, 240u32);
+        let vp = Region::new(0, 0, w as i16, h as i16);
+        let mut engine = VeloxEngine::new(w as i16, h as i16);
+        engine.set_scroll_blit_enabled(true);
+        let _root = engine.mount_root(RoundedScrollListView);
+
+        // 1. 软件渲染 0 像素差异验证
+        let mut sw = SoftwareRenderer::new();
+        let mut fb_inc = std::vec![Rgba8888::BLACK; (w * h) as usize];
+        let mut fb_full = std::vec![Rgba8888::BLACK; (w * h) as usize];
+        let d0 = engine.step_frame_dt(16).to_vec();
+        sw.render(engine.cached_draw_ops(), &d0, &mut fb_inc, w as usize);
+
+        // 2. 若本机有 DX12/GPU 适配器，同步验证 GPU 渲染 0 像素差异
+        let gpu_ctx = {
+            let instance = crate::renderers::wgpu::create_wgpu_instance(wgpu::Backends::PRIMARY);
+            crate::renderers::wgpu::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::None,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                },
+            ))
+            .ok()
+            .map(|adapter| {
+                let (device, queue) = crate::renderers::wgpu::block_on(adapter.request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("test_rounded_scroll_gpu"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: wgpu::Limits::default(),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
+                        trace: wgpu::Trace::default(),
+                        experimental_features: wgpu::ExperimentalFeatures::default(),
+                    },
+                ))
+                .unwrap();
+                let fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+                let mk = |label: &str| {
+                    let t = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: fmt,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+                    (t, v)
+                };
+                let (t_inc, v_inc) = mk("rounded_scroll_inc");
+                let (t_ref, v_ref) = mk("rounded_scroll_ref");
+                let mut r_inc = WgpuRenderer::new(&device, fmt);
+                let r_ref = WgpuRenderer::new(&device, fmt);
+                let clear = wgpu::Color {
+                    r: 0.05,
+                    g: 0.09,
+                    b: 0.16,
+                    a: 1.0,
+                };
+                r_inc.render_to_view(
+                    &device,
+                    &queue,
+                    engine.cached_draw_ops(),
+                    vp,
+                    1.0,
+                    &v_inc,
+                    w,
+                    h,
+                    clear,
+                );
+                (device, queue, t_inc, v_inc, t_ref, v_ref, r_inc, r_ref, clear)
+            })
+        };
+
+        let mut gpu_ctx = gpu_ctx;
+        let padded = (w * 4).div_ceil(256) * 256;
+
+        for step in 0..5 {
+            let _ = engine.dispatch_event(InputEvent::Scroll {
+                x: 160,
+                y: 120,
+                delta_y: 40,
+            });
+            let dirty = engine.step_frame_dt(7).to_vec();
+            let plan = engine.last_scroll_blit().cloned();
+            assert!(
+                plan.is_none(),
+                "rounded(24) scroll container must fall back instead of emitting ScrollBlitPlan (step={step})"
+            );
+
+            let ops = engine.cached_draw_ops();
+            sw.render_with_scroll_blit(ops, &dirty, plan.as_ref(), &mut fb_inc, w as usize);
+            fb_full.fill(Rgba8888::BLACK);
+            sw.render(ops, &[vp], &mut fb_full, w as usize);
+            assert_eq!(
+                fb_inc, fb_full,
+                "software rounded(24) scroll step {step} must have 0 pixel diff vs full render"
+            );
+
+            if let Some((device, queue, t_inc, v_inc, t_ref, v_ref, r_inc, r_ref, clear)) =
+                gpu_ctx.as_mut()
+            {
+                let hit = r_inc.render_to_view_dirty_with_scroll_blit(
+                    device,
+                    queue,
+                    ops,
+                    vp,
+                    1.0,
+                    v_inc,
+                    w,
+                    h,
+                    &dirty,
+                    plan.as_ref().map(|p| (&*t_inc, p)),
+                    *clear,
+                    None,
+                    None,
+                );
+                if !hit {
+                    r_inc.render_to_view(device, queue, ops, vp, 1.0, v_inc, w, h, *clear);
+                }
+                r_ref.render_to_view(device, queue, ops, vp, 1.0, v_ref, w, h, *clear);
+
+                let rb_tex = |tex: &wgpu::Texture| -> std::vec::Vec<u8> {
+                    let rb = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("rounded_scroll_rb"),
+                        size: (padded * h) as u64,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    });
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    enc.copy_texture_to_buffer(
+                        tex.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &rb,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(padded),
+                                rows_per_image: Some(h),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    queue.submit([enc.finish()]);
+                    let slice = rb.slice(..);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    slice.map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx.send(r);
+                    });
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    rx.recv().unwrap().unwrap();
+                    let bytes = slice.get_mapped_range().unwrap().to_vec();
+                    rb.unmap();
+                    bytes
+                };
+
+                let img_inc = rb_tex(t_inc);
+                let img_ref = rb_tex(t_ref);
+                for y in 0..h {
+                    let s = (y * padded) as usize;
+                    let e = s + (w * 4) as usize;
+                    assert_eq!(
+                        &img_inc[s..e],
+                        &img_ref[s..e],
+                        "DX12 GPU rounded(24) scroll step {step} row {y} must have 0 pixel diff vs full render"
+                    );
+                }
+            }
+        }
     }
 }

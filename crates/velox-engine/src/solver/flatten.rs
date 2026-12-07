@@ -30,6 +30,13 @@ pub(super) struct Pass4Ctx<'a, 'm, const MAX_OPS: usize, const MAX_HITS: usize> 
     pub subview_cache: Option<&'m mut SubViewPass4Cache>,
 }
 
+/// 祖先裁剪圆角四象限位掩码（与 `CornerRadii` 顺序一致：`TL / TR / BR / BL`）。
+const CLIP_CORNER_TL: u8 = 1 << 0;
+const CLIP_CORNER_TR: u8 = 1 << 1;
+const CLIP_CORNER_BR: u8 = 1 << 2;
+const CLIP_CORNER_BL: u8 = 1 << 3;
+const CLIP_CORNER_ALL: u8 = CLIP_CORNER_TL | CLIP_CORNER_TR | CLIP_CORNER_BR | CLIP_CORNER_BL;
+
 /// Pass 4 逐层下传的紧凑继承状态（仅约 32 Bytes）。
 #[derive(Copy, Clone)]
 pub(super) struct Pass4Inherit {
@@ -38,6 +45,10 @@ pub(super) struct Pass4Inherit {
     pub parent_origin: (i16, i16),
     pub parent_clip: Region,
     pub parent_clip_radius: u8,
+    /// `parent_clip` 上需要应用 `parent_clip_radius` 的有效圆角位掩码（`TL/TR/BR/BL`）。
+    /// 当嵌套滚动/裁剪容器（如 `CodeEditor` 的 `lines_viewport`）仅与外层圆角容器共享顶部两角时，
+    /// 保留共享角圆角并让内部裁切边保持直角，避免圆角丢失或内部平接处被误切缺口。
+    pub parent_clip_corners: u8,
     pub opacity: u8,
     pub offset: (i16, i16),
     /// 祖先容器传递下来的 `1/16 px`（Q4）亚像素偏移残差，保证父子同步丝滑收敛。
@@ -45,6 +56,133 @@ pub(super) struct Pass4Inherit {
     pub text_size: Option<u8>,
     pub text_color: Option<Color>,
     pub in_overlay: bool,
+}
+
+/// 将带有四象限圆角掩码 `(clip, clip_radius, clip_corners)` 的裁剪条件精确无损地折叠为单个 `DrawOp` 的
+/// `(eff_bounds, eff_clip, eff_clip_radius)`（零 `DrawOp` 体积膨胀、零离屏图层开销）。
+#[inline]
+fn resolve_op_rounded_clip(
+    bounds: Region,
+    test_bounds: Region,
+    clip: Region,
+    clip_radius: u8,
+    clip_corners: u8,
+    can_clamp_bounds: bool,
+) -> (Region, Region, u8) {
+    if clip_radius == 0 || clip_corners == 0 {
+        return (bounds, clip, 0);
+    }
+    if clip_corners == CLIP_CORNER_ALL {
+        return (bounds, clip, clip_radius);
+    }
+    let vis = test_bounds.intersect(clip);
+    if vis.is_empty() {
+        return (bounds, clip, 0);
+    }
+    let r = (clip_radius as i16).min(clip.w / 2).min(clip.h / 2);
+    if r <= 0 {
+        return (bounds, clip, 0);
+    }
+    // 扩大 1px 命中检测余量，保证 HiDPI 与亚像素抗锯齿边缘象限均被准确识别
+    let r_hit = r.saturating_add(1);
+    let near_l = vis.x < clip.x.saturating_add(r_hit);
+    let near_t = vis.y < clip.y.saturating_add(r_hit);
+    let near_r = vis.right() > clip.right().saturating_sub(r_hit);
+    let near_b = vis.bottom() > clip.bottom().saturating_sub(r_hit);
+
+    let hit_mask = (if near_l && near_t { CLIP_CORNER_TL } else { 0 })
+        | (if near_r && near_t { CLIP_CORNER_TR } else { 0 })
+        | (if near_r && near_b { CLIP_CORNER_BR } else { 0 })
+        | (if near_l && near_b { CLIP_CORNER_BL } else { 0 });
+
+    // 未触及任何圆角象限：直接退化为轴对齐直角裁剪，省去 SDF 开销且绝不误切锐角
+    if (hit_mask & clip_corners) == 0 {
+        return (bounds, clip, 0);
+    }
+    // 仅触及圆角象限、未触及任何锐角象限：原 clip + radius 已 100% 精确
+    let hit_sharp = hit_mask & !clip_corners;
+    if hit_sharp == 0 {
+        return (bounds, clip, clip_radius);
+    }
+
+    // 同时触及圆角与锐角象限（如全高行号槽或贴边色条）：
+    // 对纯色无边框直角矩形可先无损夹紧至 clip，再将全锐角侧的 clip 外扩 r+1 像素使 SDF 仅作用于圆角侧。
+    let eff_bounds = if can_clamp_bounds {
+        bounds.intersect(clip)
+    } else {
+        bounds
+    };
+    let pad = r.saturating_add(1);
+    let mut eff_clip = clip;
+    let mut unresolved = hit_sharp;
+
+    if (clip_corners & (CLIP_CORNER_TL | CLIP_CORNER_TR)) == 0
+        && (unresolved & (CLIP_CORNER_TL | CLIP_CORNER_TR)) != 0
+        && eff_bounds.y >= clip.y
+    {
+        eff_clip.y = eff_clip.y.saturating_sub(pad);
+        eff_clip.h = eff_clip.h.saturating_add(pad);
+        unresolved &= !(CLIP_CORNER_TL | CLIP_CORNER_TR);
+    }
+    if (clip_corners & (CLIP_CORNER_BL | CLIP_CORNER_BR)) == 0
+        && (unresolved & (CLIP_CORNER_BL | CLIP_CORNER_BR)) != 0
+        && eff_bounds.bottom() <= clip.bottom()
+    {
+        eff_clip.h = eff_clip.h.saturating_add(pad);
+        unresolved &= !(CLIP_CORNER_BL | CLIP_CORNER_BR);
+    }
+    if (clip_corners & (CLIP_CORNER_TL | CLIP_CORNER_BL)) == 0
+        && (unresolved & (CLIP_CORNER_TL | CLIP_CORNER_BL)) != 0
+        && eff_bounds.x >= clip.x
+    {
+        eff_clip.x = eff_clip.x.saturating_sub(pad);
+        eff_clip.w = eff_clip.w.saturating_add(pad);
+        unresolved &= !(CLIP_CORNER_TL | CLIP_CORNER_BL);
+    }
+    if (clip_corners & (CLIP_CORNER_TR | CLIP_CORNER_BR)) == 0
+        && (unresolved & (CLIP_CORNER_TR | CLIP_CORNER_BR)) != 0
+        && eff_bounds.right() <= clip.right()
+    {
+        eff_clip.w = eff_clip.w.saturating_add(pad);
+        unresolved &= !(CLIP_CORNER_TR | CLIP_CORNER_BR);
+    }
+
+    if unresolved == 0 {
+        (eff_bounds, eff_clip, clip_radius)
+    } else {
+        (bounds, clip, 0)
+    }
+}
+
+/// 从 `Div` 自身的 `rounded` 与可选四角独立 `corner_radii` 推导裁剪圆角半径与有效角位掩码。
+#[inline]
+fn resolve_div_own_clip_corners(
+    rounded: u8,
+    corner_radii: Option<CornerRadii>,
+    border_inset: u8,
+) -> (u8, u8) {
+    if let Some(cr) = corner_radii {
+        let tl = cr.tl.saturating_sub(border_inset);
+        let tr = cr.tr.saturating_sub(border_inset);
+        let br = cr.br.saturating_sub(border_inset);
+        let bl = cr.bl.saturating_sub(border_inset);
+        let max_r = tl.max(tr).max(br).max(bl);
+        if max_r == 0 {
+            return (0, 0);
+        }
+        let mask = (if tl > 0 { CLIP_CORNER_TL } else { 0 })
+            | (if tr > 0 { CLIP_CORNER_TR } else { 0 })
+            | (if br > 0 { CLIP_CORNER_BR } else { 0 })
+            | (if bl > 0 { CLIP_CORNER_BL } else { 0 });
+        (max_r, mask)
+    } else {
+        let r = rounded.saturating_sub(border_inset);
+        if r > 0 {
+            (r, CLIP_CORNER_ALL)
+        } else {
+            (0, 0)
+        }
+    }
 }
 
 #[inline(always)]
@@ -503,7 +641,7 @@ fn try_push_div_external_texture<'a, const MAX_OPS: usize, const MAX_HITS: usize
 /// 直接批量复制上一帧纯净的 `DrawOp` / `HitRegion` 切片并跳过整个子树遍历。
 pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const MAX_HITS: usize>(
     ctx: &mut Pass4Ctx<'a, '_, MAX_OPS, MAX_HITS>,
-    node: &mut LayoutNode<'a, '_>,
+    node: &mut LayoutNode<'a, 'a>,
     inh: Pass4Inherit,
     inherited_transition: Option<&(u32, TransitionSpec)>,
 ) {
@@ -567,6 +705,7 @@ pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const 
                                 && entry.bounds == node_bounds
                                 && entry.parent_clip == inh.parent_clip
                                 && entry.parent_clip_radius == inh.parent_clip_radius
+                                && entry.parent_clip_corners == inh.parent_clip_corners
                                 && entry.opacity == inh.opacity
                                 && entry.offset == inh.offset
                                 && entry.subpx_q4 == inh.subpx_q4
@@ -665,6 +804,7 @@ pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const 
                             bounds: node_bounds,
                             parent_clip: inh.parent_clip,
                             parent_clip_radius: inh.parent_clip_radius,
+                            parent_clip_corners: inh.parent_clip_corners,
                             opacity: inh.opacity,
                             offset: inh.offset,
                             subpx_q4: inh.subpx_q4,
@@ -692,7 +832,7 @@ pub(super) fn pass4_vertical_assign_and_flatten<'a, const MAX_OPS: usize, const 
 
 fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_HITS: usize>(
     ctx: &mut Pass4Ctx<'a, '_, MAX_OPS, MAX_HITS>,
-    node: &mut LayoutNode<'a, '_>,
+    node: &mut LayoutNode<'a, 'a>,
     inh: Pass4Inherit,
     inherited_transition: Option<&(u32, TransitionSpec)>,
 ) {
@@ -743,7 +883,7 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                 == NODE_FLAG_DEFERRED_SUBTREE
             {
                 node.subview_flags &= !NODE_FLAG_DEFERRED_SUBTREE;
-                materialize_deferred_subtree(node, inh.text_size);
+                materialize_deferred_subtree(ctx.arena, node, inh.text_size);
             }
             let effective_id = div.id().unwrap_or(inh.path_hash | 0x8000_0000);
             if !ctx.overlay_pass || inh.in_overlay {
@@ -778,11 +918,12 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
 
             let layout_bounds = Region::new(node.x, node.y, node.w, node.h);
             let mut bounds = translate_region(layout_bounds, inh.offset);
-            let (eff_parent_clip, eff_parent_clip_radius) = if div.is_overlay() && !inh.in_overlay {
-                (ctx.viewport, 0)
-            } else {
-                (inh.parent_clip, inh.parent_clip_radius)
-            };
+            let (eff_parent_clip, eff_parent_clip_radius, eff_parent_clip_corners) =
+                if div.is_overlay() && !inh.in_overlay {
+                    (ctx.viewport, 0, 0)
+                } else {
+                    (inh.parent_clip, inh.parent_clip_radius, inh.parent_clip_corners)
+                };
             let hit_box = bounds.intersect(eff_parent_clip);
 
             let my_focus_idx = if emit_here && div.focusable() {
@@ -983,7 +1124,7 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                 }
                 let s = ctx.motion.scroll_offset(effective_id);
                 if div.style.flex_dir() == FlexDir::Row
-                    && div.grid_cols == 0
+                    && div.grid_cols() == 0
                     && !div.style.flex_wrap()
                 {
                     child_offset.0 = child_offset.0.saturating_sub(s);
@@ -1027,22 +1168,92 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
             };
             let encoded_bw = (border_width & 0x7F) | (if grad_horiz { 0x80 } else { 0 });
 
-            let (my_clip, my_clip_radius) = if div.clip_children() {
-                let intersected = eff_parent_clip.intersect(bounds);
-                let my_r = rounded;
-                let eff_r = if my_r > 0 && intersected == bounds {
-                    my_r
-                } else if my_r > 0 {
-                    my_r.min(eff_parent_clip_radius.max(my_r))
-                } else if intersected == eff_parent_clip {
-                    eff_parent_clip_radius
+            let (my_clip, my_clip_radius, my_clip_corners) = if div.clip_children() {
+                // CSS padding-box 裁剪语义：带可见边框的裁剪容器将子元素裁剪到边框内缘（bounds 内缩 bw，内半径 r - bw），
+                // 防止子背景/行号槽/状态栏在圆角弧线或直边处反覆盖外层 1px 边框。
+                let visible_bw = if border_width > 0 && border_color.a() > 0 {
+                    border_width & 0x7F
                 } else {
                     0
                 };
-                (intersected, eff_r)
+                let clip_bounds = if visible_bw > 0 {
+                    let bw = visible_bw as i16;
+                    Region::new(
+                        bounds.x.saturating_add(bw),
+                        bounds.y.saturating_add(bw),
+                        bounds.w.saturating_sub(bw.saturating_mul(2)).max(0),
+                        bounds.h.saturating_sub(bw.saturating_mul(2)).max(0),
+                    )
+                } else {
+                    bounds
+                };
+                let intersected = eff_parent_clip.intersect(clip_bounds);
+                let (my_r, my_own_mask) = resolve_div_own_clip_corners(
+                    rounded,
+                    effects.and_then(|e| e.corner_radii),
+                    visible_bw,
+                );
+
+                let mut inherited_mask = 0u8;
+                if eff_parent_clip_radius > 0 && eff_parent_clip_corners != 0 && !intersected.is_empty()
+                {
+                    let same_l = intersected.x == eff_parent_clip.x;
+                    let same_t = intersected.y == eff_parent_clip.y;
+                    let same_r = intersected.right() == eff_parent_clip.right();
+                    let same_b = intersected.bottom() == eff_parent_clip.bottom();
+                    if (eff_parent_clip_corners & CLIP_CORNER_TL) != 0 && same_l && same_t {
+                        inherited_mask |= CLIP_CORNER_TL;
+                    }
+                    if (eff_parent_clip_corners & CLIP_CORNER_TR) != 0 && same_r && same_t {
+                        inherited_mask |= CLIP_CORNER_TR;
+                    }
+                    if (eff_parent_clip_corners & CLIP_CORNER_BR) != 0 && same_r && same_b {
+                        inherited_mask |= CLIP_CORNER_BR;
+                    }
+                    if (eff_parent_clip_corners & CLIP_CORNER_BL) != 0 && same_l && same_b {
+                        inherited_mask |= CLIP_CORNER_BL;
+                    }
+                }
+
+                let mut own_mask = 0u8;
+                if my_r > 0 && my_own_mask != 0 && !intersected.is_empty() {
+                    let same_l = intersected.x == clip_bounds.x;
+                    let same_t = intersected.y == clip_bounds.y;
+                    let same_r = intersected.right() == clip_bounds.right();
+                    let same_b = intersected.bottom() == clip_bounds.bottom();
+                    if (my_own_mask & CLIP_CORNER_TL) != 0 && same_l && same_t {
+                        own_mask |= CLIP_CORNER_TL;
+                    }
+                    if (my_own_mask & CLIP_CORNER_TR) != 0 && same_r && same_t {
+                        own_mask |= CLIP_CORNER_TR;
+                    }
+                    if (my_own_mask & CLIP_CORNER_BR) != 0 && same_r && same_b {
+                        own_mask |= CLIP_CORNER_BR;
+                    }
+                    if (my_own_mask & CLIP_CORNER_BL) != 0 && same_l && same_b {
+                        own_mask |= CLIP_CORNER_BL;
+                    }
+                }
+
+                let (eff_r, eff_mask) = match (own_mask != 0, inherited_mask != 0) {
+                    (true, false) => (my_r, own_mask),
+                    (false, true) => (eff_parent_clip_radius, inherited_mask),
+                    (true, true) => (my_r.max(eff_parent_clip_radius), own_mask | inherited_mask),
+                    (false, false) => (0, 0),
+                };
+                (intersected, eff_r, eff_mask)
             } else {
-                (eff_parent_clip, eff_parent_clip_radius)
+                (eff_parent_clip, eff_parent_clip_radius, eff_parent_clip_corners)
             };
+
+            let (_, self_clip, self_clip_radius) = resolve_op_rounded_clip(
+                bounds,
+                bounds,
+                eff_parent_clip,
+                eff_parent_clip_radius,
+                eff_parent_clip_corners,
+                false,
+            );
 
             if emit_here {
                 if let Some((blur, ox, oy, scol)) = div.shadow() {
@@ -1053,13 +1264,21 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                         bounds.w.saturating_add(b_i16.saturating_mul(2)),
                         bounds.h.saturating_add(b_i16.saturating_mul(2)),
                     );
+                    let (_, sh_clip, sh_clip_radius) = resolve_op_rounded_clip(
+                        sh_bounds,
+                        sh_bounds,
+                        eff_parent_clip,
+                        eff_parent_clip_radius,
+                        eff_parent_clip_corners,
+                        false,
+                    );
                     let sh_col = scol.scale_alpha(inner_opacity);
                     if sh_col.a() > 0
                         && !ctx.out_ops.push(DrawOp {
                             id: Some(effective_id ^ 0x5A00_0000),
                             bounds: sh_bounds,
-                            clip: eff_parent_clip,
-                            clip_radius: eff_parent_clip_radius,
+                            clip: sh_clip,
+                            clip_radius: sh_clip_radius,
                             subpx_q4: packed_subpx_q4,
                             payload: DrawPayload::Quad {
                                 bg: sh_col,
@@ -1082,6 +1301,14 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                         && (eff.transform.is_some() || !eff.blend_mode.is_normal()))
             }) || (layer_pushed.is_none() && flip_info.is_some());
 
+            let can_defer_clip_border = emit_here
+                && !use_styled_quad
+                && div.clip_children()
+                && has_children
+                && border_width > 0
+                && border_color.a() > 0;
+            let mut self_quad_op_idx: Option<usize> = None;
+
             if emit_here && use_styled_quad {
                 try_push_div_styled_quad(
                     ctx,
@@ -1092,8 +1319,8 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                     eff_transition.is_some(),
                     effective_id,
                     bounds,
-                    eff_parent_clip,
-                    eff_parent_clip_radius,
+                    self_clip,
+                    self_clip_radius,
                     packed_subpx_q4,
                     raw_bg,
                     border_color,
@@ -1104,15 +1331,26 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
             } else if emit_here
                 && (bg.a() > 0 || bg_grad.a() > 0 || (border_width > 0 && border_color.a() > 0))
             {
-                if !ctx.out_ops.push(DrawOp {
+                let is_plain_solid_rect =
+                    rounded == 0 && (border_width == 0 || border_color.a() == 0) && bg == bg_grad;
+                let (quad_bounds, quad_clip, quad_clip_radius) = resolve_op_rounded_clip(
+                    bounds,
+                    bounds,
+                    eff_parent_clip,
+                    eff_parent_clip_radius,
+                    eff_parent_clip_corners,
+                    is_plain_solid_rect,
+                );
+                let pushed_idx = ctx.out_ops.len();
+                if ctx.out_ops.push(DrawOp {
                     id: div.id().or(if eff_transition.is_some() {
                         Some(effective_id)
                     } else {
                         None
                     }),
-                    bounds,
-                    clip: eff_parent_clip,
-                    clip_radius: eff_parent_clip_radius,
+                    bounds: quad_bounds,
+                    clip: quad_clip,
+                    clip_radius: quad_clip_radius,
                     subpx_q4: packed_subpx_q4,
                     payload: DrawPayload::Quad {
                         bg,
@@ -1122,9 +1360,14 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                         border_width: encoded_bw,
                     },
                 }) {
+                    if can_defer_clip_border {
+                        self_quad_op_idx = Some(pushed_idx);
+                    }
+                } else {
                     ctx.dropped_ops = ctx.dropped_ops.saturating_add(1);
                 }
             }
+            let ops_after_self = ctx.out_ops.len();
 
             if emit_here {
                 if let Some(spec) = eff_transition {
@@ -1137,8 +1380,8 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                             effective_id,
                             inh.path_hash,
                             bounds,
-                            eff_parent_clip,
-                            eff_parent_clip_radius,
+                            self_clip,
+                            self_clip_radius,
                             raw_bg,
                             border_color,
                             rounded,
@@ -1159,8 +1402,8 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                     layer_pushed.is_some(),
                     effective_id,
                     bounds,
-                    eff_parent_clip,
-                    eff_parent_clip_radius,
+                    self_clip,
+                    self_clip_radius,
                     rounded,
                     inner_opacity,
                 );
@@ -1168,7 +1411,7 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
 
             let scroll_target = resolved_scroll_max.map(|max_s| (effective_id, max_s));
             let scroll_horizontal = div.style.flex_dir() == FlexDir::Row
-                && div.grid_cols == 0
+                && div.grid_cols() == 0
                 && !div.style.flex_wrap();
             let has_hover_effect = div.hover_bg().is_some() || div.hover_style().is_some();
             let has_active_effect = div.active_bg().is_some() || div.active_style().is_some();
@@ -1239,6 +1482,7 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                 parent_origin: (node.x, node.y),
                 parent_clip: my_clip,
                 parent_clip_radius: my_clip_radius,
+                parent_clip_corners: my_clip_corners,
                 opacity: inner_opacity,
                 offset: child_offset,
                 subpx_q4: node_subpx_q4,
@@ -1388,6 +1632,74 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                 }
             }
 
+            if let Some(self_idx) = self_quad_op_idx {
+                let bw_i16 = (border_width & 0x7F) as i16;
+                let margin = (rounded as i16).max(bw_i16).saturating_add(1);
+                let inner_safe = Region::new(
+                    bounds.x.saturating_add(margin),
+                    bounds.y.saturating_add(margin),
+                    bounds.w.saturating_sub(margin.saturating_mul(2)).max(0),
+                    bounds.h.saturating_sub(margin.saturating_mul(2)).max(0),
+                );
+                let child_touches_border = ctx.out_ops[ops_after_self..].iter().any(|op| {
+                    if matches!(
+                        op.payload,
+                        DrawPayload::TextRun { .. }
+                            | DrawPayload::RichText(_)
+                            | DrawPayload::PopLayer
+                    ) {
+                        return false;
+                    }
+                    let vis = op.bounds.intersect(my_clip);
+                    if vis.is_empty() {
+                        return false;
+                    }
+                    inner_safe.is_empty()
+                        || vis.x < inner_safe.x
+                        || vis.y < inner_safe.y
+                        || vis.right() > inner_safe.right()
+                        || vis.bottom() > inner_safe.bottom()
+                });
+                if child_touches_border {
+                    // 仅当确有子绘制面贴近边框/圆角内缘时，将容器原指令的边框剥离并移至子节点之后补绘，
+                    // 既避免对纯文本/有内边距容器产生额外 DrawOp，又确保 1x 与 1.25x/1.5x HiDPI 下四边四角边框均匀不断裂。
+                    if let Some(op) = ctx.out_ops.get_mut(self_idx) {
+                        if let DrawPayload::Quad {
+                            border_color: ref mut bc,
+                            border_width: ref mut bw,
+                            ..
+                        } = op.payload
+                        {
+                            *bc = Color::TRANSPARENT;
+                            *bw &= 0x80;
+                        }
+                    }
+                    if !ctx.out_ops.push(DrawOp {
+                        id: div
+                            .id()
+                            .or(if eff_transition.is_some() {
+                                Some(effective_id)
+                            } else {
+                                None
+                            })
+                            .map(|id| id ^ 0x4200_0000),
+                        bounds,
+                        clip: self_clip,
+                        clip_radius: self_clip_radius,
+                        subpx_q4: packed_subpx_q4,
+                        payload: DrawPayload::Quad {
+                            bg: Color::TRANSPARENT,
+                            bg_grad: Color::TRANSPARENT,
+                            border_color,
+                            rounded,
+                            border_width: border_width & 0x7F,
+                        },
+                    }) {
+                        ctx.dropped_ops = ctx.dropped_ops.saturating_add(1);
+                    }
+                }
+            }
+
             if let Some(exp_bounds) = layer_pushed {
                 if !ctx.out_ops.push(DrawOp {
                     id: Some(effective_id ^ 0x6D00_0000),
@@ -1427,11 +1739,30 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
             }
             color = color.scale_alpha(inh.opacity);
             let leaf_subpx = crate::motion::pack_subpx_q4(inh.subpx_q4.0, inh.subpx_q4.1);
+            // nowrap 文本（flags & 0x08）可能向右越出布局框，检测角象限时向右保守覆盖至裁剪右缘
+            let text_test_bounds = if (t.flags & 0x08) != 0 {
+                let ext_w = inh
+                    .parent_clip
+                    .right()
+                    .saturating_sub(bounds.x)
+                    .max(bounds.w);
+                Region::new(bounds.x, bounds.y, ext_w, bounds.h)
+            } else {
+                bounds
+            };
+            let (_, text_clip, text_clip_radius) = resolve_op_rounded_clip(
+                bounds,
+                text_test_bounds,
+                inh.parent_clip,
+                inh.parent_clip_radius,
+                inh.parent_clip_corners,
+                false,
+            );
             if !ctx.out_ops.push(DrawOp {
                 id: op_id,
                 bounds,
-                clip: inh.parent_clip,
-                clip_radius: inh.parent_clip_radius,
+                clip: text_clip,
+                clip_radius: text_clip_radius,
                 subpx_q4: leaf_subpx,
                 payload: DrawPayload::TextRun {
                     text: t.content,
@@ -1505,11 +1836,19 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
                 other => other,
             };
             let leaf_subpx = crate::motion::pack_subpx_q4(inh.subpx_q4.0, inh.subpx_q4.1);
+            let (_, leaf_clip, leaf_clip_radius) = resolve_op_rounded_clip(
+                bounds,
+                bounds,
+                inh.parent_clip,
+                inh.parent_clip_radius,
+                inh.parent_clip_corners,
+                false,
+            );
             if !ctx.out_ops.push(DrawOp {
                 id: None,
                 bounds,
-                clip: inh.parent_clip,
-                clip_radius: inh.parent_clip_radius,
+                clip: leaf_clip,
+                clip_radius: leaf_clip_radius,
                 subpx_q4: leaf_subpx,
                 payload: DrawPayload::Sprite(source),
             }) {
@@ -1526,12 +1865,20 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
             let mut spec = **rt;
             spec.default_color = spec.default_color.scale_alpha(inh.opacity);
             let leaf_subpx = crate::motion::pack_subpx_q4(inh.subpx_q4.0, inh.subpx_q4.1);
+            let (_, leaf_clip, leaf_clip_radius) = resolve_op_rounded_clip(
+                bounds,
+                bounds,
+                inh.parent_clip,
+                inh.parent_clip_radius,
+                inh.parent_clip_corners,
+                false,
+            );
             if let Some(rt_ref) = ctx.arena.try_alloc(spec) {
                 if !ctx.out_ops.push(DrawOp {
                     id: None,
                     bounds,
-                    clip: inh.parent_clip,
-                    clip_radius: inh.parent_clip_radius,
+                    clip: leaf_clip,
+                    clip_radius: leaf_clip_radius,
                     subpx_q4: leaf_subpx,
                     payload: DrawPayload::RichText(rt_ref),
                 }) {
@@ -1549,12 +1896,20 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
             let mut spec = **img;
             spec.opacity = ((spec.opacity as u16 * inh.opacity as u16) / 255) as u8;
             let leaf_subpx = crate::motion::pack_subpx_q4(inh.subpx_q4.0, inh.subpx_q4.1);
+            let (_, leaf_clip, leaf_clip_radius) = resolve_op_rounded_clip(
+                bounds,
+                bounds,
+                inh.parent_clip,
+                inh.parent_clip_radius,
+                inh.parent_clip_corners,
+                false,
+            );
             if let Some(img_ref) = ctx.arena.try_alloc(spec) {
                 if !ctx.out_ops.push(DrawOp {
                     id: None,
                     bounds,
-                    clip: inh.parent_clip,
-                    clip_radius: inh.parent_clip_radius,
+                    clip: leaf_clip,
+                    clip_radius: leaf_clip_radius,
                     subpx_q4: leaf_subpx,
                     payload: DrawPayload::DecodedImage(img_ref),
                 }) {
@@ -1572,12 +1927,20 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
             let mut spec = **vec_spec;
             spec.opacity = ((spec.opacity as u16 * inh.opacity as u16) / 255) as u8;
             let leaf_subpx = crate::motion::pack_subpx_q4(inh.subpx_q4.0, inh.subpx_q4.1);
+            let (_, leaf_clip, leaf_clip_radius) = resolve_op_rounded_clip(
+                bounds,
+                bounds,
+                inh.parent_clip,
+                inh.parent_clip_radius,
+                inh.parent_clip_corners,
+                false,
+            );
             if let Some(v_ref) = ctx.arena.try_alloc(spec) {
                 if !ctx.out_ops.push(DrawOp {
                     id: None,
                     bounds,
-                    clip: inh.parent_clip,
-                    clip_radius: inh.parent_clip_radius,
+                    clip: leaf_clip,
+                    clip_radius: leaf_clip_radius,
                     subpx_q4: leaf_subpx,
                     payload: DrawPayload::Vector(v_ref),
                 }) {
@@ -1595,12 +1958,20 @@ fn pass4_vertical_assign_and_flatten_inner<'a, const MAX_OPS: usize, const MAX_H
             let mut spec = **canvas_spec;
             spec.opacity = ((spec.opacity as u16 * inh.opacity as u16) / 255) as u8;
             let leaf_subpx = crate::motion::pack_subpx_q4(inh.subpx_q4.0, inh.subpx_q4.1);
+            let (_, leaf_clip, leaf_clip_radius) = resolve_op_rounded_clip(
+                bounds,
+                bounds,
+                inh.parent_clip,
+                inh.parent_clip_radius,
+                inh.parent_clip_corners,
+                false,
+            );
             if let Some(c_ref) = ctx.arena.try_alloc(spec) {
                 if !ctx.out_ops.push(DrawOp {
                     id: Some(spec.id),
                     bounds,
-                    clip: inh.parent_clip,
-                    clip_radius: inh.parent_clip_radius,
+                    clip: leaf_clip,
+                    clip_radius: leaf_clip_radius,
                     subpx_q4: leaf_subpx,
                     payload: DrawPayload::SceneCanvas(c_ref),
                 }) {
@@ -1654,7 +2025,7 @@ fn resolve_div_scroll_max(node: &LayoutNode<'_, '_>, div: &DivNode<'_>) -> Optio
     let pad = div_padding(div);
     let gap = div.style.gap as i16;
     let is_horiz_scroll = div.style.flex_dir() == FlexDir::Row
-        && div.grid_cols == 0
+        && div.grid_cols() == 0
         && !div.style.flex_wrap();
     if is_horiz_scroll {
         let inner_w = node.w.saturating_sub(pad.left).saturating_sub(pad.right).max(0);
@@ -1749,8 +2120,8 @@ fn layout_div_children_vertical(node: &mut LayoutNode<'_, '_>, div: &DivNode<'_>
         .count();
 
     match div.style.flex_dir() {
-        _ if div.grid_cols > 0 => {
-            let cols = (div.grid_cols as usize).max(1);
+        _ if div.grid_cols() > 0 => {
+            let cols = (div.grid_cols() as usize).max(1);
             let gap = div.style.gap as i16;
             let mut row_y = inner_y;
             let mut row_h: i16 = 0;

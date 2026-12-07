@@ -38,7 +38,7 @@ Write clean declarative Rust once and ship smooth 60–144fps native experiences
 
 Building a polished cross-platform desktop app usually means choosing between **heavy Electron/WebView memory usage** or **spending months styling basic native widgets from scratch**. Velox gives you modern design and top-tier native performance out of the box:
 
-- **⚡ Flat O(1) Scaling to 33k+ Elements & 1M-Row Lists** — Deferred off-screen row layout (`NODE_FLAG_DEFERRED_SUBTREE`), exact `HitRegion`-preserving `SubViewPass4Cache`, O(log N) binary-search list culling, 4096-slot text metric cache, GPU partial-scissor repaints, **~2.4 KB/row** memory growth, and **0.01% CPU (`0.11 ms/s`)** when idle.
+- **⚡ Flat O(1) Scaling to 33k+ Elements & 1M-Row Lists** — Zero-rerender `resize()` (**933 FPS @ 33k elements**), O(1)-checked deferred off-screen row layout (`NODE_FLAG_DEFERRED_SUBTREE`), exact `HitRegion`-preserving `SubViewPass4Cache`, `64 B` cache-line `GpuPrimitive` (**2.19 MiB** total VRAM), single-encoder GPU & CPU `Scroll-Blit`, multi-tier adaptive SIMD (`AVX2 → SSE2 → Scalar` / `NEON → Scalar`), zero per-frame draw-list allocations, **~2.4 KB/row**, and **0.01% CPU (`0.11 ms/s`)** when idle.
 - **🎨 75+ Modern Components Ready on Day One** — Clean Shadcn-inspired styling, smooth Dark/Light themes, and instant multi-language switching. Includes buttons, forms, dialogs, drawers, tables, interactive charts, a syntax-highlighted code editor, and AI chat streams.
 - **🪟 Complete Native Desktop Experience** — Dynamically spawn and manage multiple OS windows with shared live state, build borderless custom titlebars (with native drag, snap, resize, and Windows right-click system menus), integrate a native system tray (custom icon, right-click menu, hide-to-tray, Explorer-restart recovery), and handle multi-file drag-and-drop from Explorer or Finder.
 - **✨ Smooth, Natural Animations & Material Effects** — Built-in spring physics, automatic list reflow, theme color interpolation, real-time frosted-glass backdrop blur, multi-stop OKLab gradients, and 27 W3C/Porter-Duff blend modes.
@@ -55,8 +55,8 @@ Evaluated using the open-source [`gui-bench`](https://github.com/Zortax/gui-benc
 
 | Framework | Hover @ 3.5k (300 rows) | Hover @ 33k (3k rows) | Slope / 1k elems | Missed refreshes (144Hz glide: 300 / 1k / 3k rows) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Velox v0.5.5 (Native Win DX12 GPU)¹** | **`0.51 ms`** *(`sub` 0.35 ms)* | **`0.53 ms`** *(`sub` 0.34 ms)* | **`~0.00 ms`** | **`0.0%` / `0.0%` / `0.0%`** |
-| **Velox v0.5.5 (Native Win CPU SW)¹** | **`0.24 ms`** | **`0.19 ms`** | **`~0.00 ms`** | **`0.6%` / `0.0%` / `0.0%`** |
+| **Velox v0.5.6 (Native Win DX12 GPU)¹** | **`0.65 ms`** *(`sub` 0.36 ms)* | **`0.65 ms`** *(`sub` 0.48 ms)* | **`~0.00 ms`** | **`0.0%` / `0.0%` / `0.0%`** |
+| **Velox v0.5.6 (Native Win CPU SW)¹** | **`0.23 ms`** | **`0.20 ms`** | **`~0.00 ms`** | **`0.0%` / `0.0%` / `0.0%`** |
 | **zgui**² | 0.8 ms | 1.7 ms | 0.03 ms | 0% / 0% / 0% |
 | **Iced**² | 1.4 ms | 3.2 ms | 0.06 ms | 0% / 0% / 0% |
 | **Freya**² | 1.9 ms | 5.1 ms | 0.11 ms | 0% / 0% / — |
@@ -69,33 +69,32 @@ Evaluated using the open-source [`gui-bench`](https://github.com/Zortax/gui-benc
 | **Vizia**² | 17.4 ms | 182.0 ms | 5.50 ms | 93% / — / — |
 
 > **Methodology & Transparency Notes**
-> 1. **Native Windows (`win-bench`, Intel i7-12700H + NVIDIA RTX 3060 Laptop GPU, DX12 `Bgra8UnormSrgb` & Software CPU)**: Runs the exact `gui-bench` `Dashboard` & `OrderList` inside `VeloxEngine` + native `WgpuRenderer` (persistent partial-dirty + texture copy) / `SoftwareRenderer` without DWM VSync wait. The DX12 hover numbers above already include synchronous `device.poll(Wait)` GPU completion (`0.53 ms` @ 33k, `0.34 ms` submit); real windowed presentation adds ~0.3–1.0 ms DXGI Swapchain `Present` overhead.
+> 1. **Native Windows (`win-bench`, Intel i7-12700H P-core + NVIDIA RTX 3060 Laptop GPU, DX12 `Bgra8UnormSrgb` & Software CPU)**: Runs the exact `gui-bench` `Dashboard` & `OrderList` inside `VeloxEngine` + native `WgpuRenderer` (persistent partial-dirty + single-encoder `Scroll-Blit` + texture copy) / `SoftwareRenderer` (multi-tier adaptive SIMD + `Scroll-Blit`) without DWM VSync wait. The DX12 hover numbers above already include synchronous `device.poll(Wait)` GPU completion (`0.65 ms` @ 33k, `0.48 ms` submit); real windowed presentation adds ~0.3–1.0 ms DXGI Swapchain `Present` overhead.
 > 2. **Other Frameworks**: Reference numbers from the published [`gui-bench`](https://github.com/Zortax/gui-bench) Linux benchmark suite.
 
-### Velox v0.5.5 Full Workload Breakdown (`app/3000` = 33,228 Elements & `list/1M`)
+### Velox v0.5.6 Full Workload Breakdown (`app/3000` = 33,228 Elements & `list/1M`)
 
 | Workload | Native Win DX12 GPU (`sub` / `gpu-done`) | Native Win CPU (SW) | Notes |
 | :--- | :---: | :---: | :--- |
-| **Hover Nav (`hover-nav`)** | **`0.38 ms`** / **`0.51 ms`** | **`0.17 ms`** | Flat O(1) across 300 → 3,000 rows |
-| **Hover Row (`hover-row` @ 33k)** | **`0.34 ms`** / **`0.53 ms`** | **`0.19 ms`** | Scaling slope **`~0.00 ms / 1k`** elements |
-| **Text Input (`key-type`)** | **`0.22 ms`** / **`0.36 ms`** | **`0.03 ms`** | Retained SubView skips 3k-row rebuild |
-| **Popup Menu (`click-menu`)** | **`0.36 ms`** / **`0.51 ms`** | **`1.89 ms`** | Overlay isolated from main table |
-| **Sort 3,000 Rows (`click-sort`)** | **`7.44 ms`** / **`7.79 ms`** | **`6.64 ms`** | L2 SubView deferred-row in-place sort |
-| **Status Filter (`click-filter`)** | **`5.03 ms`** / **`5.35 ms`** | **`4.78 ms`** | Real-time 3k-row filter & relayout |
-| **Live Search (`key-search`)** | **`5.37 ms`** / **`5.66 ms`** | **`5.09 ms`** | Incremental customer text filter |
-| **Page Switch (`messages` / `overview`)** | **`2.79 ms`** / **`1.40 ms`** | `11.89 ms` / `6.51 ms` | 3k wrapping message cards ↔ 3k order table |
-| **144Hz Live Animation (`live`)** | **`0.32 ms`** / **`0.48 ms`** (**0% miss**) | **`0.16 ms`** (**0% miss**) | 120/120 frames well under 6.94 ms budget |
-| **144Hz Smooth Scroll (`scroll` @ 3k)** | **`0.67 ms`** / **`1.45 ms`** (**0% miss**) | **`3.37 ms`** (**0% miss**) | 180/180 frames locked at 144Hz |
-| **Window Resize (`resize` @ 3k)** | **`5.67 ms`** (**~176.4 FPS**) | **`7.56 ms`** (**~132.2 FPS**) | 300 rows: **756 FPS** GPU / **269 FPS** CPU |
-| **1M-Row Virtual List (`list/1M`)** | **`0.42 ms`** hover · **`1.06 ms`** scroll (**0% miss**) | **`0.21 ms`** hover · **`0.63 ms`** scroll (**0% miss**) | 1,000,000 rows locked at 144Hz |
-| **Memory Growth & Idle CPU** | **`~2.4 KB / row`** · **`0.11 ms/s` (~0.01% idle CPU)** | **`~2.4 KB / row`** · **`0.11 ms/s` (~0.01% idle CPU)** | Compact arena tree + event-driven sleep |
+| **Hover Nav (`hover-nav`)** | **`0.43 ms`** / **`0.57 ms`** | **`0.19 ms`** | Flat O(1) across 300 → 3,000 rows |
+| **Hover Row (`hover-row` @ 33k)** | **`0.48 ms`** / **`0.65 ms`** | **`0.20 ms`** | Scaling slope **`~0.00 ms / 1k`** elements |
+| **Text Input (`key-type`)** | **`0.20 ms`** / **`0.34 ms`** | **`0.03 ms`** | Retained SubView skips 3k-row rebuild |
+| **Popup Menu (`click-menu`)** | **`0.32 ms`** / **`0.50 ms`** | **`1.02 ms`** | Overlay isolated from main table |
+| **Sort 3,000 Rows (`click-sort`)** | **`4.48 ms`** / **`4.83 ms`** | **`4.02 ms`** | O(1) deferrable bit + inline SROA `Div` + L2 in-place sort |
+| **Status Filter (`click-filter`)** | **`3.35 ms`** / **`3.71 ms`** | **`3.17 ms`** | Real-time 3k-row filter & relayout |
+| **Live Search (`key-search`)** | **`3.66 ms`** / **`3.85 ms`** | **`3.46 ms`** | Incremental customer text filter |
+| **Page Switch (`messages` / `overview`)** | **`2.63 ms`** / **`1.27 ms`** | **`3.67 ms`** / **`3.97 ms`** | 3k wrapping message cards ↔ 3k order table |
+| **144Hz Live Animation (`live`)** | **`0.33 ms`** / **`0.48 ms`** (**0.0% miss**) | **`0.19 ms`** (**0.0% miss**) | 120/120 frames well under 6.94 ms budget |
+| **144Hz Smooth Scroll (`scroll` @ 3k)** | **`0.97 ms`** / **`1.25 ms`** (**0.0% miss**) | **`1.34 ms`** (**0.0% miss**) | Single-encoder GPU & CPU `Scroll-Blit` locked at 144Hz |
+| **Window Resize (`resize` @ 3k)** | **`1.07 ms`** (**~933.3 FPS**) | **`2.17 ms`** (**~461.3 FPS**) | Zero-rerender resize (300 rows: **1,087 FPS** GPU / **562 FPS** CPU) |
+| **1M-Row Virtual List (`list/1M`)** | **`0.54 ms`** hover · **`1.05 ms`** scroll (**0.0% miss**) | **`0.23 ms`** hover · **`0.78 ms`** scroll (**0.0% miss**) | 1,000,000 rows locked at 144Hz |
+| **Memory, VRAM & Idle CPU** | **`2.19 MiB` VRAM** (`134 KiB` prim buf) · **`~2.4 KB/row`** | **`0` per-frame draw-list allocs** · **`0.11 ms/s` (~0.01% idle CPU)** | `64 B` hot `GpuPrimitive` + 8 MiB L3 arena cap + idle memory trim |
 
 **Why Velox scales flatly on huge UI trees**:
-- **Deferred Off-Screen Row Layout (`NODE_FLAG_DEFERRED_SUBTREE`)**: Fixed-height rows inside vertical scroll containers skip Pass 1–3 when off-screen and materialize lazily in Pass 4 on first entry (including L2 in-place `SubView` relayouts like `click-sort`, cutting 3k-row sort latency by **2.3×**).
-- **Exact `HitRegion`-Preserving `SubViewPass4Cache`**: Clean `SubView` subtrees copy cached `DrawOp`/`HitRegion` slices in O(1), staying hot even while the pointer moves inside them as long as no hover/active visual state flips.
-- **4096-Slot Font-Generation Text Metric Cache**: Thread-local 4096-slot measurement & wrap cache with 8-byte head/tail collision guard and atomic custom-font generation invalidation.
-- **Monotonic `FlexCol` Binary-Search Culling**: Monotonic vertical lists skip linear scans and jump straight to visible rows in O(log N + visible) via `partition_point`.
-- **Persistent-Target GPU Partial Repaint & Direct Fast Path**: Single-pass 64×64 spatial occlusion culling + dirty-rect scissor blits on steady scenes, automatic direct-Swapchain submission for tiny scenes (`<= 48` trivial ops), and frame-safe `LayerTargetPool` backdrop eviction.
+- **64-Byte Hot/Cold Split `GpuPrimitive` & Single-Encoder GPU `Scroll-Blit`**: Hot GPU instance primitives fit in a single 64-byte cache line (`192 B → 64 B`, `-66.7%` VRAM & PCIe upload bandwidth), while rare borders/shadows/filters spill lazily to a secondary cold storage buffer — keeping total resident GPU memory at **`2.19 MiB`** (`134 KiB` primitive buffer). On pure scroll frames, a single `CommandEncoder` shifts unchanged viewport pixels and repaints only the newly revealed strip via narrow scissor rects.
+- **Zero-Rerender `resize()` & O(1) Deferred Row Layout**: Window resizes invalidate only layout caches while retaining clean `Element` trees (**5.3× faster** at 33k elements: **933 FPS** GPU / **461 FPS** CPU). Bottom-up `NON_DEFERRABLE_SUBTREE_BIT` propagation turns off-screen row deferrability into an O(1) bit test (`NODE_FLAG_DEFERRED_SUBTREE`), combined with `#[inline(always)]` SROA `Div` builders, stack-buffered `alloc_fmt`, zero-alloc Ping-Pong `DrawOp`/`HitRegion` buffers, and an 8 MiB L3-resident arena watermark.
+- **Multi-Tier Adaptive SIMD Software Rasterizer with Safe Fallbacks**: Runtime CPU feature detection dispatches **`AVX2` (8px) → `SSE2` (4px) → `Scalar` (1px)** on `x86_64`, **`SSE2` → `Scalar`** on 32-bit `x86`, and **`NEON` (4px) → `Scalar`** on `aarch64` (with pure-scalar 8-byte zero-mask skip on all other CPUs), guaranteeing bit-exact parity and zero `SIGILL` risk on older processors — paired with software `Scroll-Blit` and zero-SDF fast paths for sharp borders and linear gradients.
+- **Exact `HitRegion`-Preserving `SubViewPass4Cache` & Pre-Packed Glyph Atlas Runs**: Clean `SubView` subtrees copy cached `DrawOp`/`HitRegion` slices in O(1), monotonic `FlexCol` lists cull via `partition_point` in O(log N + visible), a 4096-slot text metric cache avoids repeated measurement, and generation-validated `PackedAtlasGlyph` runs skip per-character atlas hash lookups on warm frames.
 
 ---
 
@@ -105,7 +104,7 @@ Add `velox-kit` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-velox-kit = "0.5.5"
+velox-kit = "0.5.6"
 ```
 
 Create your first native Rust app in ~35 lines:
@@ -272,13 +271,13 @@ Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)*
 ```toml
 [dependencies]
 # Recommended all-in-one crate (GPU accelerated + 75+ widgets + multi-window + 2D canvas)
-velox-kit = "0.5.5"
+velox-kit = "0.5.6"
 
 # Optional extras: advanced OpenType shaping / variable fonts, Tokio async runtime, custom shaders, frame perf metrics
-# velox-kit = { version = "0.5.5", features = ["swash", "tokio", "custom-shader", "frame-metrics"] }
+# velox-kit = { version = "0.5.6", features = ["swash", "tokio", "custom-shader", "frame-metrics"] }
 
 # Lightweight pure-software mode (no GPU required)
-# velox-kit = { version = "0.5.5", default-features = false, features = ["winit", "component"] }
+# velox-kit = { version = "0.5.6", default-features = false, features = ["winit", "component"] }
 ```
 
 | Crate | Role |
