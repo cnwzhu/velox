@@ -55,8 +55,8 @@ Evaluated using the open-source [`gui-bench`](https://github.com/Zortax/gui-benc
 
 | Framework | Hover @ 3.5k (300 rows) | Hover @ 33k (3k rows) | Slope / 1k elems | Missed refreshes (144Hz glide: 300 / 1k / 3k rows) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Velox v0.5.5 (Native Win DX12 GPU)¹** | **`1.47 ms`** *(submit)* | **`1.15 ms`** *(submit)* | **`~0.00 ms`** | **`0.0%` / `0.0%` / `0.0%`** *(submit)* |
-| **Velox v0.5.5 (Native Win CPU SW)¹** | **`0.21 ms`** | **`0.23 ms`** | **`~0.00 ms`** | `3.3%` / `2.2%` / `5.0%` |
+| **Velox v0.5.5 (Native Win DX12 GPU)¹** | **`0.51 ms`** *(`sub` 0.35 ms)* | **`0.53 ms`** *(`sub` 0.34 ms)* | **`~0.00 ms`** | **`0.0%` / `0.0%` / `0.0%`** |
+| **Velox v0.5.5 (Native Win CPU SW)¹** | **`0.24 ms`** | **`0.19 ms`** | **`~0.00 ms`** | **`0.6%` / `0.0%` / `0.0%`** |
 | **Velox v0.5.5 (WSL2 Wayland CPU)²** | **`2.54 ms`** *(`nav` 1.07 ms)* | **`2.44 ms`** *(`nav` 0.87 ms)* | **`~0.00 ms`** | `4.2%` / `3.5%` / `10.6%` |
 | **Velox v0.5.5 (WSL2 Wayland GPU)²** | `6.91 ms` *(DZN floor)* | `8.13 ms` *(DZN floor)* | **`0.04 ms`** | **`0.0%` / `1.4%` / `0.7%`** |
 | **zgui**³ | 0.8 ms | 1.7 ms | 0.03 ms | 0% / 0% / 0% |
@@ -71,7 +71,7 @@ Evaluated using the open-source [`gui-bench`](https://github.com/Zortax/gui-benc
 | **Vizia**³ | 17.4 ms | 182.0 ms | 5.50 ms | 93% / — / — |
 
 > **Methodology & Transparency Notes**
-> 1. **Native Windows (`win-bench`, Intel i7-12700H + NVIDIA RTX 3060 Laptop GPU, DX12 `Bgra8UnormSrgb` & Software CPU)**: Runs the exact `gui-bench` `Dashboard` & `OrderList` inside `VeloxEngine` + native `WgpuRenderer` (persistent partial-dirty + texture copy) / `SoftwareRenderer` without DWM VSync wait. Real windowed presentation adds ~0.3–1.0 ms DXGI Swapchain `Present` overhead; even forcing synchronous `device.poll(Wait)` per frame completes 33k `hover-row` in **`2.36 ms`**.
+> 1. **Native Windows (`win-bench`, Intel i7-12700H + NVIDIA RTX 3060 Laptop GPU, DX12 `Bgra8UnormSrgb` & Software CPU)**: Runs the exact `gui-bench` `Dashboard` & `OrderList` inside `VeloxEngine` + native `WgpuRenderer` (persistent partial-dirty + texture copy) / `SoftwareRenderer` without DWM VSync wait. The DX12 hover numbers above already include synchronous `device.poll(Wait)` GPU completion (`0.53 ms` @ 33k, `0.34 ms` submit); real windowed presentation adds ~0.3–1.0 ms DXGI Swapchain `Present` overhead.
 > 2. **WSL2 Wayland (`gui-bench` `fakeland` compositor, same host)**: Runs the unmodified `gui-bench` runner end-to-end (`input_to_commit_p50`, including Wayland IPC). WSL2 GPU runs via Mesa Dozen (`/dev/dxg`, Vulkan-over-D3D12 + shm readback), which adds a ~4–5 ms fixed presentation floor even on 30 rows (`hover-row` scaling slope stays **`0.04 ms / 1k elems`**).
 > 3. **Other Frameworks**: Reference numbers from the published [`gui-bench`](https://github.com/Zortax/gui-bench) Linux benchmark suite.
 
@@ -79,18 +79,18 @@ Evaluated using the open-source [`gui-bench`](https://github.com/Zortax/gui-benc
 
 | Workload | Native Win DX12 GPU (`sub` / `gpu-done`) | Native Win CPU (SW) | WSL2 `gui-bench` CPU | WSL2 `gui-bench` GPU (DZN) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Hover Nav (`hover-nav`)** | **`1.37 ms`** / `2.65 ms` | **`0.16 ms`** | **`0.87 ms`** | `4.19 ms` |
-| **Hover Row (`hover-row` @ 33k)** | **`1.15 ms`** / `2.36 ms` | **`0.23 ms`** | **`2.44 ms`** | `8.13 ms` |
-| **Text Input (`key-type`)** | **`0.50 ms`** / `1.05 ms` | **`0.04 ms`** | **`0.80 ms`** | `7.11 ms` |
-| **Popup Menu (`click-menu`)** | **`1.00 ms`** / `2.06 ms` | **`1.90 ms`** | **`2.70 ms`** | `7.94 ms` |
-| **Sort 3,000 Rows (`click-sort`)** | `14.15 ms` / `17.20 ms` | **`8.16 ms`** | **`7.72 ms`** | `19.58 ms` |
-| **Status Filter (`click-filter`)** | **`6.17 ms`** / `7.46 ms` | **`5.70 ms`** | **`9.36 ms`** | `15.48 ms` |
-| **Live Search (`key-search`)** | **`6.10 ms`** / `6.73 ms` | **`5.57 ms`** | **`9.31 ms`** | `13.89 ms` |
-| **Page Switch (`messages` / `overview`)** | **`7.49 ms`** / **`6.22 ms`** | `16.06 ms` / `8.51 ms` | `13.07 ms` / `12.37 ms` | `9.81 ms` / `8.22 ms` |
-| **144Hz Live Animation (`live`)** | **`0.75 ms`** / `1.31 ms` (**0% miss**) | **`0.17 ms`** (**0% miss**) | **`144.0 FPS`** (`0.44 ms/f`, **0% miss**) | `123.8 FPS` (`2.87 ms/f`) |
-| **144Hz Smooth Scroll (`scroll` @ 3k)** | **`1.52 ms`** (**0% miss**) / `4.23 ms` | `4.72 ms` (`5.0%` miss) | `128.8 FPS` | **`143.0 FPS`** (**0.7% miss**) |
-| **Window Resize (`resize` @ 3k)** | **`7.88 ms`** (**~126.8 FPS**) | **`8.80 ms`** (**~113.7 FPS**) | `40.5 FPS` | `27.9 FPS` *(WSL2 swapchain)* |
-| **1M-Row Virtual List (`list/1M`)** | `1.29 ms` hover · `3.03 ms` scroll | **`0.23 ms`** hover · **`0.76 ms`** scroll (**0% miss**) | **`1.66 ms`** hover · **`144.0 FPS`** · **`23.7 MiB`** | `3.63 ms` hover · **`142.0 FPS`** |
+| **Hover Nav (`hover-nav`)** | **`0.38 ms`** / **`0.51 ms`** | **`0.17 ms`** | **`0.87 ms`** | `4.19 ms` |
+| **Hover Row (`hover-row` @ 33k)** | **`0.34 ms`** / **`0.53 ms`** | **`0.19 ms`** | **`2.44 ms`** | `8.13 ms` |
+| **Text Input (`key-type`)** | **`0.22 ms`** / **`0.36 ms`** | **`0.03 ms`** | **`0.80 ms`** | `7.11 ms` |
+| **Popup Menu (`click-menu`)** | **`0.36 ms`** / **`0.51 ms`** | **`1.89 ms`** | **`2.70 ms`** | `7.94 ms` |
+| **Sort 3,000 Rows (`click-sort`)** | **`7.44 ms`** / **`7.79 ms`** | **`6.64 ms`** | **`7.72 ms`** | `19.58 ms` |
+| **Status Filter (`click-filter`)** | **`5.03 ms`** / **`5.35 ms`** | **`4.78 ms`** | **`9.36 ms`** | `15.48 ms` |
+| **Live Search (`key-search`)** | **`5.37 ms`** / **`5.66 ms`** | **`5.09 ms`** | **`9.31 ms`** | `13.89 ms` |
+| **Page Switch (`messages` / `overview`)** | **`2.79 ms`** / **`1.40 ms`** | `11.89 ms` / `6.51 ms` | `13.07 ms` / `12.37 ms` | `9.81 ms` / `8.22 ms` |
+| **144Hz Live Animation (`live`)** | **`0.32 ms`** / **`0.48 ms`** (**0% miss**) | **`0.16 ms`** (**0% miss**) | **`144.0 FPS`** (`0.44 ms/f`, **0% miss**) | `123.8 FPS` (`2.87 ms/f`) |
+| **144Hz Smooth Scroll (`scroll` @ 3k)** | **`0.67 ms`** / **`1.45 ms`** (**0% miss**) | **`3.37 ms`** (**0% miss**) | `128.8 FPS` | **`143.0 FPS`** (**0.7% miss**) |
+| **Window Resize (`resize` @ 3k)** | **`5.67 ms`** (**~176.4 FPS**) | **`7.56 ms`** (**~132.2 FPS**) | `40.5 FPS` | `27.9 FPS` *(WSL2 swapchain)* |
+| **1M-Row Virtual List (`list/1M`)** | **`0.42 ms`** hover · **`1.06 ms`** scroll (**0% miss**) | **`0.21 ms`** hover · **`0.63 ms`** scroll (**0% miss**) | **`1.66 ms`** hover · **`144.0 FPS`** · **`23.7 MiB`** | `3.63 ms` hover · **`142.0 FPS`** |
 | **Memory Growth (`30 → 3,000` rows)** | — | — | **`2.41 KB / row`** (`20.5 → 27.5 MiB`) | `122.1 → 133.6 MiB` |
 | **Idle CPU (`app/3000`)** | — | — | **`0.11 ms/s`** (~0.01% CPU) | *(WSL2 driver thread)* |
 
