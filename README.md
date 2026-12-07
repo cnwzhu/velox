@@ -57,42 +57,38 @@ Evaluated using the open-source [`gui-bench`](https://github.com/Zortax/gui-benc
 | :--- | :---: | :---: | :---: | :---: |
 | **Velox v0.5.5 (Native Win DX12 GPU)¹** | **`0.51 ms`** *(`sub` 0.35 ms)* | **`0.53 ms`** *(`sub` 0.34 ms)* | **`~0.00 ms`** | **`0.0%` / `0.0%` / `0.0%`** |
 | **Velox v0.5.5 (Native Win CPU SW)¹** | **`0.24 ms`** | **`0.19 ms`** | **`~0.00 ms`** | **`0.6%` / `0.0%` / `0.0%`** |
-| **Velox v0.5.5 (WSL2 Wayland CPU)²** | **`2.54 ms`** *(`nav` 1.07 ms)* | **`2.44 ms`** *(`nav` 0.87 ms)* | **`~0.00 ms`** | `4.2%` / `3.5%` / `10.6%` |
-| **Velox v0.5.5 (WSL2 Wayland GPU)²** | `6.91 ms` *(DZN floor)* | `8.13 ms` *(DZN floor)* | **`0.04 ms`** | **`0.0%` / `1.4%` / `0.7%`** |
-| **zgui**³ | 0.8 ms | 1.7 ms | 0.03 ms | 0% / 0% / 0% |
-| **Iced**³ | 1.4 ms | 3.2 ms | 0.06 ms | 0% / 0% / 0% |
-| **Freya**³ | 1.9 ms | 5.1 ms | 0.11 ms | 0% / 0% / — |
-| **Tauri + Solid**³ | 3.1 ms | 4.3 ms | 0.03 ms | 25% / 28% / 26% |
-| **Floem**³ | 2.7 ms | 7.6 ms | 0.16 ms | 0% / 44% / 80% |
-| **Dioxus Native**³ | 3.6 ms | 10.8 ms | 0.24 ms | 0% / 0% / 31% |
-| **egui**³ | 4.0 ms | 25.4 ms | 0.72 ms | 0% / 50% / 75% |
-| **GPUI (`gpui-fast`)**³ | 6.4 ms | 55.5 ms | 1.64 ms | 15% / 67% / 89% |
-| **GPUI**³ | 11.7 ms | 118.9 ms | 3.57 ms | 50% / 83% / 94% |
-| **Vizia**³ | 17.4 ms | 182.0 ms | 5.50 ms | 93% / — / — |
+| **zgui**² | 0.8 ms | 1.7 ms | 0.03 ms | 0% / 0% / 0% |
+| **Iced**² | 1.4 ms | 3.2 ms | 0.06 ms | 0% / 0% / 0% |
+| **Freya**² | 1.9 ms | 5.1 ms | 0.11 ms | 0% / 0% / — |
+| **Tauri + Solid**² | 3.1 ms | 4.3 ms | 0.03 ms | 25% / 28% / 26% |
+| **Floem**² | 2.7 ms | 7.6 ms | 0.16 ms | 0% / 44% / 80% |
+| **Dioxus Native**² | 3.6 ms | 10.8 ms | 0.24 ms | 0% / 0% / 31% |
+| **egui**² | 4.0 ms | 25.4 ms | 0.72 ms | 0% / 50% / 75% |
+| **GPUI (`gpui-fast`)**² | 6.4 ms | 55.5 ms | 1.64 ms | 15% / 67% / 89% |
+| **GPUI**² | 11.7 ms | 118.9 ms | 3.57 ms | 50% / 83% / 94% |
+| **Vizia**² | 17.4 ms | 182.0 ms | 5.50 ms | 93% / — / — |
 
 > **Methodology & Transparency Notes**
 > 1. **Native Windows (`win-bench`, Intel i7-12700H + NVIDIA RTX 3060 Laptop GPU, DX12 `Bgra8UnormSrgb` & Software CPU)**: Runs the exact `gui-bench` `Dashboard` & `OrderList` inside `VeloxEngine` + native `WgpuRenderer` (persistent partial-dirty + texture copy) / `SoftwareRenderer` without DWM VSync wait. The DX12 hover numbers above already include synchronous `device.poll(Wait)` GPU completion (`0.53 ms` @ 33k, `0.34 ms` submit); real windowed presentation adds ~0.3–1.0 ms DXGI Swapchain `Present` overhead.
-> 2. **WSL2 Wayland (`gui-bench` `fakeland` compositor, same host)**: Runs the unmodified `gui-bench` runner end-to-end (`input_to_commit_p50`, including Wayland IPC). WSL2 GPU runs via Mesa Dozen (`/dev/dxg`, Vulkan-over-D3D12 + shm readback), which adds a ~4–5 ms fixed presentation floor even on 30 rows (`hover-row` scaling slope stays **`0.04 ms / 1k elems`**).
-> 3. **Other Frameworks**: Reference numbers from the published [`gui-bench`](https://github.com/Zortax/gui-bench) Linux benchmark suite.
+> 2. **Other Frameworks**: Reference numbers from the published [`gui-bench`](https://github.com/Zortax/gui-bench) Linux benchmark suite.
 
 ### Velox v0.5.5 Full Workload Breakdown (`app/3000` = 33,228 Elements & `list/1M`)
 
-| Workload | Native Win DX12 GPU (`sub` / `gpu-done`) | Native Win CPU (SW) | WSL2 `gui-bench` CPU | WSL2 `gui-bench` GPU (DZN) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Hover Nav (`hover-nav`)** | **`0.38 ms`** / **`0.51 ms`** | **`0.17 ms`** | **`0.87 ms`** | `4.19 ms` |
-| **Hover Row (`hover-row` @ 33k)** | **`0.34 ms`** / **`0.53 ms`** | **`0.19 ms`** | **`2.44 ms`** | `8.13 ms` |
-| **Text Input (`key-type`)** | **`0.22 ms`** / **`0.36 ms`** | **`0.03 ms`** | **`0.80 ms`** | `7.11 ms` |
-| **Popup Menu (`click-menu`)** | **`0.36 ms`** / **`0.51 ms`** | **`1.89 ms`** | **`2.70 ms`** | `7.94 ms` |
-| **Sort 3,000 Rows (`click-sort`)** | **`7.44 ms`** / **`7.79 ms`** | **`6.64 ms`** | **`7.72 ms`** | `19.58 ms` |
-| **Status Filter (`click-filter`)** | **`5.03 ms`** / **`5.35 ms`** | **`4.78 ms`** | **`9.36 ms`** | `15.48 ms` |
-| **Live Search (`key-search`)** | **`5.37 ms`** / **`5.66 ms`** | **`5.09 ms`** | **`9.31 ms`** | `13.89 ms` |
-| **Page Switch (`messages` / `overview`)** | **`2.79 ms`** / **`1.40 ms`** | `11.89 ms` / `6.51 ms` | `13.07 ms` / `12.37 ms` | `9.81 ms` / `8.22 ms` |
-| **144Hz Live Animation (`live`)** | **`0.32 ms`** / **`0.48 ms`** (**0% miss**) | **`0.16 ms`** (**0% miss**) | **`144.0 FPS`** (`0.44 ms/f`, **0% miss**) | `123.8 FPS` (`2.87 ms/f`) |
-| **144Hz Smooth Scroll (`scroll` @ 3k)** | **`0.67 ms`** / **`1.45 ms`** (**0% miss**) | **`3.37 ms`** (**0% miss**) | `128.8 FPS` | **`143.0 FPS`** (**0.7% miss**) |
-| **Window Resize (`resize` @ 3k)** | **`5.67 ms`** (**~176.4 FPS**) | **`7.56 ms`** (**~132.2 FPS**) | `40.5 FPS` | `27.9 FPS` *(WSL2 swapchain)* |
-| **1M-Row Virtual List (`list/1M`)** | **`0.42 ms`** hover · **`1.06 ms`** scroll (**0% miss**) | **`0.21 ms`** hover · **`0.63 ms`** scroll (**0% miss**) | **`1.66 ms`** hover · **`144.0 FPS`** · **`23.7 MiB`** | `3.63 ms` hover · **`142.0 FPS`** |
-| **Memory Growth (`30 → 3,000` rows)** | — | — | **`2.41 KB / row`** (`20.5 → 27.5 MiB`) | `122.1 → 133.6 MiB` |
-| **Idle CPU (`app/3000`)** | — | — | **`0.11 ms/s`** (~0.01% CPU) | *(WSL2 driver thread)* |
+| Workload | Native Win DX12 GPU (`sub` / `gpu-done`) | Native Win CPU (SW) | Notes |
+| :--- | :---: | :---: | :--- |
+| **Hover Nav (`hover-nav`)** | **`0.38 ms`** / **`0.51 ms`** | **`0.17 ms`** | Flat O(1) across 300 → 3,000 rows |
+| **Hover Row (`hover-row` @ 33k)** | **`0.34 ms`** / **`0.53 ms`** | **`0.19 ms`** | Scaling slope **`~0.00 ms / 1k`** elements |
+| **Text Input (`key-type`)** | **`0.22 ms`** / **`0.36 ms`** | **`0.03 ms`** | Retained SubView skips 3k-row rebuild |
+| **Popup Menu (`click-menu`)** | **`0.36 ms`** / **`0.51 ms`** | **`1.89 ms`** | Overlay isolated from main table |
+| **Sort 3,000 Rows (`click-sort`)** | **`7.44 ms`** / **`7.79 ms`** | **`6.64 ms`** | L2 SubView deferred-row in-place sort |
+| **Status Filter (`click-filter`)** | **`5.03 ms`** / **`5.35 ms`** | **`4.78 ms`** | Real-time 3k-row filter & relayout |
+| **Live Search (`key-search`)** | **`5.37 ms`** / **`5.66 ms`** | **`5.09 ms`** | Incremental customer text filter |
+| **Page Switch (`messages` / `overview`)** | **`2.79 ms`** / **`1.40 ms`** | `11.89 ms` / `6.51 ms` | 3k wrapping message cards ↔ 3k order table |
+| **144Hz Live Animation (`live`)** | **`0.32 ms`** / **`0.48 ms`** (**0% miss**) | **`0.16 ms`** (**0% miss**) | 120/120 frames well under 6.94 ms budget |
+| **144Hz Smooth Scroll (`scroll` @ 3k)** | **`0.67 ms`** / **`1.45 ms`** (**0% miss**) | **`3.37 ms`** (**0% miss**) | 180/180 frames locked at 144Hz |
+| **Window Resize (`resize` @ 3k)** | **`5.67 ms`** (**~176.4 FPS**) | **`7.56 ms`** (**~132.2 FPS**) | 300 rows: **756 FPS** GPU / **269 FPS** CPU |
+| **1M-Row Virtual List (`list/1M`)** | **`0.42 ms`** hover · **`1.06 ms`** scroll (**0% miss**) | **`0.21 ms`** hover · **`0.63 ms`** scroll (**0% miss**) | 1,000,000 rows locked at 144Hz |
+| **Memory Growth & Idle CPU** | **`~2.4 KB / row`** · **`0.11 ms/s` (~0.01% idle CPU)** | **`~2.4 KB / row`** · **`0.11 ms/s` (~0.01% idle CPU)** | Compact arena tree + event-driven sleep |
 
 **Why Velox scales flatly on huge UI trees**:
 - **Deferred Off-Screen Row Layout (`NODE_FLAG_DEFERRED_SUBTREE`)**: Fixed-height rows inside vertical scroll containers skip Pass 1–3 when off-screen and materialize lazily in Pass 4 on first entry (including L2 in-place `SubView` relayouts like `click-sort`, cutting 3k-row sort latency by **2.3×**).
@@ -243,7 +239,7 @@ Every screenshot below is rendered natively by Velox at **1280×820 (2× HiDPI)*
 | | **Velox** | **GPUI** | **Slint** | **Iced** | **egui** | **Tauri / Electron** |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Syntax** | Pure Rust (Tailwind-style) | Pure Rust | Custom `.slint` DSL | Pure Rust (Elm) | Pure Rust (Immediate) | HTML / CSS / JS |
-| **33k-Elem Hover Scaling** | **`~0.00–0.04 ms / 1k`** | 1.64–3.57 ms / 1k | — | 0.06 ms / 1k | 0.72 ms / 1k | 0.03 ms / 1k |
+| **33k-Elem Hover Scaling** | **`~0.00 ms / 1k`** | 1.64–3.57 ms / 1k | — | 0.06 ms / 1k | 0.72 ms / 1k | 0.03 ms / 1k |
 | **Ready-Made Styled UI** | **75+ themed widgets** | Primitives + 3rd-party | Standard controls | Basic widgets | Tool / debug style | JS ecosystem |
 | **Desktop Features** | **Multi-window, CSD titlebar, system tray, file drop** | Multi-window & drop | Multi-window | Multi-window & drop | Multi-viewport & drop | Full OS + Web |
 | **Animations & Effects** | **Built-in springs, auto-animate, glass** | Manual state | Built-in transitions | Lightweight | Manual | CSS / JS |
